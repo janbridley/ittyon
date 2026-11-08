@@ -21,6 +21,7 @@ from ovmini import (
     Raster,
     build_soup,
     compute,
+    fit_vfov,
     get_device,
     key_light_dir,
     shadows,
@@ -110,12 +111,13 @@ class Viewer:
         canvas.request_draw(self._draw)
 
     def _frame(self, corners, aspect):
-        """zoomToBox's ortho rule from the scene box's view-space extents:
-        fit the larger extent, with OVITO's 0.55 margin factor."""
+        """zoomToBox's ortho rule from the scene box's view-space extents
+        (om.fit_vfov; `aspect` is the canvas' width/height)."""
         view = self.cam.view()
         c = corners @ view[:3, :3].T + view[:3, 3]
-        w, h = float(np.ptp(c[:, 0])), float(np.ptp(c[:, 1]))
-        return (w * (1.0 / aspect) if 1.0 / aspect > h / w else h) * 0.55
+        return fit_vfov(
+            float(np.ptp(c[:, 0])), float(np.ptp(c[:, 1])), 1.0 / aspect
+        )
 
     def _draw(self):
         moving = time.perf_counter() - self._nav_time <= SETTLE

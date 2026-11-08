@@ -21,6 +21,7 @@ from .render import (
     MINCONTRIB,
     MSAA,
     Raster,
+    fit_vfov,
     get_device,
     key_light_dir,
     look_at,

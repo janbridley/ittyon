@@ -63,12 +63,26 @@ def look_at(eye, target, up=(0.0, 0.0, 1.0)):
     f = np.asarray(target, np.float64) - eye
     f /= np.linalg.norm(f)
     r = np.cross(f, np.asarray(up, np.float64))
+    if not np.linalg.norm(r) > 1e-12:  # up parallel to the view direction
+        raise ValueError(
+            f"up {tuple(up)!r} is parallel to the view direction; "
+            "no orthonormal frame exists"
+        )
     r /= np.linalg.norm(r)
     u = np.cross(r, f)
     M = np.eye(4)
     M[0, :3], M[1, :3], M[2, :3] = r, u, -f
     M[:3, 3] = -M[:3, :3] @ eye
     return M
+
+
+def fit_vfov(box_w, box_h, height_over_width, margin=0.55):
+    """OVITO `zoomToBox`'s orthographic framing rule: the vertical
+    half-extent (Viewport.fov, world units) that fits a box of view-space
+    extents `box_w` x `box_h` into a frame of the given height/width ratio,
+    with the 10%-margin factor 0.55 (Viewport.cpp, README)."""
+    fit_width = height_over_width > box_h / box_w  # box wider than the frame
+    return (box_w * height_over_width if fit_width else box_h) * margin
 
 
 def key_light_dir(view):
@@ -129,64 +143,50 @@ def _pipeline(device, fmt, kind):
         )
     ]
     shader = device.create_shader_module(code=WGSL)
-    vertex = {
-        "module": shader,
-        "entry_point": "vs",
-        "buffers": [{"array_stride": SOUP_DTYPE.itemsize, "attributes": attrs}],
-    }
-    depth = {
-        "format": wgpu.TextureFormat.depth24plus,
-        "depth_write_enabled": True,
-        "depth_compare": "less",
-    }
-    if kind in ("opaque", "cover"):
-        targets = [{"format": fmt, "blend": None}]
-        if kind == "cover":
-            targets.append({"format": WBOIT_FMT, "blend": _MUL})
+    if kind == "composite":
         return device.create_render_pipeline(
             layout="auto",
-            vertex=vertex,
+            vertex={"module": shader, "entry_point": "vs_full"},
             primitive={"topology": "triangle-list", "cull_mode": "none"},
-            depth_stencil=depth,
-            multisample={"count": MSAA},
+            multisample={"count": 1},
             fragment={
                 "module": shader,
-                "entry_point": "fs_opaque",
-                "targets": targets,
+                "entry_point": "fs_full",
+                "targets": [{"format": fmt}],
             },
         )
+    targets = [{"format": fmt, "blend": None}]
+    if kind == "cover":
+        targets.append({"format": WBOIT_FMT, "blend": _MUL})  # rcov *= 1 - a
     if kind == "trans":
-        return device.create_render_pipeline(
-            layout="auto",
-            vertex=vertex,
-            # facet winding is outward by construction: culling the far side
-            # of a closed body stops it blending (and squaring its alpha)
-            primitive={"topology": "triangle-list", "cull_mode": "back"},
-            depth_stencil={
-                "format": wgpu.TextureFormat.depth24plus,
-                "depth_write_enabled": False,
-                "depth_compare": "less",  # occlusion by opaque grains, exact
-            },
-            multisample={"count": MSAA},
-            fragment={
-                "module": shader,
-                "entry_point": "fs_trans",
-                "targets": [
-                    {"format": WBOIT_FMT, "blend": _ADD},  # accum +=
-                    {"format": WBOIT_FMT, "blend": _MUL},  # Rtl *= 1 - alpha
-                    {"format": WBOIT_FMT, "blend": _MUL},  # Rcov *= 1 - alpha
-                ],
-            },
-        )
-    return device.create_render_pipeline(  # composite
+        targets = [
+            {"format": WBOIT_FMT, "blend": _ADD},  # accum +=
+            {"format": WBOIT_FMT, "blend": _MUL},  # Rtl *= 1 - alpha
+            {"format": WBOIT_FMT, "blend": _MUL},  # Rcov *= 1 - alpha
+        ]
+    return device.create_render_pipeline(
         layout="auto",
-        vertex={"module": shader, "entry_point": "vs_full"},
-        primitive={"topology": "triangle-list", "cull_mode": "none"},
-        multisample={"count": 1},
+        vertex={
+            "module": shader,
+            "entry_point": "vs",
+            "buffers": [{"array_stride": SOUP_DTYPE.itemsize, "attributes": attrs}],
+        },
+        # facet winding is outward by construction: culling the far side of a
+        # closed body stops it blending (and squaring its alpha)
+        primitive={
+            "topology": "triangle-list",
+            "cull_mode": "back" if kind == "trans" else "none",
+        },
+        depth_stencil={
+            "format": wgpu.TextureFormat.depth24plus,
+            "depth_write_enabled": kind != "trans",
+            "depth_compare": "less",  # trans: occlusion by opaque grains, exact
+        },
+        multisample={"count": MSAA},
         fragment={
             "module": shader,
-            "entry_point": "fs_full",
-            "targets": [{"format": fmt}],
+            "entry_point": "fs_trans" if kind == "trans" else "fs_opaque",
+            "targets": targets,
         },
     )
 
@@ -196,6 +196,17 @@ def _buf(device, data, usage):
     buf = device.create_buffer(size=len(data), usage=usage | wgpu.BufferUsage.COPY_DST)
     device.queue.write_buffer(buf, 0, data)
     return buf
+
+
+def _bind(device, layout, buffers):
+    """A bind group mapping buffer i to binding i."""
+    return device.create_bind_group(
+        layout=layout,
+        entries=[
+            {"binding": i, "resource": {"buffer": b, "offset": 0, "size": b.size}}
+            for i, b in enumerate(buffers)
+        ],
+    )
 
 
 class Raster:
@@ -294,12 +305,10 @@ class Raster:
         independent, like fresnel's `outline_width`; color only.  The
         Raster needs the template (`edges=` at construction) for the ink."""
         enc = self.device.create_command_encoder()
-        if self._trans and "q_res" not in self._att.get((width, height, format), {}):
-            self._wboit_targets(width, height, format)
         q_view = (
             target_view
             if not self._trans
-            else self._att[(width, height, format)]["q_res"].create_view()
+            else self._wboit_targets(width, height, format)["q_res"].create_view()
         )
         self._passes(
             enc,
@@ -350,16 +359,7 @@ class Raster:
                 bufs = [self._ubuf, self._fbuf]
                 if kind in ("opaque", "cover"):
                     bufs.append(self._ebuf)
-                bind = self.device.create_bind_group(
-                    layout=pipe.get_bind_group_layout(0),
-                    entries=[
-                        {
-                            "binding": i,
-                            "resource": {"buffer": b, "offset": 0, "size": b.size},
-                        }
-                        for i, b in enumerate(bufs)
-                    ],
-                )
+                bind = _bind(self.device, pipe.get_bind_group_layout(0), bufs)
             self._pipes[key] = (pipe, bind)
         return self._pipes[key]
 
@@ -550,6 +550,8 @@ class Raster:
         rgba8unorm (tachyon quantization); everything else rgba16float --
         WebGPU rejects multisampled 32-bit float targets (TRANSPARENCY.md)."""
         bundle = self._targets(width, height, format)
+        if "q_res" in bundle:  # idempotent: reused by draw and render_rgba
+            return bundle
         ra, ex = (
             wgpu.TextureUsage.RENDER_ATTACHMENT,
             wgpu.TextureUsage.RENDER_ATTACHMENT
@@ -700,6 +702,13 @@ def render_rgba(
     scene at every render size.
 
     """
+    clear = (*BG, 1.0) if opaque_bg else (0.0, 0.0, 0.0, 0.0)
+    if not len(soup):  # an empty soup renders pure background
+        img = np.zeros((height, width, 4), np.uint8)
+        if opaque_bg:
+            img[..., :3] = np.round(np.asarray(BG) * 255).astype(np.uint8)
+            img[..., 3] = 255
+        return img
     r = Raster(
         soup,
         occ,
@@ -709,15 +718,8 @@ def render_rgba(
         edges=edges,
         device=device,
     )
-    clear = (*BG, 1.0) if opaque_bg else (0.0, 0.0, 0.0, 0.0)
     device = r.device
     fmt = wgpu.TextureFormat.rgba8unorm
-    if not len(soup):  # an empty soup renders pure background
-        img = np.zeros((height, width, 4), np.uint8)
-        if opaque_bg:
-            img[..., :3] = np.round(np.asarray(BG) * 255).astype(np.uint8)
-            img[..., 3] = 255
-        return img
     qtex = device.create_texture(
         size=(width, height, 1),
         format=fmt,
@@ -746,9 +748,7 @@ def render_rgba(
             0,
         ).astype(np.uint8)
         return img
-    att = r._att.get((width, height, fmt))
-    if att is None or "q_res" not in att:
-        att = r._wboit_targets(width, height, fmt)
+    att = r._wboit_targets(width, height, fmt)
     enc = device.create_command_encoder()
     r._passes(
         enc,

@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from .geometry import quat_to_matrix
-from .render import _buf, get_device
+from .render import _bind, _buf, get_device
 
 WGSL = (Path(__file__).with_name("ao.wgsl")).read_text(encoding="utf-8")
 
@@ -90,13 +90,7 @@ def _dispatch(pos, quat, facets, light, d_cut_diam, alpha, ao, device):
     pipe = device.create_compute_pipeline(
         layout="auto", compute={"module": shader, "entry_point": "facet_pass"}
     )
-    bind = device.create_bind_group(
-        layout=pipe.get_bind_group_layout(0),
-        entries=[
-            {"binding": i, "resource": {"buffer": bb, "offset": 0, "size": bb.size}}
-            for i, bb in enumerate([*bufs, rbuf])
-        ],
-    )
+    bind = _bind(device, pipe.get_bind_group_layout(0), [*bufs, rbuf])
     enc = device.create_command_encoder()
     cp = enc.begin_compute_pass()
     cp.set_pipeline(pipe)
