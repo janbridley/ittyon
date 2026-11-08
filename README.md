@@ -25,7 +25,7 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
 | quantization | clamp + `trunc(255·c)`, no gamma                                    | tachyon `trace.c` [2]                                            |
 | shading      | double-sided (normal flipped to the ray)                            | tachyon `tri_normal`, `triangle.c` [2]                           |
 | AA           | 4× MSAA, hardware resolve (2× fails on Metal)                       | flat facets: AA is an edge effect                                |
-| camera       | vertical fov (`Viewport.fov`; `zoom = 0.5/tan(fov/2)`)              | `Viewport.h` [5]; `TachyonRenderer::renderFrame` [1]             |
+| camera       | ortho by default (`ortho_vfov`: `Viewport.fov` = vertical half-extent in world units); `perspective_vfov` also available (vertical fov) | `Viewport.h` [5]; tachyon `camera.c` [2] |
 | background   | transparent; `(1,1,1)` when opaque                                  | `RenderSettings.cpp` [5]                                         |
 
 ## Mathematics
@@ -75,8 +75,10 @@ def look_at(eye, target, up):  # camera (any convention)
 
 
 light = om.key_light_dir(eye, target)  # OVITO's default headlight
-# 35 deg = OVITO's default perspective fov (Viewport.cpp)
-vp = om.perspective_vfov(35.0, w / h, 0.1, 500.0) @ look_at(eye, target, (0, 0, 1))
+# ORTHOGRAPHIC (the default here): vfov is the vertical HALF-extent in
+# world units (OVITO's orthogonal Viewport.fov).  For OVITO's default
+# perspective view use om.perspective_vfov(35.0, w / h, 0.1, 500.0).
+vp = om.ortho_vfov(12.0, w / h, 0.1, 500.0) @ look_at(eye, target, (0, 0, 1))
 img = om.render_rgba(  # -> (H, W, 4) uint8, straight alpha
     soup,
     occ,
