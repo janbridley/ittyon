@@ -127,29 +127,28 @@ Every constant in the shading-model table above was checked against these (line-
 claims against the actual code, defaults against the current documentation):
 
 1. OVITO 2.9.0, `src/plugins/tachyon/renderer/TachyonRenderer.cpp` — the open-source
-   Tachyon plugin (the renderer moved into closed-source OVITO Pro in the 3.x line;
-   the values that Pro documents today still match). Confirms `getTachyonTexture`
-   (ambient 0.3, diffuse 0.8, specular 0), the gray light of intensity
-   `defaultLightSourceIntensity` (default 0.9), `rt_rescale_lights(scene, 0.2)`, the
-   sky color `ambientOcclusionBrightness` (default 0.8), full vs medium shader
-   selection, and `rt_camera_zoom(0.5/tan(fov/2))`:
+   Tachyon plugin (the renderer moved into closed-source OVITO Pro in the 3.x line; the
+   values that Pro documents today still match). Confirms `getTachyonTexture` (ambient
+   0.3, diffuse 0.8, specular 0), the gray light of intensity
+   `defaultLightSourceIntensity` (default 0.9), `rt_rescale_lights(scene, 0.2)`, the sky
+   color `ambientOcclusionBrightness` (default 0.8), full vs medium shader selection,
+   and `rt_camera_zoom(0.5/tan(fov/2))`:
    <https://gitlab.com/jamestiotio/ovito/-/blob/v2.9.0/src/plugins/tachyon/renderer/TachyonRenderer.cpp>
 2. Tachyon 0.99 as bundled with OVITO — `tachyon.h` (`MINCONTRIB 0.001959`, the
    `rt_camera_zoom` semantics), `trace.c` (`(int)(c*255.0)` + clamp, no gamma),
-   `shade.c` (`medium_shader`/`full_shader`, the `inten > MINCONTRIB` gate, the AO
-   `2/N` prescale whose unoccluded expectation is 1), `triangle.c` (`tri_normal` flips
-   the normal toward the incoming ray), `light.c` (a directional light's
-   `shade_diffuse` returns the raw `N·L`):
+   `shade.c` (`medium_shader`/`full_shader`, the `inten > MINCONTRIB` gate, the AO `2/N`
+   prescale whose unoccluded expectation is 1), `triangle.c` (`tri_normal` flips the
+   normal toward the incoming ray), `light.c` (a directional light's `shade_diffuse`
+   returns the raw `N·L`):
    <https://github.com/Compizfox/ovito-tachyon/tree/master/src/3rdparty/tachyon/tachyon>
 3. OVITO Python reference, `ovito.vis.TachyonRenderer` — current Pro defaults
    (`direct_light_intensity` 0.9, `ambient_occlusion_brightness` 0.8):
    <https://docs.ovito.org/python/modules/ovito_vis.html#ovito.vis.TachyonRenderer>
-4. OVITO manual, *Render settings → Effects → Light direction* — "The default
-   direction is 10° latitude and −10° longitude", positive latitude up, positive
-   longitude right:
+4. OVITO manual, *Render settings → Effects → Light direction* — "The default direction
+   is 10° latitude and −10° longitude", positive latitude up, positive longitude right:
    <https://docs.ovito.org/reference/rendering/render_settings.html>
-5. OVITO core sources — `viewport/Viewport.h` ("Vertical camera angle in radians ...
-   if the viewport uses a perspective projection"), `viewport/Viewport.cpp`
+5. OVITO core sources — `viewport/Viewport.h` ("Vertical camera angle in radians ... if
+   the viewport uses a perspective projection"), `viewport/Viewport.cpp`
    (`DEFAULT_PERSPECTIVE_FIELD_OF_VIEW = 35°`, and `zoomToBox`'s
    `dist = size.length()/2 / tan(fov/2)`), `rendering/RenderSettings.cpp` (background
    `Color(1,1,1)`, "Transparent background" = `generateAlphaChannel`):
