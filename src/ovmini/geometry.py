@@ -104,7 +104,9 @@ def extract_facets(tmpl_v, coplanar_tol=1e-6):
     )
 
 
-# interleaved vertex layout, 44 B: position, flat normal, color, facet slot, opacity
+# interleaved vertex layout, 52 B: position, flat normal, color, facet slot,
+# opacity (1 = opaque; < 1 enables the TRANSPARENCY.md translucent path) and
+# the corner's facet-plane (u, v) (body-local, rigid under the body transform)
 SOUP_DTYPE = np.dtype(
     [
         ("p", "<f4", (3,)),
@@ -112,30 +114,52 @@ SOUP_DTYPE = np.dtype(
         ("c", "<f4", (3,)),
         ("fslot", "<u4"),
         ("a", "<f4"),
+        ("uv", "<f4", (2,)),
     ]
 )
 
 
-class Soup(np.ndarray):
-    """A SOUP_DTYPE triangle soup that carries its facet polygons with it.
+def _basis(n):
+    """Orthonormal in-plane basis rows (e1, e2) with e1 x e2 = n -- the same
+    basis extract_facets sorts its polygons in."""
+    e1 = np.cross(n, [0.0, 0.0, 1.0])
+    if np.linalg.norm(e1) < 1e-8:
+        e1 = np.array([1.0, 0.0, 0.0])
+    return np.stack([e1 / np.linalg.norm(e1), np.cross(n, e1)])
 
-    `corners` is the (N*K, E, 3) float32 table of every facet slot's polygon
-    corners in world space (body-rotated template corners, vertex 0 padding
-    beyond each facet's count): the raster's facet-edge ink derives its
-    per-fragment pixel distance to the facet boundary from it.  Kept as an
-    ndarray subclass so every soup built by build_soup stays a plain
-    structured array to existing callers (soup["p"], len(soup), tobytes)."""
 
-    corners: np.ndarray | None = None
+def facet_corner_uv(fac):
+    """Facet-plane (u, v) of each soup corner (3F, 2), in the facet's own
+    basis about its centroid: interpolating it across a triangle gives the
+    exact body-local plane coordinate of the shaded point."""
+    uv = np.zeros((3 * len(fac.faces), 2))
+    ci = np.arange(3)
+    for k in range(fac.K):
+        m = np.flatnonzero(fac.tri_facet == k)
+        uv[(m[:, None] * 3 + ci).ravel()] = (
+            (fac.v[fac.faces[m]] - fac.centroid[k]) @ _basis(fac.normal[k]).T
+        ).reshape(-1, 2)
+    return uv
 
-    def __new__(cls, arr, corners):
-        obj = arr.view(cls)
-        obj.corners = corners
-        return obj
 
-    def __array_finalize__(self, obj):
-        if obj is not None:
-            self.corners = getattr(obj, "corners", None)
+def facet_edge_table(fac):
+    """The template facets' edge lines for the raster's facet outlines:
+    per facet E_max rows of (nx, ny, support, -) -- the unit INWARD in-plane
+    normal and support n.vertex of each polygon edge -- padding slots
+    carrying support = -1e30 (the shader strides by E_max; short tables
+    would read garbage).  Flat float32 (K * E_max * 4,) for the storage
+    buffer.  Rigid facet-plane coordinates: distances in (u, v) are world
+    distances on the facet, and the shader's screen gradient of the
+    interpolated uv turns them into exact perpendicular pixel distances."""
+    et = np.full((fac.K, fac.E, 4), -1e30, np.float32)
+    for k in range(fac.K):
+        P = (fac.verts[k, : fac.count[k]] - fac.centroid[k]) @ _basis(fac.normal[k]).T
+        d = np.roll(P, -1, 0) - P  # CCW polygon edges
+        nn = np.stack([d[:, 1], -d[:, 0]], 1) / np.linalg.norm(d, axis=1, keepdims=True)
+        nn[np.einsum("ij,ij->i", nn, P.mean(0) - P) < 0] *= -1  # point inward
+        et[k, : fac.count[k], :2] = nn
+        et[k, : fac.count[k], 2] = np.einsum("ij,ij->i", nn, P)
+    return et.ravel()
 
 
 def build_soup(pos, quat, tindex, facets, colors, alphas=None):
@@ -174,8 +198,7 @@ def build_soup(pos, quat, tindex, facets, colors, alphas=None):
             f"alphas needs one entry per color/type ({len(colors)}), got {len(alphas)}"
         )
     soup["a"] = np.repeat(np.clip(alphas[tindex], 0.0, 1.0), 3 * len(facets.faces))
-    # every facet slot's polygon corners in world space (padded with corner 0)
-    polys = (
-        np.einsum("nij,fkj->nfki", R, facets.verts) + pos[:, None, None, :]
-    ).astype(np.float32)
-    return Soup(soup, polys.reshape(len(pos) * facets.K, facets.E, 3))
+    # per-corner plane coords: identical for every body (uv is body-local),
+    # tiled along the body axis to match the body-major corner order above
+    soup["uv"] = np.tile(facet_corner_uv(facets), (len(pos), 1))
+    return soup

@@ -15,6 +15,12 @@ VFOV = 8.0  # vertical half-extent: the frame spans [-8, 8] world units
 LIGHT = np.array([0.3, -0.2, 0.927])
 
 
+def px(px_width, vfov=4.0, height=96):
+    """Outline widths are in SCENE units: convert an intended on-screen
+    pixel width at the tests' framing (96 px over 2*vfov world units)."""
+    return px_width * 2.0 * vfov / height
+
+
 def scene(pos, alphas=None, colors=None, fac=None, tid=None):
     """A soup + matching all-open (occ 0, S 1) facet arrays for `pos`
     (`alphas`/`colors` are per-type, exactly as build_soup takes them)."""
@@ -435,13 +441,12 @@ def test_deep_pile_is_finite_and_converges(device):
     assert got20 < img[32, 32, 3]  # deeper pile: more opaque (tau -> 1)
 
 
-def test_edges_are_antialiased_per_sample(device):
-    """The ink decision is made at every MSAA sample (a sample-interpolated
-    varying), so a diagonal facet boundary resolves to intermediate k/4 ink
-    levels exactly like the silhouette.  A per-pixel decision -- the pixel
-    center, which is what @builtin(position) gives even under per-sample
-    invocation on some backends -- is binary and fails this."""
-    ang = np.pi / 8  # 45 deg: the facet boundary crosses sample columns
+def test_edges_use_analytic_pixel_area_coverage(device):
+    """The ink coverage is computed analytically (the fraction of the pixel
+    inside the strip): an 8-bit ramp, not MSAA's 4 coverage levels and not
+    sample-position aliasing.  It must sit close to the supersampled ground
+    truth, and soft=0 must fall back to the hard pixel-center cut."""
+    ang = np.radians(10.0)  # 20 deg: oblique to the 4x sample pattern
     fac = cube_template(1.2)
     soup = om.build_soup(
         np.zeros((1, 3)),
@@ -451,35 +456,71 @@ def test_edges_are_antialiased_per_sample(device):
         [(0.9, 0.7, 0.5)],
     )
     occ, S = np.zeros(fac.K), np.ones(fac.K)
-    plain = om.render_rgba(soup, occ, S, 96, 96, VIEW, 4.0, LZ)
-    inked = om.render_rgba(
-        soup, occ, S, 96, 96, VIEW, 4.0, LZ, edges=True, edge_width=1.0
+    w = 96
+    plain = om.render_rgba(soup, occ, S, w, w, VIEW, 4.0, LZ)
+
+    def ink_fraction(img):
+        return 1.0 - img[..., :3].mean(-1) / np.maximum(plain[..., :3].mean(-1), 1)
+
+    img = om.render_rgba(
+        soup, occ, S, w, w, VIEW, 4.0, LZ, edges=fac, edge_width=px(2.0)
+    )  # softness defaults to 0.5: the exact box ramp
+    assert (img[..., 3] == plain[..., 3]).all()  # still color-only
+    frac = ink_fraction(img)
+    fg = plain[..., 3] == 255
+    changed = fg & (np.abs(frac) > 0.01)
+    assert changed.sum() > 20
+    assert np.unique(np.round(frac[changed], 2)).size > 10  # continuous ramp
+    # close to the supersampled ground truth (the limit MSAA approaches)
+    n = 8
+    big = om.render_rgba(  # scene-unit width: no scaling with the size
+        soup, occ, S, w * n, w * n, VIEW, 4.0, LZ, edges=fac, edge_width=px(2.0)
     )
-    assert (inked[..., 3] == plain[..., 3]).all()  # still color-only
-    solid = plain[..., 3] == 255  # interior pixels: no MSAA coverage mixing
-    p = plain[solid][:, :3].astype(float)
-    i = inked[solid][:, :3].astype(float)
-    inked_px = i.sum(-1) < 0.98 * p.sum(-1)
-    assert inked_px.sum() > 20  # the strip is there
-    frac = i[inked_px].sum(-1) / p[inked_px].sum(-1)
-    partial = (frac > 0.05) & (frac < 0.95)
-    assert partial.sum() > 10  # graded, not binary: a per-pixel decision
-    # yields only fully-inked or untouched pixels (the sample pattern comes
-    # in symmetric pairs along a 45-deg edge, so half levels dominate)
+    ref = ink_fraction(
+        big.reshape(w, n, w, n, 4)
+        .astype(np.float64)
+        .mean((1, 3))
+        .round()
+        .astype(np.uint8)
+    )
+    assert np.sqrt(((frac[fg] - ref[fg]) ** 2).mean()) < 0.03
+    assert np.abs(frac[fg] - ref[fg]).max() < 0.13
 
 
 # --------------------------------------------------------------- the edges ---
-def cube(alpha=None, colors=None):
-    return scene(np.zeros((1, 3)), alpha, colors)
+def test_edges_are_half_width_centered(device):
+    """The outline is edge_width px wide CENTERED on the facet boundary:
+    each facet inks only half the width inward (shared facet junctions get
+    half from each side = one full line, not two).  Pinned exactly: a cube
+    whose silhouette falls on the col-22 pixel boundary -- the boundary
+    pixel is HALF inked and the pixel 1 px inside is untouched (the old
+    full-width-inside semantics inked it fully)."""
+    fac = cube_template(10.0 / 12.0)  # vfov 4 spans 8 world over 96 px:
+    soup, occ, S = scene(  # 12 px/world, silhouette at cols/rows 38..57
+        np.zeros((1, 3)), colors=[(0.7, 0.5, 0.3)], fac=fac
+    )
+    plain = om.render_rgba(soup, occ, S, 96, 96, VIEW, 4.0, LZ)
+    inked = om.render_rgba(
+        soup, occ, S, 96, 96, VIEW, 4.0, LZ, edges=fac, edge_width=px(1.0)
+    )  # softness 0.5: the pixel-area ramp
+    assert plain[48, 37, 3] == 0  # outside the cube
+    assert plain[48, 38, 3] == 255  # the boundary is the col 37|38 edge
+    half = inked[48, 38, :3].astype(float)
+    full = plain[48, 38, :3].astype(float)
+    assert (half > 0).all() and (half < full - 20).all()  # half-inked, not full
+    assert np.allclose(half, full / 2.0, atol=2.0)  # half the pixel area inked
+    assert (inked[48, 39] == plain[48, 39]).all()  # 1 px inside: untouched
+    assert (inked[48, 37] == plain[48, 37]).all()  # outside: untouched
 
 
 def test_edges_byte_identical_when_off(device):
     """Without edges -- or with edge_width 0 -- every pixel, alpha included,
     is bit for bit the plain render (the ink multiplies by exactly 1.0)."""
-    soup, occ, S = cube(colors=[(0.7, 0.5, 0.3)])
+    fac = cube_template()
+    soup, occ, S = scene(np.zeros((1, 3)), colors=[(0.7, 0.5, 0.3)])
     plain = render(soup, occ, S)
-    assert (render(soup, occ, S, edges=False) == plain).all()
-    assert (render(soup, occ, S, edges=True, edge_width=0.0) == plain).all()
+    assert (render(soup, occ, S) == plain).all()  # edges=None: no ink at all
+    assert (render(soup, occ, S, edges=fac, edge_width=0.0) == plain).all()
 
 
 def test_edges_ink_opaque_facet_boundaries(device):
@@ -489,9 +530,10 @@ def test_edges_ink_opaque_facet_boundaries(device):
     projection (a y-flipped or untranslated corner table inks the middle of
     the frame instead of the mesh)."""
     center = np.array([[4.0, 3.0, 0.0]])  # far off the image center
+    fac = cube_template()
     soup, occ, S = scene(center, colors=[(0.7, 0.5, 0.3)])
     plain = render(soup, occ, S, vfov=4.0)  # ~16 px across: room for ink + core
-    inked = render(soup, occ, S, vfov=4.0, edges=True, edge_width=1.0)
+    inked = render(soup, occ, S, vfov=4.0, edges=fac, edge_width=px(2.0))
     assert (inked[..., 3] == plain[..., 3]).all()  # coverage untouched
     fg = plain[..., 3] == 255
     assert fg.any()
@@ -500,22 +542,17 @@ def test_edges_ink_opaque_facet_boundaries(device):
     assert fg[ink].all()  # ink lands on the body, not elsewhere
     assert np.allclose(ink.nonzero()[0].mean(), fg.nonzero()[0].mean(), atol=2)
     assert np.allclose(ink.nonzero()[1].mean(), fg.nonzero()[1].mean(), atol=2)
-    py, px = np.nonzero(fg)
-    mid = (py.min() + py.max()) // 2, (px.min() + px.max()) // 2
+    yn, xn = np.nonzero(fg)
+    mid = (yn.min() + yn.max()) // 2, (xn.min() + xn.max()) // 2
     assert (inked[mid] == plain[mid]).all()  # facet center untouched
     assert (inked[fg][..., :3] <= plain[fg][..., :3]).all()  # ink darkens
     assert (inked[..., :3] == 0).any()  # some fully-inked sample goes black
 
 
-def test_edges_on_translucent_bodies_are_opt_in(device):
-    """edges=True leaves a translucent-only scene byte-identical;
-    edge_translucent=True darkens color contributions only -- the alpha
-    channel stays byte-identical (the exact-alpha composite is invariant)."""
-    soup, occ, S = cube(alpha=[0.25], colors=[(0.2, 0.6, 0.9)])
+def test_translucent_bodies_are_never_inked(device):
+    """The ink is an opaque-body feature: a translucent-only scene renders
+    byte-identically with edges on (the exact-alpha composite is invariant)."""
+    fac = cube_template()
+    soup, occ, S = scene(np.zeros((1, 3)), alphas=[0.25], colors=[(0.2, 0.6, 0.9)])
     plain = render(soup, occ, S)
-    assert (render(soup, occ, S, edges=True) == plain).all()
-    inked = render(soup, occ, S, edges=True, edge_translucent=True)
-    assert (inked[..., 3] == plain[..., 3]).all()
-    fg = plain[..., 3] > 0
-    assert (inked[fg][..., :3] != plain[fg][..., :3]).any()
-    assert (inked[fg][..., :3] <= plain[fg][..., :3]).all()
+    assert (render(soup, occ, S, edges=fac, edge_width=px(3.0)) == plain).all()

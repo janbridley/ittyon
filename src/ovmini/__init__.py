@@ -2,7 +2,14 @@
 occlusion for scenes of congruent convex bodies (see README.md)."""
 
 from .ao_gpu import compute, shadows
-from .geometry import Facets, build_soup, extract_facets, quat_to_matrix
+from .geometry import (
+    Facets,
+    build_soup,
+    extract_facets,
+    facet_corner_uv,
+    facet_edge_table,
+    quat_to_matrix,
+)
 from .render import (
     AO_CUTOFF_DIAM,
     AO_LIGHT_SCALE,

@@ -31,7 +31,8 @@ Usage:
     python ... --subset 1500 --seed 1                    # random subset
     python ... --width 1600 --height 1200 --out prisms.png
     python ... --alpha-b 0.2                             # ghost opacity
-    python ... --edges                                   # facet-edge ink
+    python ... --edges                                   # facet ink, default width
+    python ... --edges 0.22                              # ~4 px: bold
 
 Note: `om.compute` scans every (body, facet) pair against every body,
 O(N^2 * K) work -- auditable and exact; the full 13 824-body frame renders
@@ -201,8 +202,15 @@ def main(argv=None):
     )
     p.add_argument(
         "--edges",
-        action="store_true",
-        help="draw ~1 px facet-boundary ink on the opaque bodies",
+        nargs="?",
+        type=float,
+        const=0.11,
+        default=None,
+        metavar="W",
+        help="draw facet-boundary ink W SCENE UNITS wide (bare --edges = "
+        "0.11 ~ 2 px at the default frame; fresnel's outline_width "
+        "semantics, so the ink keeps the same scene fraction at any "
+        "resolution); centered on each boundary, so a silhouette shows W/2",
     )
     p.add_argument(
         "--view", action="store_true", help="open an interactive window instead"
@@ -210,6 +218,9 @@ def main(argv=None):
     args = p.parse_args(argv)
     if not 0.0 < args.alpha_b <= 1.0:
         p.error(f"--alpha-b must lie in (0, 1], got {args.alpha_b}")
+    if args.edges is not None and args.edges < 0.0:
+        p.error(f"--edges must be >= 0 scene units, got {args.edges}")
+    ink = args.edges is not None and args.edges > 0.0  # 0 or None: off
     rng = np.random.default_rng(args.seed)
 
     scene = load_frame(args.data, rng, args.subset or None)
@@ -244,7 +255,8 @@ def main(argv=None):
             facets,
             colors,
             alphas=alphas,
-            edges=args.edges,
+            edges=ink,
+            edge_width=args.edges or 0.11,
             title=str(args.data.name),
         )
         return 0
@@ -252,6 +264,9 @@ def main(argv=None):
     soup = om.build_soup(pos, quat, tindex, facets, colors, alphas)
 
     view, vfov = camera(pos, facets.r_b, args.width, args.height)
+    if ink:  # report the world width in the frame's own pixels
+        px = args.edges * args.height / (2.0 * vfov)
+        print(f"facet ink {args.edges:g} scene units (~{px:.1f} px in the frame)")
     light = om.key_light_dir(view)  # OVITO's camera-locked headlight
     print(f"computing exact AO + shadows ({len(pos)} x {len(pos)} pairs) ...")
     occ, S = om.compute(
@@ -270,7 +285,8 @@ def main(argv=None):
         light_scale=om.AO_LIGHT_SCALE,
         sky=om.AO_SKY,
         opaque_bg=args.opaque,
-        edges=args.edges,
+        edges=facets if ink else None,
+        edge_width=args.edges or 0.11,
     )
     write_png(args.out, img)
     covered = (img[..., 3] > 0).mean()

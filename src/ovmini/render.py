@@ -23,7 +23,7 @@ from pathlib import Path
 import numpy as np
 import wgpu
 
-from .geometry import SOUP_DTYPE
+from .geometry import SOUP_DTYPE, facet_edge_table
 
 # pinned OVITO/Tachyon constants (sources in the README)
 KEY_LIGHT_LAT, KEY_LIGHT_LON = math.radians(10.0), math.radians(-10.0)
@@ -105,7 +105,7 @@ _MUL = {
 }
 
 
-def _pipeline(device, fmt, kind, sample=False):
+def _pipeline(device, fmt, kind):
     """One pipeline variant for the SOUP_DTYPE layout (see raster.wgsl).
 
     opaque: 1 color target, depth write -- the all-opaque quantizing path.
@@ -114,12 +114,7 @@ def _pipeline(device, fmt, kind, sample=False):
             1 - src.a = 0 per covered opaque sample).
     trans:  the translucent pass: accumulation + the two revealage
             products, back-face culled, depth-tested without write.
-    composite: the fullscreen WBOIT composite (on-screen draws).
-
-    sample=True picks the sample-rate-shading variant of the raster kinds:
-    used only for the facet-edge ink, whose analytic distance must be
-    measured at each MSAA sample to resolve like the silhouette.  The no-ink
-    paths keep their per-pixel invocation, byte for byte."""
+    composite: the fullscreen WBOIT composite (on-screen draws)."""
     attrs = [
         {"shader_location": i, "format": f, "offset": SOUP_DTYPE.fields[n][1]}
         for i, (n, f) in enumerate(
@@ -129,14 +124,14 @@ def _pipeline(device, fmt, kind, sample=False):
                 ("c", "float32x3"),
                 ("fslot", "uint32"),
                 ("a", "float32"),
+                ("uv", "float32x2"),
             ]
         )
     ]
     shader = device.create_shader_module(code=WGSL)
-    suffix = "_s" if sample else ""  # the per-sample (sample-varying) entries
     vertex = {
         "module": shader,
-        "entry_point": "vs" + suffix,
+        "entry_point": "vs",
         "buffers": [{"array_stride": SOUP_DTYPE.itemsize, "attributes": attrs}],
     }
     depth = {
@@ -156,7 +151,7 @@ def _pipeline(device, fmt, kind, sample=False):
             multisample={"count": MSAA},
             fragment={
                 "module": shader,
-                "entry_point": "fs_opaque" + suffix,
+                "entry_point": "fs_opaque",
                 "targets": targets,
             },
         )
@@ -175,7 +170,7 @@ def _pipeline(device, fmt, kind, sample=False):
             multisample={"count": MSAA},
             fragment={
                 "module": shader,
-                "entry_point": "fs_trans" + suffix,
+                "entry_point": "fs_trans",
                 "targets": [
                     {"format": WBOIT_FMT, "blend": _ADD},  # accum +=
                     {"format": WBOIT_FMT, "blend": _MUL},  # Rtl *= 1 - alpha
@@ -217,7 +212,20 @@ class Raster:
     the two passes draw disjoint index ranges: vertices, facet slots and
     AO results never move, the ordering is transient."""
 
-    def __init__(self, soup, occ, S, light_scale=1.0, sky=0.0, device=None):
+    def __init__(
+        self,
+        soup,
+        occ,
+        S,
+        light_scale=1.0,
+        sky=0.0,
+        edges=None,
+        device=None,
+    ):
+        """`edges` is the soup's Facets template: passing it uploads the
+        template facets' edge-line table for the facet-outline ink
+        (`draw(edges=True, ...)`; None = outlines unavailable)."""
+
         self.device = device = device or get_device()
         self._p = soup["p"]  # soup positions, for the per-draw depth bracket
         self._n_verts = len(soup)
@@ -244,17 +252,16 @@ class Raster:
             wgpu.BufferUsage.STORAGE,
         )
         self._ubuf = _buf(device, b"\0" * 160, wgpu.BufferUsage.UNIFORM)
-        corners = getattr(soup, "corners", None)  # facet-edge ink data
-        self.has_corners = corners is not None
-        self._E = 0 if corners is None else int(corners.shape[1])
-        self._cbuf = _buf(  # a placeholder keeps the bind group complete
-            device,
-            (corners if corners is not None else np.zeros((1, 1, 3), np.float32))
-            .astype(np.float32)
-            .ravel()
-            .tobytes(),
-            wgpu.BufferUsage.STORAGE,
+        # the template facets' edge lines (a 16 B all-padding table when the
+        # outlines are off: the shader gate returns before any read)
+        etab = (
+            facet_edge_table(edges)
+            if edges is not None
+            else np.full(4, -1e30, np.float32)
         )
+        self._K = int(edges.K) if edges is not None else 1
+        self._E = int(edges.E) if edges is not None else 1
+        self._ebuf = _buf(device, etab.tobytes(), wgpu.BufferUsage.STORAGE)
         self._pipes = {}  # (kind, color format) -> (pipeline, raster bind group)
         self._att = {}  # (width, height, color format) -> attachment bundle
 
@@ -269,8 +276,7 @@ class Raster:
         format=wgpu.TextureFormat.rgba8unorm,
         clear=(0.0, 0.0, 0.0, 0.0),
         edges=False,
-        edge_width=1.0,
-        edge_translucent=False,
+        edge_width=0.05,
     ):
         """Rasterize into `target_view` at width x height with the camera
         (view, vfov) and unit `light`.
@@ -281,9 +287,12 @@ class Raster:
         t > 0 ortho rays).  All-opaque soups MSAA-resolve straight into the
         target (the byte-exact single-pass path); translucent soups resolve
         into offscreen attachments and a fullscreen pass composites the
-        target from them.  `edges`/`edge_width`/`edge_translucent` toggle
-        the facet-boundary ink (TRANSPARENCY.md): color-only, on opaque
-        bodies by default."""
+        target from them.  `edges=True` turns on the facet-boundary ink
+        (TRANSPARENCY.md): an `edge_width` SCENE-UNIT wide line centered on
+        every facet boundary of the opaque bodies -- half the strip on each
+        side, so shared facet junctions ink once, not twice; resolution
+        independent, like fresnel's `outline_width`; color only.  The
+        Raster needs the template (`edges=` at construction) for the ink."""
         enc = self.device.create_command_encoder()
         if self._trans and "q_res" not in self._att.get((width, height, format), {}):
             self._wboit_targets(width, height, format)
@@ -304,7 +313,6 @@ class Raster:
             clear,
             edges,
             edge_width,
-            edge_translucent,
         )
         if self._trans:  # the fullscreen composite into the target
             pipe, _ = self._pipe("composite", format)
@@ -331,12 +339,17 @@ class Raster:
         )
 
     # ------------------------------------------------------------- internals
-    def _pipe(self, kind, fmt, sample=False):
-        key = (kind, fmt, sample)
+    def _pipe(self, kind, fmt):
+        key = (kind, fmt)
         if key not in self._pipes:
-            pipe = _pipeline(self.device, fmt, kind, sample)
+            pipe = _pipeline(self.device, fmt, kind)
             bind = None
             if kind != "composite":
+                # the translucent pass no longer reads the edge table, so
+                # its auto layout drops that binding (opaque-only ink)
+                bufs = [self._ubuf, self._fbuf]
+                if kind in ("opaque", "cover"):
+                    bufs.append(self._ebuf)
                 bind = self.device.create_bind_group(
                     layout=pipe.get_bind_group_layout(0),
                     entries=[
@@ -344,7 +357,7 @@ class Raster:
                             "binding": i,
                             "resource": {"buffer": b, "offset": 0, "size": b.size},
                         }
-                        for i, b in enumerate([self._ubuf, self._fbuf, self._cbuf])
+                        for i, b in enumerate(bufs)
                     ],
                 )
             self._pipes[key] = (pipe, bind)
@@ -363,24 +376,23 @@ class Raster:
         clear,
         edges,
         edge_width,
-        edge_translucent,
     ):
         """Record the opaque pass (and the translucent pass when the soup
         has translucent triangles), resolving the quantized opaque color
         into q_view."""
         if not vfov > 0:
             raise ValueError(f"vfov (vertical half-extent) must be > 0, got {vfov!r}")
-        if (edges or edge_translucent) and not self.has_corners:
-            raise ValueError("edges need a soup built by build_soup (facet corners)")
-        u = self._uniforms(
-            view, vfov, width, height, light, clear, edges, edge_width, edge_translucent
-        )
+        if edges and self._E == 0:
+            raise ValueError(
+                "edges need the template: construct the Raster with edges=<Facets>"
+            )
+        u = self._uniforms(view, vfov, width, height, light, clear, edges, edge_width)
         self.device.queue.write_buffer(self._ubuf, 0, u.tobytes())
         att = self._targets(width, height, fmt)
         if not self._trans:
             # the unchanged all-opaque path: one quantizing pass, MSAA
             # resolve directly into the target, depth discarded
-            pipe, bind = self._pipe("opaque", fmt, sample=edges)
+            pipe, bind = self._pipe("opaque", fmt)
             rp = enc.begin_render_pass(
                 color_attachments=[
                     {
@@ -404,7 +416,7 @@ class Raster:
             rp.draw(self._n_verts, 1, 0, 0)
             rp.end()
             return
-        pipe, bind = self._pipe("cover", fmt, sample=edges)
+        pipe, bind = self._pipe("cover", fmt)
         rp = enc.begin_render_pass(
             color_attachments=[
                 {
@@ -434,7 +446,7 @@ class Raster:
         rp.set_index_buffer(self._ibuf, "uint32")
         rp.draw_indexed(self._n_opaque, 1, 0, 0, 0)
         rp.end()
-        pipe, bind = self._pipe("trans", fmt, sample=edge_translucent)
+        pipe, bind = self._pipe("trans", fmt)
         rp = enc.begin_render_pass(
             color_attachments=[
                 {
@@ -472,19 +484,8 @@ class Raster:
         rp.draw_indexed(self._n_verts - self._n_opaque, 1, self._n_opaque, 0, 0)
         rp.end()
 
-    def _uniforms(
-        self,
-        view,
-        vfov,
-        width,
-        height,
-        light,
-        clear,
-        edges,
-        edge_width,
-        edge_translucent,
-    ):
-        """The 160-byte Uniforms struct (raster.wgsl) as flat float32."""
+    def _uniforms(self, view, vfov, width, height, light, clear, edges, edge_width):
+        """The Uniforms struct (raster.wgsl) as flat float32."""
         view = np.asarray(view, np.float64)
         zs = self._p @ view[2, :3] + view[2, 3]
         far = -float(zs.min(initial=0.0))
@@ -506,12 +507,19 @@ class Raster:
         # image plane, which the max(0, .) clamp folds away.
         d_near = max(0.0, -float(zs.max())) if len(zs) else 0.0
         extent = max(far - d_near, 1e-30)
-        flags = (1 if edges else 0) | (2 if edge_translucent else 0)
+        # the outline is HALF edge_width per facet (each facet inks its own
+        # half of every shared edge line), centered on the edge lines: an
+        # edge_width-wide line in SCENE units, half of it at the silhouettes
         u = np.zeros(40, np.float32)
         u[:16] = (proj @ view).astype(np.float32).T.ravel()  # column-major
         u[16:20], u[20] = [*np.asarray(light, np.float64), self._light_scale], self._sky
-        u[24:28] = [width, height, edge_width, flags]  # the view vec4
-        u[28:32] = [self._E, (far + 2.0 * pad) / extent, (-pad - d_near) / extent, 0.0]
+        u[26] = 0.5 * edge_width if edges else -1.0  # view.z; <= 0: outlines off
+        u[28:32] = [
+            self._K,
+            self._E,
+            (far + 2.0 * pad) / extent,
+            (-pad - d_near) / extent,
+        ]
         u[32:36] = [*clear[:3], 1.0 if clear[3] >= 1.0 else 0.0]
         return u
 
@@ -662,9 +670,8 @@ def render_rgba(
     light_scale=1.0,
     sky=0.0,
     opaque_bg=False,
-    edges=False,
-    edge_width=1.0,
-    edge_translucent=False,
+    edges=None,
+    edge_width=0.05,
     device=None,
 ):
     """Orthographic raster of the soup offscreen -> (H, W, 4) uint8,
@@ -683,11 +690,25 @@ def render_rgba(
 
     Any body with soup alpha < 1 (build_soup alphas) renders through the
     weighted-blended-OIT path and composites on the CPU; all-opaque soups
-    take the single-pass quantizing path, bit for bit.  `edges` draws ~1 px
-    black ink along each facet polygon's boundary (analytic per-sample
-    pixel distance, color only) on opaque bodies, or on translucent ones
-    too with edge_translucent=True."""
-    r = Raster(soup, occ, S, light_scale=light_scale, sky=sky, device=device)
+    take the single-pass quantizing path, bit for bit.  `edges` is the
+    soup's Facets template: passing it draws an `edge_width` SCENE-UNIT
+    wide black line centered on every facet boundary of the OPAQUE bodies
+    (an analytic per-fragment distance to the facet's edge lines in
+    facet-plane coordinates; the pixel-area coverage is exact; color
+    only).  The width is resolution independent -- fresnel's
+    `outline_width` semantics -- so a line covers the same slice of the
+    scene at every render size.
+
+    """
+    r = Raster(
+        soup,
+        occ,
+        S,
+        light_scale=light_scale,
+        sky=sky,
+        edges=edges,
+        device=device,
+    )
     clear = (*BG, 1.0) if opaque_bg else (0.0, 0.0, 0.0, 0.0)
     device = r.device
     fmt = wgpu.TextureFormat.rgba8unorm
@@ -712,9 +733,8 @@ def render_rgba(
             light,
             format=fmt,
             clear=clear,
-            edges=edges,
+            edges=edges is not None,
             edge_width=edge_width,
-            edge_translucent=edge_translucent,
         )
         img = _read_pixels(device, qtex, width, height, np.uint8)
         # resolved pixels are premultiplied by MSAA coverage (alpha = k/4);
@@ -740,9 +760,8 @@ def render_rgba(
         light,
         qtex.create_view(),
         clear,
-        edges,
+        edges is not None,
         edge_width,
-        edge_translucent,
     )
     device.queue.submit([enc.finish()])
     q_img = _read_pixels(device, qtex, width, height, np.uint8)
