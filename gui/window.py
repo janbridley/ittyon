@@ -353,7 +353,8 @@ def view(
 
     device = kwargs.pop("device", None)
     d_cut_diam = kwargs.pop("d_cut_diam", AO_CUTOFF_DIAM)
-    scene = Scene(
+    edge_width = kwargs.pop("edge_width", 0.05)  # the ink's one source of
+    scene = Scene(  # truth: both paths below re-inject it into the Viewer
         pos,
         quat,
         tindex,
@@ -362,7 +363,7 @@ def view(
         alphas,
         d_cut_diam=d_cut_diam,
         edges=bool(edges),
-        edge_width=kwargs.get("edge_width", 0.05),
+        edge_width=edge_width,
         device=device,
     )
     if tiles is False:  # the plain view-only window

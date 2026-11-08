@@ -33,10 +33,8 @@ class Tile:
     time; removing it there lets it be added elsewhere (its widgets are
     rebuilt, so keep tile state on `self`, not in the widgets)."""
 
-    title = ""  # the panel heading ("" -> the class name)
-
     def __init__(self, title=None):
-        self.title = title or type(self).__name__
+        self.title = title or type(self).__name__  # the panel heading
         self.sidebar = None  # the Sidebar hosting this tile (or None)
         self.holder = None  # the titled wx.StaticBox the Sidebar built
         self.sizer = None  # ... and its StaticBoxSizer

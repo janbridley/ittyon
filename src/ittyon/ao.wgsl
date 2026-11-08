@@ -1,9 +1,9 @@
 
 const PI: f32 = 3.14159274;
-// P.mode picks the neighbor scan that enumerates candidate pairs (the
-// per-pair math is identical in both):
-//   0 = the plain O(N^2) loop -- the auditable reference (and the A/B
-//       baseline of the grid measurements in the README)
+// P.mode picks the neighbor scan that enumerates candidate pairs; the
+// per-pair math (ao_step/sh_step) is one shared implementation:
+//   0 = the plain O(N^2) loop -- the auditable reference enumeration (and
+//       the A/B baseline of the grid measurements in the README)
 //   1 = uniform-grid cell lists, built in NumPy and uploaded as CSR
 //       (starts + sorted body ids); the shader walks only the cells that
 //       cover its cull ball.  The lists are SUPERSETS of the pairs that
@@ -145,16 +145,21 @@ fn blocks(j : u32, p : vec3<f32>) -> bool {
     }
     return (!miss) && (hi_t >= lo_t + 1e-7);        // HIT_EPS skips touching
 }
-// ---- one candidate pair each, factored out of the scans (identical
-// arithmetic to the fused loop).  The j == i skip lives in BOTH: a facet
-// must never occlude or shadow its own body.
+// ---- one candidate pair each, shared by both scans.  The j == i skip
+// lives in BOTH steps: a facet must never occlude or shadow its own body.
 fn ao_step(j : u32, i : u32, p : vec3<f32>, n_hat : vec3<f32>, rem : f32) -> f32 {
-    if (j == i) { return rem; }
+    // translucent occluders weight the occlusion product by alpha; an
+    // alpha <= 1e-6 occludes nothing; ao == 0 skips the half entirely
+    // (the shadows-only dispatch: occ output stays 0)
+    if (P.ao == 0u || j == i) { return rem; }
     let aj = body_alpha(j);
     if (aj > 1e-6) { return rem * (1.0 - min(aj * occ_by(j, p, n_hat), 1.0)); }
     return rem;
 }
 fn sh_step(j : u32, i : u32, S : f32, p : vec3<f32>) -> f32 {
+    // translucent occluders shadow by their transparency (Tachyon's
+    // shadowfilter multiplies (1 - opacity) per hit); an opaque blocker
+    // (alpha >= 1-1e-6) fully blocks
     if (j == i || S <= 0.0) { return S; }
     let aj = body_alpha(j);
     if (blocks(j, p)) { return select(0.0, S * (1.0 - aj), aj < 1.0 - 1e-6); }
@@ -174,17 +179,8 @@ fn facet_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     var S = 1.0;
     if (P.mode == 0u) {                 // the O(N^2) reference scan
         for (var j = 0u; j < P.n_bodies; j = j + 1u) {
-            if (j == i) { continue; }
-            let aj = body_alpha(j);
-            // translucent occluders shadow by their transparency (Tachyon's
-            // shadowfilter multiplies (1 - opacity) per hit), an opaque blocker
-            // (alpha >= 1-1e-6) fully blocks; alpha <= 1e-6 blocks nothing.
-            if (P.ao != 0u && aj > 1e-6) {
-                rem = rem * (1.0 - min(aj * occ_by(j, p, n_hat), 1.0));
-            }
-            if (S > 0.0 && blocks(j, p)) {
-                S = select(0.0, S * (1.0 - aj), aj < 1.0 - 1e-6);
-            }
+            rem = ao_step(j, i, p, n_hat, rem);
+            S = sh_step(j, i, S, p);
         }
     } else {                             // grid cell lists
         if (P.ao != 0u) {                // AO: 3D block around p's cell

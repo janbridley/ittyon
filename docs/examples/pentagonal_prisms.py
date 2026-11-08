@@ -155,11 +155,6 @@ def camera(pos, radius, width, height):
     return view, vfov
 
 
-def write_png(path, img):
-    """ittyon's PNG writer: (H, W, 4) uint8, straight alpha (stdlib)."""
-    return ittyon.write_png(path, img)
-
-
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--data", type=Path, default=DATA, help="GSD frame")
@@ -284,7 +279,7 @@ def main(argv=None):
         edges=facets if ink else None,
         edge_width=args.edges or 0.11,
     )
-    write_png(args.out, img)
+    ittyon.write_png(args.out, img)
     covered = (img[..., 3] > 0).mean()
     print(
         f"wrote {args.out} ({args.width}x{args.height}, "
