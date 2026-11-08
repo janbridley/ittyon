@@ -64,7 +64,6 @@ VIEW_DIR = np.array(
         np.sin(ELEVATION),
     ]
 )
-MARGIN = 0.55  # Viewport::zoomToBox ortho framing factor (10% margin)
 DATA = Path(__file__).resolve().parents[2] / "268.gsd"
 
 
