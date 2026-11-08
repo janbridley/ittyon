@@ -1,106 +1,86 @@
 """Body geometry: a convex template -> coplanar facets -> a flat-shaded soup.
 
-Bodies are translated + rotated (quaternion w, x, y, z; body -> world)
-copies of ONE convex template.  Occlusion and shadows are evaluated per
-FACET (flat shading): the hull's triangles are merged into coplanar convex
-polygons (a pentagonal prism's 16 triangles become 7 facets), each with an
-outward normal, plane offset and centroid — the shaded point.
+Bodies are translated + rotated (quaternion w, x, y, z; body -> world, via
+rowan) copies of ONE convex template.  Occlusion and shadows are evaluated
+per FACET (flat shading): the hull's triangles are merged into coplanar
+convex polygons (a pentagonal prism's 16 triangles become 7 facets), each
+with an outward normal, plane offset and centroid -- the shaded point.
 """
 
+from dataclasses import dataclass, field
+
 import numpy as np
+import rowan
+from coxeter.shapes import ConvexPolyhedron
 from scipy.spatial import ConvexHull
 
 
+@dataclass
 class Facets:
     """Coplanar facets of ONE convex template, body-local: verts (K, E, 3)
     polygons padded with vertex 0 beyond count[k] (E = max count), normal /
     offset the facet planes, centroid (K, 3) the polygon vertex mean (the
-    AO/shadow sample point), v the template vertices, faces its outward
-    hull triangles, tri_facet their facet indices, r_b the cull radius."""
+    AO/shadow sample point), v the template vertices, faces its outward fan
+    triangles, tri_facet their facet indices, r_b the cull radius."""
 
-    def __init__(
-        self, verts, count, normal, offset, centroid, v, faces, tri_facet, r_b
-    ):
-        self.verts, self.count = verts, count
-        self.normal, self.offset, self.centroid = normal, offset, centroid
-        self.v, self.faces, self.tri_facet = v, faces, tri_facet
-        self.r_b = r_b
-        self.K, self.E = verts.shape[0], verts.shape[1]
+    verts: np.ndarray  # (K, E, 3) CCW-from-outside polygons, vertex-0 padded
+    count: np.ndarray  # (K,) corner counts
+    normal: np.ndarray  # (K, 3) unit outward facet normals
+    offset: np.ndarray  # (K,) plane supports n . v
+    centroid: np.ndarray  # (K, 3) polygon vertex means (shade sample points)
+    v: np.ndarray  # (P, 3) the template vertices as given
+    faces: np.ndarray  # (T, 3) outward fan triangles indexing v
+    tri_facet: np.ndarray  # (T,) the facet each triangle belongs to
+    r_b: float  # template circumradius (the per-body cull radius)
+
+    K: int = field(init=False)  # facet count
+    E: int = field(init=False)  # max corners per facet
+
+    def __post_init__(self):
+        self.K, self.E = self.verts.shape[:2]
 
 
 def quat_to_matrix(quat):
-    """Unit-quaternion (w, x, y, z) rotation matrices R, v_world = R @ v_body."""
-    q = np.asarray(quat, np.float64)
-    q = q / np.linalg.norm(q, axis=-1, keepdims=True)
-    w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
-    m = np.empty(q.shape[:-1] + (3, 3), np.float64)
-    m[..., 0, 0] = 1 - 2 * (y * y + z * z)
-    m[..., 0, 1] = 2 * (x * y - w * z)
-    m[..., 0, 2] = 2 * (x * z + w * y)
-    m[..., 1, 0] = 2 * (x * y + w * z)
-    m[..., 1, 1] = 1 - 2 * (x * x + z * z)
-    m[..., 1, 2] = 2 * (y * z - w * x)
-    m[..., 2, 0] = 2 * (x * z - w * y)
-    m[..., 2, 1] = 2 * (y * z + w * x)
-    m[..., 2, 2] = 1 - 2 * (x * x + y * y)
-    return m
+    """Unit-quaternion (w, x, y, z) rotation matrices R, v_world = R @ v_body
+    (rowan's conversion; input is normalized first)."""
+    return rowan.to_matrix(rowan.normalize(np.asarray(quat, np.float64)))
 
 
-def extract_facets(tmpl_v, coplanar_tol=1e-6):
-    """Hull the template vertices and merge coplanar triangles into convex
-    facets (scipy's hull does not guarantee winding, slivers are
-    dropped).  Facets are wound counter-clockwise seen from OUTSIDE the
-    body, so front-facing polygons evaluate negative in the Lambert
+def extract_facets(tmpl_v):
+    """Hull the template vertices and merge coplanar hull triangles into
+    convex facets (coxeter's ConvexPolyhedron: unit outward normals,
+    polygons wound counter-clockwise seen from OUTSIDE the body, exactly
+    coplanar triangles merged; vertices interior to the hull are ignored).
+    Front-facing polygons so wound evaluate negative in the Lambert
     projected-solid-angle sum, which the occlusion formula negates."""
     v = np.asarray(tmpl_v, np.float64)
-    tf = ConvexHull(v).simplices.astype(np.int64)
-    c = v[tf]
-    fn = np.cross(c[:, 1] - c[:, 0], c[:, 2] - c[:, 0])
-    flip = np.einsum("fi,fi->f", fn, c.mean(1) - v.mean(0)) < 0
-    tf[flip] = tf[flip][:, ::-1]  # outward winding
-    keep = 0.5 * np.linalg.norm(fn, axis=1) > 1e-9  # drop slivers
-    tf, tri = tf[keep], v[tf[keep]]
-    fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    fn /= np.linalg.norm(fn, axis=1, keepdims=True)
-    off = np.einsum("fi,fi->f", fn, tri[:, 0])
-    key = np.round(np.concatenate([fn, off[:, None]], 1) / coplanar_tol).astype(
-        np.int64
-    )
-    _, tri_facet = np.unique(key, axis=0, return_inverse=True)
-    K = int(tri_facet.max()) + 1
-    polys, counts, normals, offsets = [], [], [], []
-    for k in range(K):
-        m = tri_facet == k
-        n = fn[m][0]
-        if not (n @ (tri[m].mean((0, 1)) - v.mean(0)) > 0):
-            raise ValueError("inward facet normal (hull winding bug?)")
-        pts = np.unique(np.round(tri[m].reshape(-1, 3), 9), axis=0)
-        e1 = np.cross(n, [0.0, 0.0, 1.0])  # facet basis, e1 x e2 = n
-        if np.linalg.norm(e1) < 1e-8:
-            e1 = np.array([1.0, 0.0, 0.0])
-        e1 = e1 / np.linalg.norm(e1)
-        rel = pts - pts.mean(0)
-        polys.append(pts[np.argsort(np.arctan2(rel @ np.cross(n, e1), rel @ e1))])
-        counts.append(len(pts))  # CCW from outside
-        normals.append(n)
-        offsets.append(float(n @ pts[0]))
-    E = max(counts)
-    pad = np.empty((len(polys), E, 3))
-    for k, p in enumerate(polys):
-        pad[k, : counts[k]] = p
-        pad[k, counts[k] :] = p[0]  # harmless duplicates
-    r_b = float(np.linalg.norm(v - v.mean(0), axis=1).max())
-    cents = np.array([p.mean(0) for p in polys])
+    hull_ids = np.sort(ConvexHull(v).vertices)  # coxeter takes hull points only
+    poly = ConvexPolyhedron(v[hull_ids])
+    eq = poly.equations  # (K, 4): unit outward normal and d, n . x + d = 0
+    # a deterministic facet order (lexicographic in the plane), so scenes
+    # render identically across hull implementations
+    order = np.lexsort((eq[:, 3], eq[:, 2], eq[:, 1], eq[:, 0]))
+    eq = eq[order]
+    faces = [hull_ids[np.asarray(poly.faces[k])] for k in order]
+    count = np.array([len(f) for f in faces], np.int64)
+    K, E = len(faces), int(count.max())
+    pad = np.empty((K, E, 3))
+    for k, f in enumerate(faces):  # pad short polygons with their vertex 0
+        pad[k, : count[k]] = v[f]
+        pad[k, count[k] :] = v[f[0]]
+    tri = np.concatenate(  # the fan (0, i, i+1) of every convex polygon
+        [np.stack([np.full(len(f) - 2, f[0]), f[1:-1], f[2:]], 1) for f in faces]
+    ).astype(np.int64)
     return Facets(
         pad,
-        np.array(counts, np.int64),
-        np.array(normals),
-        np.array(offsets),
-        cents,
+        count,
+        eq[:, :3],  # unit outward normals
+        -eq[:, 3],  # plane supports (n . x + d = 0 -> -d)
+        np.array([v[f].mean(0) for f in faces]),
         v,
-        tf,
-        tri_facet,
-        r_b,
+        tri,
+        np.repeat(np.arange(K, dtype=np.int64), count - 2),
+        float(np.linalg.norm(v - v.mean(0), axis=1).max()),
     )
 
 
@@ -120,8 +100,7 @@ SOUP_DTYPE = np.dtype(
 
 
 def _basis(n):
-    """Orthonormal in-plane basis rows (e1, e2) with e1 x e2 = n -- the same
-    basis extract_facets sorts its polygons in."""
+    """Orthonormal in-plane basis rows (e1, e2) with e1 x e2 = n."""
     e1 = np.cross(n, [0.0, 0.0, 1.0])
     if np.linalg.norm(e1) < 1e-8:
         e1 = np.array([1.0, 0.0, 0.0])
@@ -129,7 +108,7 @@ def _basis(n):
 
 
 def facet_corner_uv(fac):
-    """Facet-plane (u, v) of each soup corner (3F, 2), in the facet's own
+    """Facet-plane (u, v) of each soup corner (3T, 2), in the facet's own
     basis about its centroid: interpolating it across a triangle gives the
     exact body-local plane coordinate of the shaded point."""
     uv = np.zeros((3 * len(fac.faces), 2))
