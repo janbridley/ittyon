@@ -104,6 +104,9 @@ light = om.key_light_dir(view)  # OVITO's default headlight
 occ, S = om.compute(pos, quat, fac, light)  # exact AO + shadows (GPU)
 #                    alpha=per_body_opacity  <- one-alpha physics (optional)
 
+vfov = om.fit_vfov(box_w, box_h, height / width)  # zoomToBox's ortho rule
+#       (the vertical half-extent that frames view-space box extents, 0.55 margin)
+
 img = om.render_rgba(  # -> (H, W, 4) uint8, straight alpha
     soup,
     occ,
@@ -128,9 +131,10 @@ tachyon's ortho rays, which only register hits at `t > 0`.
 
 `render_rgba` takes any flat `occ`/`S` arrays, so tests (and callers) can inject known
 values; `compute`'s arrays are indexed in the same body-major facet-slot order the soup
-carries per vertex. Requires numpy, scipy, and wgpu. The GPU kernels live in standalone,
-lintable files loaded verbatim at import: `src/ovmini/ao.wgsl` (the AO + shadow compute
-pass) and `src/ovmini/raster.wgsl` (the raster shader).
+carries per vertex. Requires numpy, scipy, rowan (quaternions), coxeter (the template
+hull's coplanar facets), and wgpu. The GPU kernels live in standalone, lintable files
+loaded verbatim at import: `src/ovmini/ao.wgsl` (the AO + shadow compute pass) and
+`src/ovmini/raster.wgsl` (the raster shader).
 
 ## Interactive view (`uv sync --group view`)
 
