@@ -52,7 +52,9 @@ def get_device() -> wgpu.GPUDevice:
     return _DEVICE
 
 
-def look_at(eye: ArrayLike, target: ArrayLike, up: tuple = (0.0, 0.0, 1.0)) -> np.ndarray:
+def look_at(
+    eye: ArrayLike, target: ArrayLike, up: tuple = (0.0, 0.0, 1.0)
+) -> np.ndarray:
     """Right-handed view matrix, camera looking down -z (any up hint).
 
     For the orthographic camera the EYE is the image-window center:
@@ -77,7 +79,12 @@ def look_at(eye: ArrayLike, target: ArrayLike, up: tuple = (0.0, 0.0, 1.0)) -> n
     return M
 
 
-def fit_vfov(box_w: float, box_h: float, height_over_width: float, margin: float = 0.55) -> float:
+def fit_vfov(
+    box_w: float,
+    box_h: float,
+    height_over_width: float,
+    margin: float = 0.55,
+) -> float:
     """OVITO `zoomToBox`'s orthographic framing rule: the vertical
     half-extent (Viewport.fov, world units) that fits a box of view-space
     extents `box_w` x `box_h` into a frame of the given height/width ratio,
