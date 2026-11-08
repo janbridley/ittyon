@@ -1,7 +1,8 @@
 # ovmini
 
 A minimal, auditable renderer in the style of OVITO's **Tachyon** backend for scenes of
-congruent convex bodies, with **exact analytic ambient occlusion and key-light shadows**
+congruent convex bodies under an **orthographic camera**, with **exact analytic ambient
+occlusion and key-light shadows**
 
 ## The shading model
 
@@ -15,18 +16,18 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
 `sky = 0`, `light_scale = 1` degenerates to the plain `medium_shader`
 `col = C * (0.3 + 0.8 * 0.9 * max(N.L, 0))`.
 
-| element      | value                                                               | source                                                           |
-| ------------ | ------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| key light    | latitude +10°, longitude −10°, view-space → camera-locked headlight | OVITO manual, *Light direction* [4]                              |
-| light color  | gray (0.9, 0.9, 0.9)                                                | `direct_light_intensity` [1] [3]                                 |
-| material     | ambient 0.3, diffuse 0.8, specular 0                                | `getTachyonTexture()` [1]                                        |
-| AO on        | direct light rescaled ×0.2, sky 0.8                                 | `rt_rescale_lights(0.2)`, `ambient_occlusion_brightness` [1] [3] |
-| N·L gate     | contributions below 0.001959 dropped                                | tachyon `MINCONTRIB` [2]                                         |
-| quantization | clamp + `trunc(255·c)`, no gamma                                    | tachyon `trace.c` [2]                                            |
-| shading      | double-sided (normal flipped to the ray)                            | tachyon `tri_normal`, `triangle.c` [2]                           |
-| AA           | 4× MSAA, hardware resolve (2× fails on Metal)                       | flat facets: AA is an edge effect                                |
-| camera       | ortho by default (`ortho_vfov`: `Viewport.fov` = vertical half-extent in world units); `perspective_vfov` also available (vertical fov) | `Viewport.h` [5]; tachyon `camera.c` [2] |
-| background   | transparent; `(1,1,1)` when opaque                                  | `RenderSettings.cpp` [5]                                         |
+| element      | value                                                                                                                             | source                                                           |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| key light    | latitude +10°, longitude −10°, view-space → camera-locked headlight                                                               | OVITO manual, *Light direction* [4]                              |
+| light color  | gray (0.9, 0.9, 0.9)                                                                                                              | `direct_light_intensity` [1] [3]                                 |
+| material     | ambient 0.3, diffuse 0.8, specular 0                                                                                              | `getTachyonTexture()` [1]                                        |
+| AO on        | direct light rescaled ×0.2, sky 0.8                                                                                               | `rt_rescale_lights(0.2)`, `ambient_occlusion_brightness` [1] [3] |
+| N·L gate     | contributions below 0.001959 dropped                                                                                              | tachyon `MINCONTRIB` [2]                                         |
+| quantization | clamp + `trunc(255·c)`, no gamma                                                                                                  | tachyon `trace.c` [2]                                            |
+| shading      | double-sided (normal flipped to the ray)                                                                                          | tachyon `tri_normal`, `triangle.c` [2]                           |
+| AA           | 4× MSAA, hardware resolve (2× fails on Metal)                                                                                     | flat facets: AA is an edge effect                                |
+| camera       | orthographic only: `Viewport.fov` = vertical half-extent in world units; near/far auto-fit; the image plane through the eye clips | `Viewport.h` [5]; tachyon `camera.c` [2]                         |
+| background   | transparent; `(1,1,1)` when opaque                                                                                                | `RenderSettings.cpp` [5]                                         |
 
 ## Mathematics
 
@@ -56,49 +57,42 @@ import numpy as np
 import ovmini as om
 
 fac = om.extract_facets(template_vertices)  # hull -> coplanar facets
+soup = om.build_soup(pos, quat, typeid, fac, colors)  # flat-shaded soup
+
+view = om.look_at(center, center + view_dir, (0, 0, 1))  # ortho camera:
+# the eye is the image-window center; only it and the view direction matter
+light = om.key_light_dir(view)  # OVITO's default headlight
 occ, S = om.compute(pos, quat, fac, light)  # exact AO + shadows (GPU)
 
-soup = om.build_soup(pos, quat, typeid, fac, colors)  # flat-shaded triangle soup
-
-
-def look_at(eye, target, up):  # camera (any convention)
-    eye = np.asarray(eye, float)
-    f = np.asarray(target, float) - eye
-    f /= np.linalg.norm(f)
-    r = np.cross(f, up)
-    r /= np.linalg.norm(r)
-    u = np.cross(r, f)
-    M = np.eye(4)
-    M[0, :3], M[1, :3], M[2, :3] = r, u, -f
-    M[:3, 3] = -M[:3, :3] @ eye
-    return M
-
-
-light = om.key_light_dir(eye, target)  # OVITO's default headlight
-# ORTHOGRAPHIC (the default here): vfov is the vertical HALF-extent in
-# world units (OVITO's orthogonal Viewport.fov).  For OVITO's default
-# perspective view use om.perspective_vfov(35.0, w / h, 0.1, 500.0).
-vp = om.ortho_vfov(12.0, w / h, 0.1, 500.0) @ look_at(eye, target, (0, 0, 1))
 img = om.render_rgba(  # -> (H, W, 4) uint8, straight alpha
     soup,
     occ,
     S,
     w,
     h,
-    vp,
+    view,
+    fov_y,  # vertical half-extent of the view, in world units
     light,
     light_scale=om.AO_LIGHT_SCALE,
     sky=om.AO_SKY,
 )
 ```
 
+The renderer is **orthographic only**, so the projection is not part of the API:
+`render_rgba` composes it from `fov_y` (OVITO's ortho `Viewport.fov` — the view spans
+`-fov_y..+fov_y` vertically and `±fov_y·w/h` horizontally) and from the soup's
+view-space depth span, so there is no aspect or near/far to pick and the scene can never
+clip itself. Geometry behind the image plane (through the eye) is not drawn, matching
+tachyon's ortho rays, which only register hits at `t > 0`.
+
 `render_rgba` takes any flat `occ`/`S` arrays, so tests (and callers) can inject known
 values; `compute`'s arrays are indexed in the same body-major facet-slot order the soup
 carries per vertex. Requires numpy, scipy, and wgpu.
 
 A complete runnable pipeline — reading the 13 824-prism GSD frame `268.gsd`, coloring
-type 0 `#71618D` and type 1 `#FF9B7D`, auto-framing the camera at OVITO's default fov —
-is [`docs/examples/pentagonal_prisms.py`](docs/examples/pentagonal_prisms.py).
+type 0 `#71618D` and type 1 `#FF9B7D`, auto-framing the ortho camera by
+`zoomToBox`'s rule — is
+[`docs/examples/pentagonal_prisms.py`](docs/examples/pentagonal_prisms.py).
 
 ## Validation (`.venv/bin/python -m pytest`)
 
@@ -116,10 +110,14 @@ is [`docs/examples/pentagonal_prisms.py`](docs/examples/pentagonal_prisms.py).
   (including the `C·0.3` buried floor, the MINCONTRIB gate, truncating quantization on
   x.5 values, transparent/opaque background, k/4 coverage alphas) and an end-to-end
   facet-slot wiring check.
+- **Ortho camera**: framing and linearity checked through rendered pixels, moving the
+  eye along the view axis changes no byte, depth ordering of stacked bodies, and
+  geometry behind the image plane clips (tachyon's `t > 0` ortho rays).
 
 ## Scope (deliberately minimal)
 
-Included: the exact AO + shadow kernel, the Tachyon raster semantics, one convex
+Included: the exact AO + shadow kernel, the Tachyon raster semantics under one
+orthographic camera, one convex
 template per scene (per-type *colors* still select by typeid), the multiplicative
 occluder rule, opaque bodies, transparent or white background.
 
@@ -134,14 +132,18 @@ claims against the actual code, defaults against the current documentation):
    0.3, diffuse 0.8, specular 0), the gray light of intensity
    `defaultLightSourceIntensity` (default 0.9), `rt_rescale_lights(scene, 0.2)`, the sky
    color `ambientOcclusionBrightness` (default 0.8), full vs medium shader selection,
-   and `rt_camera_zoom(0.5/tan(fov/2))`:
+   and `rt_camera_zoom(0.5/fov)` in the orthographic branch (`0.5/tan(fov/2)` in the
+   perspective branch, which this renderer dropped):
    <https://gitlab.com/jamestiotio/ovito/-/blob/v2.9.0/src/plugins/tachyon/renderer/TachyonRenderer.cpp>
 2. Tachyon 0.99 as bundled with OVITO — `tachyon.h` (`MINCONTRIB 0.001959`, the
    `rt_camera_zoom` semantics), `trace.c` (`(int)(c*255.0)` + clamp, no gamma),
    `shade.c` (`medium_shader`/`full_shader`, the `inten > MINCONTRIB` gate, the AO `2/N`
    prescale whose unoccluded expectation is 1), `triangle.c` (`tri_normal` flips the
    normal toward the incoming ray), `light.c` (a directional light's `shade_diffuse`
-   returns the raw `N·L`):
+   returns the raw `N·L`), `camera.c` (`py = 1/zoom`, so OVITO's ortho `zoom = 0.5/fov`
+   yields an image height of `2·fov`, the vertical half-extent; `cam_orthographic_ray`
+   fires parallel rays from the image plane through the camera position —
+   `projcent = center` — and, with `intersect.c`, only registers `t > 0` hits):
    <https://github.com/Compizfox/ovito-tachyon/tree/master/src/3rdparty/tachyon/tachyon>
 3. OVITO Python reference, `ovito.vis.TachyonRenderer` — current Pro defaults
    (`direct_light_intensity` 0.9, `ambient_occlusion_brightness` 0.8):
@@ -150,10 +152,12 @@ claims against the actual code, defaults against the current documentation):
    is 10° latitude and −10° longitude", positive latitude up, positive longitude right:
    <https://docs.ovito.org/reference/rendering/render_settings.html>
 5. OVITO core sources — `viewport/Viewport.h` ("Vertical camera angle in radians ... if
-   the viewport uses a perspective projection"), `viewport/Viewport.cpp`
-   (`DEFAULT_PERSPECTIVE_FIELD_OF_VIEW = 35°`, and `zoomToBox`'s
-   `dist = size.length()/2 / tan(fov/2)`), `rendering/RenderSettings.cpp` (background
-   `Color(1,1,1)`, "Transparent background" = `generateAlphaChannel`):
+   the viewport uses a perspective projection", and the ortho `fov` "in world units"),
+   `viewport/Viewport.cpp` (`Matrix4::ortho(-fov/aspect, ..., -fov, fov, ...)` — the
+   ortho `fov` is the vertical half-extent; `zoomToBox`'s `0.55` framing factor and
+   camera-at-box-center; `computeProjectionParameters` derives znear/zfar from the
+   view-space scene box), `rendering/RenderSettings.cpp` (background `Color(1,1,1)`,
+   "Transparent background" = `generateAlphaChannel`):
    <https://github.com/Compizfox/ovito-tachyon/tree/master/src/ovito/core>
 6. Lambert's 1760 polygon formula, restated in modern terms by Heitz 2022, "Real-Time
    Shading with Free-Form Planar Area Lights Using LTCs", JCGT 11(1), and Arvo 1995,

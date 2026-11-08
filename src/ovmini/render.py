@@ -1,4 +1,5 @@
-"""The Tachyon-style raster path: OVITO's diffuse renderer in one pass.
+"""The Tachyon-style raster path: OVITO's diffuse renderer in one pass,
+under an orthographic-only camera.
 
 Tachyon's full_shader under OVITO's hardcoded defaults, with a(p) and S(p)
 taken analytically from ao_gpu:
@@ -7,7 +8,9 @@ taken analytically from ao_gpu:
 
 sky = 0 and light_scale = 1 give the plain medium_shader.  Quantization is
 trunc(255 c) with no gamma, the headlight is camera-locked, shading is
-double-sided, AA is 4x MSAA (sources in the README).
+double-sided, AA is 4x MSAA (sources in the README).  The ortho projection
+(OVITO's Viewport.fov = vertical half-extent in world units, depth bracket
+from the image plane to the scene) is composed inside render_rgba.
 """
 
 import math
@@ -80,57 +83,38 @@ def get_device():
     return _DEVICE
 
 
-def perspective_vfov(fov_y_deg, aspect, near, far):
-    """OVITO/Tachyon perspective camera: VERTICAL fov (Viewport.fov
-    semantics; Tachyon zoom = 0.5/tan(fov/2)); WebGPU depth range [0,1],
-    right-handed."""
-    f = 1.0 / math.tan(math.radians(fov_y_deg) / 2.0)
-    return np.array(
-        [
-            [f / aspect, 0.0, 0.0, 0.0],
-            [0.0, f, 0.0, 0.0],
-            [0.0, 0.0, far / (near - far), -(far * near) / (far - near)],
-            [0.0, 0.0, -1.0, 0.0],
-        ],
-        np.float32,
-    )
+def look_at(eye, target, up=(0.0, 0.0, 1.0)):
+    """Right-handed view matrix, camera looking down -z (any up hint).
 
-
-def ortho_vfov(vfov, aspect, near, far):
-    """OVITO/Tachyon ORTHOGRAPHIC camera, the default view here: vfov is
-    the vertical field of view in WORLD UNITS -- the HALF-height of the
-    view (Viewport.h: "the field of view in the vertical direction in
-    world units"; Viewport.cpp calls Matrix4::ortho(-fov/aspect, fov/
-    aspect, -fov, fov, ...), and its TachyonRenderer passes zoom =
-    0.5/fov, which tachyon camera.c turns into a full image height of
-    1/zoom = 2*fov).  aspect = width/height sets the horizontal
-    half-extent vfov*aspect.  WebGPU depth range [0,1], right-handed;
-    w stays 1, so nothing scales with distance."""
-    return np.array(
-        [
-            [1.0 / (vfov * aspect), 0.0, 0.0, 0.0],
-            [0.0, 1.0 / vfov, 0.0, 0.0],
-            [0.0, 0.0, -1.0 / (far - near), -near / (far - near)],
-            [0.0, 0.0, 0.0, 1.0],
-        ],
-        np.float32,
-    )
-
-
-def key_light_dir(eye, target, up_world=(0.0, 0.0, 1.0)):
-    """Direction TO OVITO's default key light (KeyLightSettings.h: lat +10,
-    lon -10 in view space): a camera-locked headlight behind the camera, up
-    and to the left."""
+    For the orthographic camera the EYE is the image-window center:
+    tachyon's ortho rays start on the plane through the camera position
+    (camera.c: projcent = center for RT_PROJECTION_ORTHOGRAPHIC) and only
+    register hits at t > 0, so the distance to target never matters --
+    only where the window sits and which way it looks."""
     eye = np.asarray(eye, np.float64)
-    fwd = np.asarray(target, np.float64) - eye
-    fwd /= np.linalg.norm(fwd)
-    right = np.cross(fwd, np.asarray(up_world, np.float64))
-    right /= np.linalg.norm(right)
-    up = np.cross(right, fwd)
+    f = np.asarray(target, np.float64) - eye
+    f /= np.linalg.norm(f)
+    r = np.cross(f, np.asarray(up, np.float64))
+    r /= np.linalg.norm(r)
+    u = np.cross(r, f)
+    M = np.eye(4)
+    M[0, :3], M[1, :3], M[2, :3] = r, u, -f
+    M[:3, 3] = -M[:3, :3] @ eye
+    return M
+
+
+def key_light_dir(view):
+    """Direction TO OVITO's default key light (render settings: latitude
+    +10, longitude -10 in view space): a camera-locked headlight behind the
+    camera, up and to the left.  The light is directional, so only the
+    camera ORIENTATION matters -- take it from the same look_at view matrix
+    render_rgba receives."""
+    V = np.asarray(view, np.float64)
+    right, up, fwd = V[0, :3], V[1, :3], -V[2, :3]
     lat, lon = -KEY_LIGHT_LAT, KEY_LIGHT_LON + math.pi
     d_view = np.array(
         [math.cos(lat) * math.sin(lon), math.sin(lat), math.cos(lat) * math.cos(lon)]
-    )  # (0.171, -0.174, -0.970)
+    )  # (0.171, -0.174, -0.970): right, down, into the scene
     return -(d_view[0] * right + d_view[1] * up + d_view[2] * (-fwd))
 
 
@@ -182,19 +166,45 @@ def render_rgba(
     S,
     width,
     height,
-    view_proj,
+    view,
+    vfov,
     light,
     light_scale=1.0,
     sky=0.0,
     opaque_bg=False,
     device=None,
 ):
-    """Rasterize the soup offscreen -> (H, W, 4) uint8, straight alpha.
+    """Orthographic raster of the soup offscreen -> (H, W, 4) uint8,
+    straight alpha.
 
-    `soup` from geometry.build_soup, `occ`/`S` flat arrays (ao_gpu.compute or
-    injected).  Defaults give the medium_shader; light_scale=AO_LIGHT_SCALE
-    and sky=AO_SKY give the full_shader.  Transparent background unless
-    opaque_bg."""
+    `view` from look_at and `vfov`, OVITO's orthographic Viewport.fov: the
+    vertical HALF-extent of the view in world units (the horizontal
+    half-extent is vfov * width / height; the image spans -vfov..+vfov).
+    The projection is composed here -- nothing to pick and nothing to get
+    wrong: the depth bracket runs from the image plane to the deepest
+    vertex in front of it, so the soup can never clip itself, and geometry
+    behind the plane is not drawn, like tachyon's t > 0 ortho rays.
+    `occ`/`S` flat arrays (ao_gpu.compute or injected).  Defaults give the
+    medium_shader; light_scale=AO_LIGHT_SCALE and sky=AO_SKY give the
+    full_shader.  Transparent background unless opaque_bg."""
+    if not vfov > 0:
+        raise ValueError(f"vfov (vertical half-extent) must be > 0, got {vfov!r}")
+    view = np.asarray(view, np.float64)
+    # view-space z of every vertex; <= 0 via `initial` (geometry behind the
+    # image plane clips away, an empty soup renders empty)
+    zs = soup["p"] @ view[2, :3] + view[2, 3]
+    far = -float(zs.min(initial=0.0))
+    pad = 1e-5 * (far + 1.0)  # margin against float32 rounding at both ends
+    proj = np.array(
+        [
+            [1.0 / (vfov * (width / height)), 0.0, 0.0, 0.0],
+            [0.0, 1.0 / vfov, 0.0, 0.0],
+            # z = -pad -> depth 0 (the image plane), z = -(far + pad) -> 1
+            [0.0, 0.0, -1.0 / (far + 2.0 * pad), pad / (far + 2.0 * pad)],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    )
+    view_proj = (proj @ view).astype(np.float32)
     device = device or get_device()
     vbuf = _buf(device, soup.tobytes(), wgpu.BufferUsage.VERTEX)
     fbuf = _buf(
@@ -205,7 +215,7 @@ def render_rgba(
         wgpu.BufferUsage.STORAGE,
     )
     u = np.zeros(32, np.float32)
-    u[:16] = np.asarray(view_proj, np.float32).T.ravel()  # WGSL: column-major
+    u[:16] = view_proj.T.ravel()  # WGSL: column-major
     u[16:20], u[20] = [*np.asarray(light, np.float64), light_scale], sky
     ubuf = _buf(device, u.tobytes(), wgpu.BufferUsage.UNIFORM)
     pipe = _pipeline(device)

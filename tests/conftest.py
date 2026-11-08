@@ -11,20 +11,8 @@ import ovmini as om
 
 EPS = 1e-9
 
-
-# ------------------------------------------------------------------ camera ---
-def look_at(eye, target, up):
-    """Right-handed view matrix, camera looking down -z (generic test helper)."""
-    eye = np.asarray(eye, np.float64)
-    f = np.asarray(target, np.float64) - eye
-    f /= np.linalg.norm(f)
-    r = np.cross(f, up)
-    r /= np.linalg.norm(r)
-    u = np.cross(r, f)
-    M = np.eye(4)
-    M[0, :3], M[1, :3], M[2, :3] = r, u, -f
-    M[:3, 3] = -M[:3, :3] @ eye
-    return M
+# The camera (om.look_at) and om.key_light_dir come from the package; the
+# references below are the test-only ground truth.
 
 
 # ------------------------------------------------------- Monte-Carlo tools ---

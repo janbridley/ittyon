@@ -6,13 +6,13 @@ import pytest
 
 import ovmini as om
 from ovmini.geometry import Facets, SOUP_DTYPE
-from conftest import cube_template, look_at, prism_template, random_scene
+from conftest import cube_template, prism_template, random_scene
 
 C = np.array([1.0, 0.5, 0.25])  # channels land on x.5 / x.25 values
 EYE, W, H = np.array([0.0, 0, 10.0]), 64, 64
-VP = (
-    om.perspective_vfov(30.0, 1.0, 0.1, 100.0) @ look_at(EYE, [0, 0, 0], [0, 1, 0])
-).astype(np.float32)
+# distance-free ortho camera: any eye along +z looking at the origin works
+VIEW = om.look_at(EYE, [0, 0, 0], (0, 1, 0))
+VFOV = 8.0  # vertical half-extent in world units (frame spans y in [-8, 8])
 
 
 def tri_facets():
@@ -39,8 +39,30 @@ def render(
         np.zeros((1, 3)), np.array([[1.0, 0, 0, 0]]), np.zeros(1, int), fac, [color]
     )
     return om.render_rgba(
-        soup, occ, S, W, H, VP, light, light_scale, sky, opaque_bg, device=device
+        soup,
+        occ,
+        S,
+        W,
+        H,
+        VIEW,
+        VFOV,
+        light,
+        light_scale,
+        sky,
+        opaque_bg,
+        device=device,
     ), soup
+
+
+def pixel_of(view, vfov, p, w, h):
+    """(x, y) pixel of world point p under the ortho camera (view @ p ->
+    ndc = (cx / (vfov*w/h), cy / vfov) -> pixels)."""
+    c = view[:3, :3] @ np.asarray(p, float) + view[:3, 3]
+    ndc = (c[0] / (vfov * w / h), c[1] / vfov)
+    return (
+        int(round((ndc[0] * 0.5 + 0.5) * (w - 1))),
+        int(round(h - 1 - (ndc[1] * 0.5 + 0.5) * (h - 1))),
+    )
 
 
 def expected(lam, a, s, light_scale, sky, color=C):
@@ -125,44 +147,78 @@ def test_backgrounds_and_msaa_coverage_alpha(device):
 
 
 def test_camera_and_key_light():
-    """OVITO's vertical-fov projection and the default key-light direction."""
-    vp = VP.astype(np.float64)
+    """The ortho camera maps the world half-extents to NDC (Viewport.fov =
+    vertical half-extent), and the default key light follows the camera
+    orientation only -- the same look_at matrix render_rgba gets."""
     for p, ndc in [
-        ([0, 0, 0], (0.0, 0.0)),  # target at center
-        ([0, np.tan(np.deg2rad(15)) * 10, 0], (0.0, 1.0)),
+        ([0, 0, 0], (0.0, 0.0)),  # the target: frame center
+        ([0, VFOV, 0], (0.0, 1.0)),  # +vfov: top edge of the frame
+        ([VFOV, 0, 0], (1.0, 0.0)),  # +vfov*w/h (square frame): right edge
+        ([0, 0, -7.0], (0.0, 0.0)),  # depth never moves a pixel (ortho)
     ]:
-        q = vp @ np.array([*p, 1.0])
-        assert np.allclose(q[:2] / q[3], ndc, atol=1e-3)
-    L = om.key_light_dir(EYE, [0, 0, 0], (0, 1, 0))
+        c = VIEW[:3, :3] @ np.asarray(p, float) + VIEW[:3, 3]
+        assert np.allclose((c[0] / (VFOV * W / H), c[1] / VFOV), ndc, atol=1e-9)
+    L = om.key_light_dir(VIEW)
     assert L == pytest.approx([-0.1710, 0.1736, 0.9698], abs=5e-5)
     assert np.linalg.norm(L) == pytest.approx(1.0)
-    assert L @ (EYE - np.zeros(3)) > 0  # toward the camera: a headlight
+    assert L @ (-VIEW[2, :3]) < 0  # toward the camera: a headlight
 
 
-def test_ortho_camera_semantics():
-    """ortho_vfov is OVITO's orthogonal Viewport.fov: vfov is the vertical
-    HALF-extent in world units (visible height 2*vfov), the horizontal
-    half-extent is vfov*aspect, z maps -near -> 0 and -far -> 1, and w is 1:
-    screen position does not depend on distance."""
-    vfov, aspect = 2.0, 2.0  # half-extents: 2 vertical, 4 horizontal
-    vp = om.ortho_vfov(vfov, aspect, 0.1, 100.0).astype(np.float64)
-    for dist in (1.0, 10.0, 70.0):  # same screen position at any depth
-        q = vp @ np.array([0.0, vfov, -dist, 1.0])
-        assert np.allclose(q[:3], [0.0, 1.0, (dist - 0.1) / 99.9], atol=1e-6)
-        assert q[3] == 1.0  # no perspective divide: w stays 1
-    q = vp @ np.array([vfov * aspect, 0.0, -5.0, 1.0])
-    assert np.allclose(q[:2], [1.0, 0.0], atol=1e-6)
-    assert (vp @ np.array([0, 0, -0.1, 1.0]))[2] == pytest.approx(0.0, abs=1e-7)
-    assert (vp @ np.array([0, 0, -100.0, 1.0]))[2] == pytest.approx(1.0, abs=1e-7)
-    # linear: doubling the half-extent halves the on-screen size
-    vp2 = om.ortho_vfov(2 * vfov, aspect, 0.1, 100.0).astype(np.float64)
-    p = np.array([0.0, 3.0, -10.0, 1.0])
-    assert (vp2 @ p)[1] == pytest.approx((vp @ p)[1] / 2, abs=1e-6)
+def test_ortho_framing(device):
+    """Rendered pixels sit where the ortho math says: the view spans exactly
+    [-vfov, +vfov] vertically and [-vfov*w/h, +vfov*w/h] horizontally, and
+    the projection is linear (doubling vfov halves the on-screen size)."""
+    fac = cube_template()
+    vfov = 4.0
+    hw = vfov * W / H  # horizontal half-extent
+    pts = np.array(
+        [[0, vfov * 0.9, 0], [0, -vfov * 0.9, 0], [hw * 0.9, 0, 0], [-hw * 0.9, 0, 0]]
+    )
+    soup = om.build_soup(
+        pts,
+        np.tile(np.array([1.0, 0, 0, 0]), (4, 1)),
+        np.zeros(4, int),
+        fac,
+        [(1.0, 1.0, 1.0)],
+    )
+    occ, S = np.zeros(4 * fac.K), np.ones(4 * fac.K)
+    img = om.render_rgba(soup, occ, S, W, H, VIEW, vfov, LZ, device=device)
+    for p in pts:  # a cube centered on each near-edge marker covers it
+        x, y = pixel_of(VIEW, vfov, p, W, H)
+        assert img[y, x, 3] == 255, (p, x, y)
+
+    def covered(vfov):  # opaque pixels of one cube at the frame center
+        soup1 = om.build_soup(
+            np.zeros((1, 3)),
+            np.array([[1.0, 0, 0, 0]]),
+            np.zeros(1, int),
+            fac,
+            [C],
+        )
+        return (
+            om.render_rgba(
+                soup1,
+                np.zeros(fac.K),
+                np.ones(fac.K),
+                W,
+                H,
+                VIEW,
+                vfov,
+                LZ,
+                device=device,
+            )[..., 3]
+            == 255
+        ).sum()
+
+    assert covered(2.0) == pytest.approx(4 * covered(4.0), rel=0.35)
 
 
 def test_ortho_image_is_distance_invariant(device):
-    """Orthographic rays are parallel (tachyon cam_orthographic_ray): moving
-    the eye along the view direction must not change one rendered byte."""
+    """Orthographic rays are parallel (tachyon camera.c
+    cam_orthographic_ray: the ray origin moves with the pixel, the
+    direction stays the view vector): moving the eye along the view
+    direction must not change one rendered byte -- nor may the auto-fit
+    depth bracket."""
     fac = cube_template()
     soup = om.build_soup(
         np.zeros((1, 3)), np.array([[1.0, 0, 0, 0]]), np.zeros(1, int), fac, [C]
@@ -170,10 +226,8 @@ def test_ortho_image_is_distance_invariant(device):
     occ, S = np.zeros(fac.K), np.ones(fac.K)
     imgs = []
     for dist in (10.0, 40.0):
-        vp = om.ortho_vfov(2.0, 1.0, 0.1, 100.0) @ look_at(
-            [0.0, 0, dist], [0, 0, 0], [0, 1, 0]
-        )
-        imgs.append(om.render_rgba(soup, occ, S, W, H, vp, LZ, device=device))
+        view = om.look_at([0.0, 0, dist], [0, 0, 0], (0, 1, 0))
+        imgs.append(om.render_rgba(soup, occ, S, W, H, view, 2.0, LZ, device=device))
     assert (imgs[0] == imgs[1]).all()
 
 
@@ -189,15 +243,45 @@ def test_ortho_depth_ordering(device):
     )
     occ = np.zeros(2 * fac.K)
     S = np.ones(2 * fac.K)
-    vp = om.ortho_vfov(2.0, 1.0, 0.1, 100.0) @ look_at(
-        [0.0, 0, 10.0], [0, 0, 0], [0, 1, 0]
-    )
-    img = om.render_rgba(soup, occ, S, W, H, vp, LZ, device=device)
+    img = om.render_rgba(soup, occ, S, W, H, VIEW, 2.0, LZ, device=device)
     fg = img[..., 3] == 255
     px = img[fg][:, :3].astype(int)
     assert 100 < fg.sum() < W * H  # the (shared) silhouette is in frame
     assert (px[:, 0] > px[:, 2] + 50).all()  # every opaque pixel is the
     # near cube's red; the far blue cube is fully hidden behind it
+
+
+def test_ortho_image_plane_clips(device):
+    """tachyon's ortho rays start on the image plane through the camera
+    position and only register hits at t > 0 (camera.c
+    cam_orthographic_ray, intersect.c): a body behind the plane is not
+    drawn and cannot occlude the one in front of it."""
+    fac = cube_template()
+    view = om.look_at([0.0, 0, 0], [0, 0, -1], (0, 1, 0))  # plane at z = 0
+    pos = np.array([[0.0, 0, -3.0], [0.0, 0, 3.0]])  # in front / behind
+    soup = om.build_soup(
+        pos,
+        np.array([[1.0, 0, 0, 0]] * 2),
+        np.array([0, 1]),
+        fac,
+        [(0.9, 0.1, 0.1), (0.1, 0.1, 0.9)],
+    )
+    img = om.render_rgba(
+        soup,
+        np.zeros(2 * fac.K),
+        np.ones(2 * fac.K),
+        W,
+        H,
+        view,
+        2.0,
+        LZ,
+        device=device,
+    )
+    fg = img[..., 3] == 255
+    assert 100 < fg.sum() < W * H  # exactly one cube's silhouette
+    px = img[fg][:, :3].astype(int)
+    assert (px[:, 0] > px[:, 2] + 50).all()  # only red: the behind-plane
+    # cube never shows through
 
 
 def test_build_soup_wiring(rng):
@@ -226,15 +310,6 @@ def test_build_soup_wiring(rng):
                 corner += 1
 
 
-def pixel_of(vp, p, w, h):
-    q = vp @ np.array([*p, 1.0])
-    ndc = q[:2] / q[3]
-    return (
-        int(round((ndc[0] * 0.5 + 0.5) * (w - 1))),
-        int(round(h - 1 - (ndc[1] * 0.5 + 0.5) * (h - 1))),
-    )
-
-
 def test_facet_slot_lookup_end_to_end(device):
     """Injecting occ on ONE body's facet darkens exactly that body's pixels:
     the soup's facet slots reach the right AO row through the vertex shader."""
@@ -254,10 +329,20 @@ def test_facet_slot_lookup_end_to_end(device):
         (np.where(np.arange(2 * fac.K) == fac.K + k_z, 1.0, 0.0), buried),
     ]:
         img = om.render_rgba(
-            soup, o, S, W, H, VP, LZ, om.AO_LIGHT_SCALE, om.AO_SKY, device=device
+            soup,
+            o,
+            S,
+            W,
+            H,
+            VIEW,
+            VFOV,
+            LZ,
+            om.AO_LIGHT_SCALE,
+            om.AO_SKY,
+            device=device,
         )
-        x0, y0 = pixel_of(VP, pos[0] + fac.centroid[k_z], W, H)
-        x1, y1 = pixel_of(VP, pos[1] + fac.centroid[k_z], W, H)
+        x0, y0 = pixel_of(VIEW, VFOV, pos[0] + fac.centroid[k_z], W, H)
+        x1, y1 = pixel_of(VIEW, VFOV, pos[1] + fac.centroid[k_z], W, H)
         c0 = np.array([0.85, 0.45, 0.10])
         untouched = expected(1.0, 1.0, 1.0, om.AO_LIGHT_SCALE, om.AO_SKY, color=c0)
         assert img[y0, x0, :3].tolist() == untouched.tolist()  # body 0 keeps
@@ -269,18 +354,14 @@ def test_end_to_end_with_analytic_ao(rng, device):
     shadows measurably darken the pack without moving its silhouette."""
     fac = prism_template(5)
     pos, quat, tid = random_scene(rng, 8, fac)
-    L = om.key_light_dir(EYE * 3, [0, 0, 0], (0, 1, 0))
-    L = L / np.linalg.norm(L)
+    L = om.key_light_dir(VIEW)
     occ, S = om.compute(pos, quat, fac, L, device=device)
     soup = om.build_soup(pos, quat, tid, fac, [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)])
-    vp2 = (
-        om.perspective_vfov(40.0, 1.0, 0.1, 100.0)
-        @ look_at(EYE * 3, [0, 0, 0], (0, 1, 0))
-    ).astype(np.float32)
     kw = dict(
         width=96,
         height=96,
-        view_proj=vp2,
+        view=VIEW,
+        vfov=4.0,
         light=L,
         light_scale=om.AO_LIGHT_SCALE,
         sky=om.AO_SKY,

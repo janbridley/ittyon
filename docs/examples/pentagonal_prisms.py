@@ -12,17 +12,16 @@ Type 0 (A) is rendered as #71618D (slate purple), type 1 (B) as #FF9B7D
 OVITO's Tachyon path applies no gamma (README, "quantization"), so the byte
 in is the float the renderer multiplies.
 
-Camera: an ORTHOGRAPHIC view (the default here; OVITO's orthogonal
+Camera: ORTHOGRAPHIC (the only camera ovmini has; OVITO's orthogonal
 viewport type, where `Viewport.fov` is the vertical half-extent in world
 units).  The field of view is set directly from the scene box's view-space
 extents by Viewport::zoomToBox's orthogonal rule (fov = 0.55 x the fitted
 extent, OVITO's 10% margin), so no eye distance or tan() enters the
-framing -- the distance only picks the depth range.  The vantage is 35 deg
-past +y in azimuth / 25 deg elevation.  The light is `key_light_dir`
-(OVITO's default headlight: latitude +10, longitude -10 in view space),
-and AO + shadows are computed exactly by `om.compute`.
-(`om.perspective_vfov` remains available for OVITO-style perspective
-renders.)
+framing; the eye merely fixes the image plane, one box-diagonal in front of
+the scene.  The vantage is 35 deg past +y in azimuth / 25 deg elevation.
+The light is `key_light_dir(view)` (OVITO's default headlight: latitude
++10, longitude -10 in view space), and AO + shadows are computed exactly by
+`om.compute`.
 
 Usage:
     python docs/examples/pentagonal_prisms.py            # full frame -> PNG
@@ -114,35 +113,21 @@ def synthetic_scene(rng, n=256):
     return pos, quat, np.arange(n) % 2, om.extract_facets(verts)
 
 
-def look_at(eye, target, up):
-    """Right-handed view matrix, camera looking down -z (README's helper)."""
-    eye = np.asarray(eye, float)
-    f = np.asarray(target, float) - eye
-    f /= np.linalg.norm(f)
-    r = np.cross(f, up)
-    r /= np.linalg.norm(r)
-    u = np.cross(r, f)
-    M = np.eye(4)
-    M[0, :3], M[1, :3], M[2, :3] = r, u, -f
-    M[:3, 3] = -M[:3, :3] @ eye
-    return M
-
-
 def camera(pos, radius, width, height):
-    """(eye, target, view_proj): OVITO's ORTHOGRAPHIC view, framed by
-    zoomToBox's orthogonal rule.
+    """(view, vfov): OVITO's ORTHOGRAPHIC view, framed by zoomToBox's
+    orthogonal rule.
 
     The box is the scene extent -- centers grown by the body radius, as a
     scene bounding box would be.  The vertical field of view comes from the
     box's VIEW-space extents (so an oblique vantage fits correctly), and the
-    eye distance is irrelevant to the framing -- it only has to clear the
-    near plane and keep the scene inside [near, far]."""
+    eye only fixes the image plane -- it sits one box-diagonal in front of
+    the scene so the whole box draws (geometry behind the plane clips, as
+    tachyon's ortho rays never look back).  Distance changes nothing else."""
     lo, hi = pos.min(0) - radius, pos.max(0) + radius
     center = 0.5 * (lo + hi)
     diag = float(np.linalg.norm(hi - lo))
-    dist = max(2.0 * diag, 4.0 * radius)  # any distance past the box
-    eye = center + dist * VIEW_DIR
-    view = look_at(eye, center, (0.0, 0.0, 1.0))
+    eye = center + max(2.0 * diag, 4.0 * radius) * VIEW_DIR
+    view = om.look_at(eye, center, (0.0, 0.0, 1.0))
     corners = np.array(
         [
             [x, y, z]
@@ -159,8 +144,7 @@ def camera(pos, radius, width, height):
         vfov = w * aspect * MARGIN
     else:  # fit its height
         vfov = h * MARGIN
-    vp = om.ortho_vfov(vfov, width / height, 0.1, 2.0 * dist)
-    return eye, center, vp @ view
+    return view, vfov
 
 
 def write_png(path, img):
@@ -224,8 +208,8 @@ def main(argv=None):
     colors = [hex_rgb(COLORS.get(t, "#808080")) for t in range(int(tindex.max()) + 1)]
     soup = om.build_soup(pos, quat, tindex, facets, colors)
 
-    eye, target, view_proj = camera(pos, facets.r_b, args.width, args.height)
-    light = om.key_light_dir(eye, target, (0.0, 0.0, 1.0))
+    view, vfov = camera(pos, facets.r_b, args.width, args.height)
+    light = om.key_light_dir(view)  # OVITO's camera-locked headlight
     print(f"computing exact AO + shadows ({len(pos)} x {len(pos)} pairs) ...")
     occ, S = om.compute(pos, quat, facets, light, d_cut_diam=om.AO_CUTOFF_DIAM)
 
@@ -235,8 +219,9 @@ def main(argv=None):
         S,
         args.width,
         args.height,
-        view_proj,
-        light,  # -> (H, W, 4) uint8, straight alpha
+        view,
+        vfov,  # -> (H, W, 4) uint8, straight alpha
+        light,
         light_scale=om.AO_LIGHT_SCALE,
         sky=om.AO_SKY,
         opaque_bg=args.opaque,

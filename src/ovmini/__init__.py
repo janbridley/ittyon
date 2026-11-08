@@ -15,8 +15,7 @@ from .render import (
     MSAA,
     get_device,
     key_light_dir,
-    ortho_vfov,
-    perspective_vfov,
+    look_at,
     render_rgba,
 )
 
