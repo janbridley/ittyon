@@ -115,7 +115,7 @@ img = om.render_rgba(  # -> (H, W, 4) uint8, straight alpha
     light,
     light_scale=om.AO_LIGHT_SCALE,
     sky=om.AO_SKY,
-    # edges=True, edge_width=1.0, edge_translucent=False  <- facet ink (optional)
+    # edges=fac, edge_width=0.05  <- facet ink (optional, scene units)
 )
 ```
 
@@ -197,9 +197,9 @@ Per-type opacity (`build_soup(..., alphas=...)`), the matching per-body physics
 weighted blended OIT — two MSAA passes plus a composite, no geometry sorting, exact
 alpha per sample, byte-identical to the plain renderer when every alpha is 1. The
 design, its error bounds and the validation numbers live in
-[TRANSPARENCY.md](TRANSPARENCY.md). `edges=True` adds ~1 px black facet-boundary ink
-(analytic per-sample pixel distance, color only, translucent bodies opt in via
-`edge_translucent`).
+[TRANSPARENCY.md](TRANSPARENCY.md). Passing the soup's `Facets` template as `edges=`
+draws an `edge_width` (scene units) black facet-boundary line on the opaque bodies: an
+analytic facet-plane distance with exact pixel-area coverage, color only.
 
 ## Scope (deliberately minimal)
 
