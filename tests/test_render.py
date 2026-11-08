@@ -125,7 +125,7 @@ def test_backgrounds_and_msaa_coverage_alpha(device):
 
 
 def test_camera_and_key_light():
-    """OVITO's vertical-fov projection and the KeyLightSettings defaults."""
+    """OVITO's vertical-fov projection and the default key-light direction."""
     vp = VP.astype(np.float64)
     for p, ndc in [
         ([0, 0, 0], (0.0, 0.0)),  # target at center
@@ -137,6 +137,67 @@ def test_camera_and_key_light():
     assert L == pytest.approx([-0.1710, 0.1736, 0.9698], abs=5e-5)
     assert np.linalg.norm(L) == pytest.approx(1.0)
     assert L @ (EYE - np.zeros(3)) > 0  # toward the camera: a headlight
+
+
+def test_ortho_camera_semantics():
+    """ortho_vfov is OVITO's orthogonal Viewport.fov: vfov is the vertical
+    HALF-extent in world units (visible height 2*vfov), the horizontal
+    half-extent is vfov*aspect, z maps -near -> 0 and -far -> 1, and w is 1:
+    screen position does not depend on distance."""
+    vfov, aspect = 2.0, 2.0  # half-extents: 2 vertical, 4 horizontal
+    vp = om.ortho_vfov(vfov, aspect, 0.1, 100.0).astype(np.float64)
+    for dist in (1.0, 10.0, 70.0):  # same screen position at any depth
+        q = vp @ np.array([0.0, vfov, -dist, 1.0])
+        assert np.allclose(q[:3], [0.0, 1.0, (dist - 0.1) / 99.9], atol=1e-6)
+        assert q[3] == 1.0  # no perspective divide: w stays 1
+    q = vp @ np.array([vfov * aspect, 0.0, -5.0, 1.0])
+    assert np.allclose(q[:2], [1.0, 0.0], atol=1e-6)
+    assert (vp @ np.array([0, 0, -0.1, 1.0]))[2] == pytest.approx(0.0, abs=1e-7)
+    assert (vp @ np.array([0, 0, -100.0, 1.0]))[2] == pytest.approx(1.0, abs=1e-7)
+    # linear: doubling the half-extent halves the on-screen size
+    vp2 = om.ortho_vfov(2 * vfov, aspect, 0.1, 100.0).astype(np.float64)
+    p = np.array([0.0, 3.0, -10.0, 1.0])
+    assert (vp2 @ p)[1] == pytest.approx((vp @ p)[1] / 2, abs=1e-6)
+
+
+def test_ortho_image_is_distance_invariant(device):
+    """Orthographic rays are parallel (tachyon cam_orthographic_ray): moving
+    the eye along the view direction must not change one rendered byte."""
+    fac = cube_template()
+    soup = om.build_soup(
+        np.zeros((1, 3)), np.array([[1.0, 0, 0, 0]]), np.zeros(1, int), fac, [C]
+    )
+    occ, S = np.zeros(fac.K), np.ones(fac.K)
+    imgs = []
+    for dist in (10.0, 40.0):
+        vp = om.ortho_vfov(2.0, 1.0, 0.1, 100.0) @ look_at(
+            [0.0, 0, dist], [0, 0, 0], [0, 1, 0]
+        )
+        imgs.append(om.render_rgba(soup, occ, S, W, H, vp, LZ, device=device))
+    assert (imgs[0] == imgs[1]).all()
+
+
+def test_ortho_depth_ordering(device):
+    """Two bodies on the view axis, the NEAR one drawn FIRST: only the depth
+    buffer can keep it visible, so this pins the z row's sign and offsets
+    (draw order alone would let the far body overwrite it)."""
+    fac = cube_template()
+    pos = np.array([[0.0, 0, 4.0], [0.0, 0, 0.0]])  # body 0 near, body 1 far
+    colors = [(0.9, 0.1, 0.1), (0.1, 0.1, 0.9)]
+    soup = om.build_soup(
+        pos, np.array([[1.0, 0, 0, 0]] * 2), np.array([0, 1]), fac, colors
+    )
+    occ = np.zeros(2 * fac.K)
+    S = np.ones(2 * fac.K)
+    vp = om.ortho_vfov(2.0, 1.0, 0.1, 100.0) @ look_at(
+        [0.0, 0, 10.0], [0, 0, 0], [0, 1, 0]
+    )
+    img = om.render_rgba(soup, occ, S, W, H, vp, LZ, device=device)
+    fg = img[..., 3] == 255
+    px = img[fg][:, :3].astype(int)
+    assert 100 < fg.sum() < W * H  # the (shared) silhouette is in frame
+    assert (px[:, 0] > px[:, 2] + 50).all()  # every opaque pixel is the
+    # near cube's red; the far blue cube is fully hidden behind it
 
 
 def test_build_soup_wiring(rng):

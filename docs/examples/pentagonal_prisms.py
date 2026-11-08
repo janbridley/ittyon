@@ -12,13 +12,17 @@ Type 0 (A) is rendered as #71618D (slate purple), type 1 (B) as #FF9B7D
 OVITO's Tachyon path applies no gamma (README, "quantization"), so the byte
 in is the float the renderer multiplies.
 
-Camera: OVITO's default perspective field of view, 35 deg vertical
-(Viewport.cpp: DEFAULT_PERSPECTIVE_FIELD_OF_VIEW), placed at the
-zoom-to-extents distance of Viewport::zoomToBox,
-    dist = 0.5 * diagonal / tan(fov / 2),
-from a 35 deg azimuth / 25 deg elevation vantage.  The light is
-`key_light_dir` (OVITO's default headlight: latitude +10, longitude -10
-in view space), and AO + shadows are computed exactly by `om.compute`.
+Camera: an ORTHOGRAPHIC view (the default here; OVITO's orthogonal
+viewport type, where `Viewport.fov` is the vertical half-extent in world
+units).  The field of view is set directly from the scene box's view-space
+extents by Viewport::zoomToBox's orthogonal rule (fov = 0.55 x the fitted
+extent, OVITO's 10% margin), so no eye distance or tan() enters the
+framing -- the distance only picks the depth range.  The vantage is 35 deg
+past +y in azimuth / 25 deg elevation.  The light is `key_light_dir`
+(OVITO's default headlight: latitude +10, longitude -10 in view space),
+and AO + shadows are computed exactly by `om.compute`.
+(`om.perspective_vfov` remains available for OVITO-style perspective
+renders.)
 
 Usage:
     python docs/examples/pentagonal_prisms.py            # full frame -> PNG
@@ -44,8 +48,15 @@ except ImportError:  # ... or an editable checkout next to docs/
 
 # per-type colors, indexed by particle typeid: A = slate purple, B = salmon
 COLORS = {0: "#71618D", 1: "#FF9B7D"}
-FOV_DEG = 35.0  # OVITO's default perspective fov (vertical)
 AZIMUTH, ELEVATION = np.radians(90 + 35.0), np.radians(25.0)
+VIEW_DIR = np.array(
+    [
+        np.cos(ELEVATION) * np.sin(AZIMUTH),
+        np.cos(ELEVATION) * np.cos(AZIMUTH),
+        np.sin(ELEVATION),
+    ]
+)
+MARGIN = 0.55  # Viewport::zoomToBox ortho framing factor (10% margin)
 DATA = Path(__file__).resolve().parents[2] / "268.gsd"
 
 
@@ -118,24 +129,38 @@ def look_at(eye, target, up):
 
 
 def camera(pos, radius, width, height):
-    """(eye, target, view_proj) framing the scene like OVITO's zoomToBox.
+    """(eye, target, view_proj): OVITO's ORTHOGRAPHIC view, framed by
+    zoomToBox's orthogonal rule.
 
     The box is the scene extent -- centers grown by the body radius, as a
-    scene bounding box would be."""
+    scene bounding box would be.  The vertical field of view comes from the
+    box's VIEW-space extents (so an oblique vantage fits correctly), and the
+    eye distance is irrelevant to the framing -- it only has to clear the
+    near plane and keep the scene inside [near, far]."""
     lo, hi = pos.min(0) - radius, pos.max(0) + radius
     center = 0.5 * (lo + hi)
-    # Viewport::zoomToBox, perspective branch: dist = size/2 / tan(fov/2)
-    dist = 0.5 * np.linalg.norm(hi - lo) / np.tan(np.radians(FOV_DEG) / 2)
-    dist = max(dist, 4.0 * radius)  # a lone body still gets a sane camera
-    eye = center + dist * np.array(
+    diag = float(np.linalg.norm(hi - lo))
+    dist = max(2.0 * diag, 4.0 * radius)  # any distance past the box
+    eye = center + dist * VIEW_DIR
+    view = look_at(eye, center, (0.0, 0.0, 1.0))
+    corners = np.array(
         [
-            np.cos(ELEVATION) * np.sin(AZIMUTH),
-            np.cos(ELEVATION) * np.cos(AZIMUTH),
-            np.sin(ELEVATION),
+            [x, y, z]
+            for x in (lo[0], hi[0])
+            for y in (lo[1], hi[1])
+            for z in (lo[2], hi[2])
         ]
     )
-    vp = om.perspective_vfov(FOV_DEG, width / height, 0.1, 4 * dist)
-    return eye, center, vp @ look_at(eye, center, (0.0, 0.0, 1.0))
+    view_corners = corners @ view[:3, :3].T + view[:3, 3]
+    w = float(np.ptp(view_corners[:, 0]))
+    h = float(np.ptp(view_corners[:, 1]))
+    aspect = height / width  # OVITO's aspectRatio (height over width)
+    if aspect > h / w:  # box wider than the frame: fit its width
+        vfov = w * aspect * MARGIN
+    else:  # fit its height
+        vfov = h * MARGIN
+    vp = om.ortho_vfov(vfov, width / height, 0.1, 2.0 * dist)
+    return eye, center, vp @ view
 
 
 def write_png(path, img):

@@ -81,8 +81,9 @@ def get_device():
 
 
 def perspective_vfov(fov_y_deg, aspect, near, far):
-    """OVITO/Tachyon camera: VERTICAL fov (Viewport.fov semantics; Tachyon
-    zoom = 0.5/tan(fov/2)); WebGPU depth range [0,1], right-handed."""
+    """OVITO/Tachyon perspective camera: VERTICAL fov (Viewport.fov
+    semantics; Tachyon zoom = 0.5/tan(fov/2)); WebGPU depth range [0,1],
+    right-handed."""
     f = 1.0 / math.tan(math.radians(fov_y_deg) / 2.0)
     return np.array(
         [
@@ -90,6 +91,27 @@ def perspective_vfov(fov_y_deg, aspect, near, far):
             [0.0, f, 0.0, 0.0],
             [0.0, 0.0, far / (near - far), -(far * near) / (far - near)],
             [0.0, 0.0, -1.0, 0.0],
+        ],
+        np.float32,
+    )
+
+
+def ortho_vfov(vfov, aspect, near, far):
+    """OVITO/Tachyon ORTHOGRAPHIC camera, the default view here: vfov is
+    the vertical field of view in WORLD UNITS -- the HALF-height of the
+    view (Viewport.h: "the field of view in the vertical direction in
+    world units"; Viewport.cpp calls Matrix4::ortho(-fov/aspect, fov/
+    aspect, -fov, fov, ...), and its TachyonRenderer passes zoom =
+    0.5/fov, which tachyon camera.c turns into a full image height of
+    1/zoom = 2*fov).  aspect = width/height sets the horizontal
+    half-extent vfov*aspect.  WebGPU depth range [0,1], right-handed;
+    w stays 1, so nothing scales with distance."""
+    return np.array(
+        [
+            [1.0 / (vfov * aspect), 0.0, 0.0, 0.0],
+            [0.0, 1.0 / vfov, 0.0, 0.0],
+            [0.0, 0.0, -1.0 / (far - near), -near / (far - near)],
+            [0.0, 0.0, 0.0, 1.0],
         ],
         np.float32,
     )
