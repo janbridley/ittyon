@@ -15,14 +15,23 @@ the light; S does, through OVITO's camera-locked key light).
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import ArrayLike
 
-from .geometry import quat_to_matrix
+from .geometry import Facets, quat_to_matrix
 from .render import _bind, _buf, get_device
 
 WGSL = (Path(__file__).with_name("ao.wgsl")).read_text(encoding="utf-8")
 
 
-def compute(pos, quat, facets, light, d_cut_diam=3.0, alpha=None, device=None):
+def compute(
+    pos: ArrayLike,
+    quat: ArrayLike,
+    facets: Facets,
+    light: ArrayLike,
+    d_cut_diam: float = 3.0,
+    alpha: ArrayLike | None = None,
+    device=None,
+) -> tuple[np.ndarray, np.ndarray]:
     """AO + shadow transmittance for every (body, facet) centroid: pos (N, 3),
     quat (N, 4) (w, x, y, z), the scene's ONE template, light = unit vector
     toward the light, d_cut = d_cut_diam * 2 r_b, alpha = per-body opacities
@@ -34,7 +43,15 @@ def compute(pos, quat, facets, light, d_cut_diam=3.0, alpha=None, device=None):
     return _dispatch(pos, quat, facets, light, d_cut_diam, alpha, True, device)
 
 
-def shadows(pos, quat, facets, light, d_cut_diam=3.0, alpha=None, device=None):
+def shadows(
+    pos: ArrayLike,
+    quat: ArrayLike,
+    facets: Facets,
+    light: ArrayLike,
+    d_cut_diam: float = 3.0,
+    alpha: ArrayLike | None = None,
+    device=None,
+) -> np.ndarray:
     """Shadow transmittance only (S, in compute's order and sense): occ is
     light-independent, so an interactive view computes it once and refreshes
     only S as the camera-locked key light turns (the dispatch skips the

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import rowan
+from numpy.typing import ArrayLike
 from coxeter.shapes import ConvexPolyhedron
 from scipy.spatial import ConvexHull
 
@@ -40,13 +41,13 @@ class Facets:
         self.K, self.E = self.verts.shape[:2]
 
 
-def quat_to_matrix(quat):
+def quat_to_matrix(quat: ArrayLike) -> np.ndarray:
     """Unit-quaternion (w, x, y, z) rotation matrices R, v_world = R @ v_body
     (rowan's conversion; input is normalized first)."""
     return rowan.to_matrix(rowan.normalize(np.asarray(quat, np.float64)))
 
 
-def extract_facets(tmpl_v):
+def extract_facets(tmpl_v: ArrayLike) -> Facets:
     """Hull the template vertices and merge coplanar hull triangles into
     convex facets (coxeter's ConvexPolyhedron: unit outward normals,
     polygons wound counter-clockwise seen from OUTSIDE the body, exactly
@@ -107,7 +108,7 @@ def _basis(n):
     return np.stack([e1 / np.linalg.norm(e1), np.cross(n, e1)])
 
 
-def facet_corner_uv(fac):
+def facet_corner_uv(fac: Facets) -> np.ndarray:
     """Facet-plane (u, v) of each soup corner (3T, 2), in the facet's own
     basis about its centroid: interpolating it across a triangle gives the
     exact body-local plane coordinate of the shaded point."""
@@ -121,7 +122,7 @@ def facet_corner_uv(fac):
     return uv
 
 
-def facet_edge_table(fac):
+def facet_edge_table(fac: Facets) -> np.ndarray:
     """The template facets' edge lines for the raster's facet outlines:
     per facet E_max rows of (nx, ny, support, -) -- the unit INWARD in-plane
     normal and support n.vertex of each polygon edge -- padding slots
@@ -141,7 +142,14 @@ def facet_edge_table(fac):
     return et.ravel()
 
 
-def build_soup(pos, quat, tindex, facets, colors, alphas=None):
+def build_soup(
+    pos: ArrayLike,
+    quat: ArrayLike,
+    tindex: ArrayLike,
+    facets: Facets,
+    colors: ArrayLike,
+    alphas: ArrayLike | None = None,
+) -> np.ndarray:
     """Flat-shaded triangle soup; tindex picks each body's color and opacity.
     Vertex normals are the template facet normals (the planes the AO kernel
     shades); every vertex carries its facet SLOT (body * K + facet), the

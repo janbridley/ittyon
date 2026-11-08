@@ -22,8 +22,9 @@ from pathlib import Path
 
 import numpy as np
 import wgpu
+from numpy.typing import ArrayLike
 
-from .geometry import SOUP_DTYPE, facet_edge_table
+from .geometry import SOUP_DTYPE, Facets, facet_edge_table
 
 # pinned OVITO/Tachyon constants (sources in the README)
 KEY_LIGHT_LAT, KEY_LIGHT_LON = math.radians(10.0), math.radians(-10.0)
@@ -41,7 +42,7 @@ WGSL = (Path(__file__).with_name("raster.wgsl")).read_text(encoding="utf-8")
 _DEVICE = None  # the process-wide device (shader compile is ~50 ms)
 
 
-def get_device():
+def get_device() -> wgpu.GPUDevice:
     """The process-wide GPU device (one adapter request, ~0.3 s first time)."""
     global _DEVICE
     if _DEVICE is None:
@@ -51,7 +52,7 @@ def get_device():
     return _DEVICE
 
 
-def look_at(eye, target, up=(0.0, 0.0, 1.0)):
+def look_at(eye: ArrayLike, target: ArrayLike, up: tuple = (0.0, 0.0, 1.0)) -> np.ndarray:
     """Right-handed view matrix, camera looking down -z (any up hint).
 
     For the orthographic camera the EYE is the image-window center:
@@ -76,7 +77,7 @@ def look_at(eye, target, up=(0.0, 0.0, 1.0)):
     return M
 
 
-def fit_vfov(box_w, box_h, height_over_width, margin=0.55):
+def fit_vfov(box_w: float, box_h: float, height_over_width: float, margin: float = 0.55) -> float:
     """OVITO `zoomToBox`'s orthographic framing rule: the vertical
     half-extent (Viewport.fov, world units) that fits a box of view-space
     extents `box_w` x `box_h` into a frame of the given height/width ratio,
@@ -85,7 +86,7 @@ def fit_vfov(box_w, box_h, height_over_width, margin=0.55):
     return (box_w * height_over_width if fit_width else box_h) * margin
 
 
-def key_light_dir(view):
+def key_light_dir(view: ArrayLike) -> np.ndarray:
     """Direction TO OVITO's default key light (render settings: latitude
     +10, longitude -10 in view space): a camera-locked headlight behind the
     camera, up and to the left.  The light is directional, so only the
@@ -225,14 +226,14 @@ class Raster:
 
     def __init__(
         self,
-        soup,
-        occ,
-        S,
-        light_scale=1.0,
-        sky=0.0,
-        edges=None,
-        device=None,
-    ):
+        soup: np.ndarray,
+        occ: ArrayLike,
+        S: ArrayLike,
+        light_scale: float = 1.0,
+        sky: float = 0.0,
+        edges: Facets | None = None,
+        device: wgpu.GPUDevice | None = None,
+    ) -> None:
         """`edges` is the soup's Facets template: passing it uploads the
         template facets' edge-line table for the facet-outline ink
         (`draw(edges=True, ...)`; None = outlines unavailable)."""
@@ -279,16 +280,16 @@ class Raster:
     def draw(
         self,
         target_view,
-        width,
-        height,
-        view,
-        vfov,
-        light,
+        width: int,
+        height: int,
+        view: ArrayLike,
+        vfov: float,
+        light: ArrayLike,
         format=wgpu.TextureFormat.rgba8unorm,
-        clear=(0.0, 0.0, 0.0, 0.0),
-        edges=False,
-        edge_width=0.05,
-    ):
+        clear: tuple = (0.0, 0.0, 0.0, 0.0),
+        edges: bool = False,
+        edge_width: float = 0.05,
+    ) -> None:
         """Rasterize into `target_view` at width x height with the camera
         (view, vfov) and unit `light`.
 
@@ -341,7 +342,7 @@ class Raster:
             rp.end()
         self.device.queue.submit([enc.finish()])
 
-    def set_shadows(self, S):
+    def set_shadows(self, S: ArrayLike) -> None:
         """Rewrite the S half of the facet buffer (the key light moved)."""
         self.device.queue.write_buffer(
             self._fbuf, self.n_slots * 4, np.asarray(S, np.float32).tobytes()
@@ -661,21 +662,21 @@ def _composite(q_img, accum, rtl, rcov, opaque_bg):
 
 
 def render_rgba(
-    soup,
-    occ,
-    S,
-    width,
-    height,
-    view,
-    vfov,
-    light,
-    light_scale=1.0,
-    sky=0.0,
-    opaque_bg=False,
-    edges=None,
-    edge_width=0.05,
-    device=None,
-):
+    soup: np.ndarray,
+    occ: ArrayLike,
+    S: ArrayLike,
+    width: int,
+    height: int,
+    view: ArrayLike,
+    vfov: float,
+    light: ArrayLike,
+    light_scale: float = 1.0,
+    sky: float = 0.0,
+    opaque_bg: bool = False,
+    edges: Facets | None = None,
+    edge_width: float = 0.05,
+    device: wgpu.GPUDevice | None = None,
+) -> np.ndarray:
     """Orthographic raster of the soup offscreen -> (H, W, 4) uint8,
     straight alpha.
 
