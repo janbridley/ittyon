@@ -72,24 +72,23 @@ def _dispatch(pos, quat, facets, light, d_cut_diam, alpha, ao, device):
         if len(alpha) != N:
             raise ValueError(f"alpha needs one entry per body ({N}), got {len(alpha)}")
         alpha = np.clip(alpha, 0.0, 1.0)
-    fac = facets
-    E, NF = int(fac.count.max()), N * fac.K
+    E, NF = int(facets.count.max()), N * facets.K
     R = rowan.to_matrix(rowan.normalize(np.asarray(quat, np.float64)))
     bodies = np.concatenate([pos.ravel(), R.ravel(), alpha]).astype(np.float32)
     tmpl = np.concatenate(
         [
-            fac.verts.ravel(),
-            fac.normal.ravel(),
-            fac.offset,
-            fac.count.astype(np.float64),
-            fac.centroid.ravel(),
+            facets.verts.ravel(),
+            facets.normal.ravel(),
+            facets.offset,
+            facets.count.astype(np.float64),
+            facets.centroid.ravel(),
         ]
     ).astype(np.float32)
     light = np.asarray(light, np.float64)
     light /= np.linalg.norm(light)
     b = np.zeros(12, np.float32)  # the WGSL Params struct, 48 bytes
-    b.view(np.uint32)[0:4] = np.array([N, NF, fac.K, E], np.uint32)
-    b[4:6] = [fac.r_b, d_cut_diam * 2.0 * fac.r_b]
+    b.view(np.uint32)[0:4] = np.array([N, NF, facets.K, E], np.uint32)
+    b[4:6] = [facets.r_b, d_cut_diam * 2.0 * facets.r_b]
     b.view(np.uint32)[6] = 1 if ao else 0
     b[8:11] = light
     device = device or get_device()
