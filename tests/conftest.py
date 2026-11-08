@@ -1,6 +1,7 @@
 """Test references: Monte-Carlo ground truth and a NumPy port of the exact
 analytic math (the kernel's formulas in float64), used to validate the WGSL
 engine.  Everything here is test-only; production code never imports it."""
+
 import math
 
 import numpy as np
@@ -66,18 +67,18 @@ def ray_tri_hit(p, dirs, tri):
 def ray_blocked_convex(num, den, eps=EPS):
     """Slab test vs a convex body's facet planes: does the ray p + t d (t > 0)
     cross it?  num = off_f - fhat.p, den = fhat.d over the K planes."""
-    with np.errstate(divide='ignore', invalid='ignore'):
+    with np.errstate(divide="ignore", invalid="ignore"):
         t = num / den
     lo = np.maximum(np.where(den < -1e-12, t, -np.inf).max(-1), 0.0)
     hi = np.where(den > 1e-12, t, np.inf).min(-1)
-    miss = ((np.abs(den) <= 1e-12) & (num < -1e-9)).any(-1)   # parallel, outside
+    miss = ((np.abs(den) <= 1e-12) & (num < -1e-9)).any(-1)  # parallel, outside
     return (hi >= lo + eps) & ~miss
 
 
 def mc_hit_convex(p, dirs, fac, R=None, center=None):
     """Visibility of one convex body for many rays (exact slab test), body
     placed at `center` with rotation R (template frame otherwise)."""
-    pl = (p if R is None else R.T @ (np.asarray(p) - center))
+    pl = p if R is None else R.T @ (np.asarray(p) - center)
     num = np.broadcast_to(fac.offset - fac.normal @ pl, (len(dirs), fac.K))
     den = dirs @ (np.eye(3) if R is None else R) @ fac.normal.T
     return ray_blocked_convex(num, den)
@@ -103,12 +104,11 @@ def mc_union(pos, quat, fac, points, normals, rays, rng, owner=None):
             if owner is not None and j == owner[q]:
                 continue
             rel = pos[j] - p
-            near = (rel * rel).sum() - (rel @ d.T) ** 2 < fac.r_b ** 2
-            m = np.flatnonzero(near)                 # rays near body j's axis
+            near = (rel * rel).sum() - (rel @ d.T) ** 2 < fac.r_b**2
+            m = np.flatnonzero(near)  # rays near body j's axis
             if len(m):
                 pl = R[j].T @ (p - pos[j])
-                num = np.broadcast_to(fac.offset - fac.normal @ pl,
-                                      (len(m), fac.K))
+                num = np.broadcast_to(fac.offset - fac.normal @ pl, (len(m), fac.K))
                 den = d[m] @ R[j] @ fac.normal.T
                 hit[m] |= ray_blocked_convex(num, den)
         out[q] = hit.mean()
@@ -130,10 +130,9 @@ def lambert_psa(verts, count, p, n):
     vb /= np.maximum(np.linalg.norm(vb, axis=2, keepdims=True), 1e-12)
     cr = np.cross(va, vb)
     ncr = np.linalg.norm(cr, axis=2)
-    beta = np.arctan2(ncr, np.einsum('mei,mei->me', va, vb))
+    beta = np.arctan2(ncr, np.einsum("mei,mei->me", va, vb))
     mhat = cr / np.maximum(ncr[:, :, None], 1e-300)
-    return 0.5 * np.where(k < c, beta * np.einsum('mei,mi->me', mhat, n),
-                          0.0).sum(1)
+    return 0.5 * np.where(k < c, beta * np.einsum("mei,mi->me", mhat, n), 0.0).sum(1)
 
 
 def clip_keep_above(verts, p, n):
@@ -156,11 +155,15 @@ def body_occ(p_loc, n_loc, fac):
     clipped to the horizon, Lambert-summed.  p_loc/n_loc in body-local frame."""
     occ = 0.0
     for k in range(fac.K):
-        if p_loc @ fac.normal[k] > fac.offset[k]:        # strict front test
-            cv = clip_keep_above(fac.verts[k, :fac.count[k]], p_loc, n_loc)
+        if p_loc @ fac.normal[k] > fac.offset[k]:  # strict front test
+            cv = clip_keep_above(fac.verts[k, : fac.count[k]], p_loc, n_loc)
             if cv is not None:
-                occ -= lambert_psa(cv[None], np.array([len(cv)]),
-                                   p_loc[None], n_loc[None])[0] / np.pi
+                occ -= (
+                    lambert_psa(
+                        cv[None], np.array([len(cv)]), p_loc[None], n_loc[None]
+                    )[0]
+                    / np.pi
+                )
     return occ
 
 
@@ -173,9 +176,13 @@ def ref_pair_terms(pos, quat, fac, d_cut_diam=3.0):
         for k in range(fac.K):
             p = pos[i] + R[i] @ fac.centroid[k]
             n = R[i] @ fac.normal[k]
-            terms.append([body_occ(R[j].T @ (p - pos[j]), R[j].T @ n, fac)
-                          for j in range(len(pos))
-                          if j != i and np.linalg.norm(p - pos[j]) <= d_cut])
+            terms.append(
+                [
+                    body_occ(R[j].T @ (p - pos[j]), R[j].T @ n, fac)
+                    for j in range(len(pos))
+                    if j != i and np.linalg.norm(p - pos[j]) <= d_cut
+                ]
+            )
     return terms
 
 
@@ -186,8 +193,9 @@ def ref_scene(pos, quat, fac, light, d_cut_diam=3.0):
     light /= np.linalg.norm(light)
     terms = ref_pair_terms(pos, quat, fac, d_cut_diam)
     occ = np.array([1.0 - np.prod([1.0 - min(t, 1.0) for t in tl]) for tl in terms])
-    pts = np.array([pos[i] + R[i] @ fac.centroid[k]
-                    for i in range(len(pos)) for k in range(fac.K)])
+    pts = np.array(
+        [pos[i] + R[i] @ fac.centroid[k] for i in range(len(pos)) for k in range(fac.K)]
+    )
     S = np.ones(len(pts))
     for q, p in enumerate(pts):
         for j in range(len(pos)):
@@ -197,8 +205,10 @@ def ref_scene(pos, quat, fac, light, d_cut_diam=3.0):
             per2 = rel @ rel - (rel @ light) ** 2
             if per2 < (fac.r_b + 1e-9) ** 2:
                 pl = R[j].T @ (p - pos[j])
-                if ray_blocked_convex((fac.offset - fac.normal @ pl)[None],
-                                      (fac.normal @ (R[j].T @ light))[None])[0]:
+                if ray_blocked_convex(
+                    (fac.offset - fac.normal @ pl)[None],
+                    (fac.normal @ (R[j].T @ light))[None],
+                )[0]:
                     S[q] = 0.0
                     break
     return occ, S
@@ -209,13 +219,15 @@ def prism_template(n=5, r=1.0, h=0.5):
     """Regular n-gonal prism (the reference scene's template shape)."""
     a = np.pi / 2 + np.arange(n) * (2 * np.pi / n)
     ring = np.stack([r * np.cos(a), r * np.sin(a)], 1)
-    return om.extract_facets(np.vstack([np.c_[ring, np.full(n, h)],
-                                        np.c_[ring, np.full(n, -h)]]))
+    return om.extract_facets(
+        np.vstack([np.c_[ring, np.full(n, h)], np.c_[ring, np.full(n, -h)]])
+    )
 
 
 def cube_template(s=0.5):
-    v = np.array([[x, y, z] for x in (-s, s) for y in (-s, s) for z in (-s, s)],
-                 np.float64)
+    v = np.array(
+        [[x, y, z] for x in (-s, s) for y in (-s, s) for z in (-s, s)], np.float64
+    )
     return om.extract_facets(v)
 
 
@@ -228,7 +240,7 @@ def random_template(rng, n_pts=9):
 def random_scene(rng, n, fac, spread=3.5):
     """n bodies on a jittered lattice (touching neighbors, no overlaps)."""
     side = int(np.ceil(n ** (1 / 3)))
-    g = np.stack(np.meshgrid(*[np.arange(side)] * 3, indexing='ij'), -1).reshape(-1, 3)
+    g = np.stack(np.meshgrid(*[np.arange(side)] * 3, indexing="ij"), -1).reshape(-1, 3)
     pitch = 2.2 * fac.r_b
     pos = (g[:n] + rng.uniform(0, 0.15, (n, 3))) * pitch
     q = rng.normal(size=(n, 4))
@@ -236,14 +248,14 @@ def random_scene(rng, n, fac, spread=3.5):
     return pos, q, (np.arange(n) % 2)
 
 
-@pytest.fixture(scope='session')
+@pytest.fixture(scope="session")
 def rng():
     return np.random.default_rng(20260207)
 
 
-@pytest.fixture(scope='session')
+@pytest.fixture(scope="session")
 def device():
     try:
         return om.get_device()
-    except Exception as e:                                   # pragma: no cover
-        pytest.skip(f'no wgpu adapter/device: {e}')
+    except Exception as e:  # pragma: no cover
+        pytest.skip(f"no wgpu adapter/device: {e}")
