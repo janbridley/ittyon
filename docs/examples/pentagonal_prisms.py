@@ -146,13 +146,11 @@ def camera(pos, radius, width, height):
         ]
     )
     view_corners = corners @ view[:3, :3].T + view[:3, 3]
-    w = float(np.ptp(view_corners[:, 0]))
-    h = float(np.ptp(view_corners[:, 1]))
-    aspect = height / width  # OVITO's aspectRatio (height over width)
-    if aspect > h / w:  # box wider than the frame: fit its width
-        vfov = w * aspect * MARGIN
-    else:  # fit its height
-        vfov = h * MARGIN
+    vfov = om.fit_vfov(
+        float(np.ptp(view_corners[:, 0])),
+        float(np.ptp(view_corners[:, 1])),
+        height / width,  # OVITO's aspectRatio (height over width)
+    )
     return view, vfov
 
 
