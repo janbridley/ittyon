@@ -75,7 +75,7 @@ def look_at(eye, target, up):  # camera (any convention)
 
 
 light = om.key_light_dir(eye, target)  # OVITO's default headlight
-# 35 deg = OVITO's default perspective fov (Viewport.cpp, view_proj below)
+# 35 deg = OVITO's default perspective fov (Viewport.cpp)
 vp = om.perspective_vfov(35.0, w / h, 0.1, 500.0) @ look_at(eye, target, (0, 0, 1))
 img = om.render_rgba(  # -> (H, W, 4) uint8, straight alpha
     soup,
@@ -128,11 +128,11 @@ claims against the actual code, defaults against the current documentation):
 
 1. OVITO 2.9.0, `src/plugins/tachyon/renderer/TachyonRenderer.cpp` — the open-source
    Tachyon plugin (the renderer moved into closed-source OVITO Pro in the 3.x line;
-   the hardcoded values are unchanged). Confirms `getTachyonTexture` (ambient 0.3,
-   diffuse 0.8, specular 0), the gray light of intensity `defaultLightSourceIntensity`
-   (default 0.9), `rt_rescale_lights(scene, 0.2)`, the sky color
-   `ambientOcclusionBrightness` (default 0.8), full vs medium shader selection, and
-   `rt_camera_zoom(0.5/tan(fov/2))`:
+   the values that Pro documents today still match). Confirms `getTachyonTexture`
+   (ambient 0.3, diffuse 0.8, specular 0), the gray light of intensity
+   `defaultLightSourceIntensity` (default 0.9), `rt_rescale_lights(scene, 0.2)`, the
+   sky color `ambientOcclusionBrightness` (default 0.8), full vs medium shader
+   selection, and `rt_camera_zoom(0.5/tan(fov/2))`:
    <https://gitlab.com/jamestiotio/ovito/-/blob/v2.9.0/src/plugins/tachyon/renderer/TachyonRenderer.cpp>
 2. Tachyon 0.99 as bundled with OVITO — `tachyon.h` (`MINCONTRIB 0.001959`, the
    `rt_camera_zoom` semantics), `trace.c` (`(int)(c*255.0)` + clamp, no gamma),
@@ -148,12 +148,12 @@ claims against the actual code, defaults against the current documentation):
    direction is 10° latitude and −10° longitude", positive latitude up, positive
    longitude right:
    <https://docs.ovito.org/reference/rendering/render_settings.html>
-5. OVITO core sources — `Viewport.h` ("Vertical camera angle in radians ... if the
-   viewport uses a perspective projection"), `Viewport.cpp`
+5. OVITO core sources — `viewport/Viewport.h` ("Vertical camera angle in radians ...
+   if the viewport uses a perspective projection"), `viewport/Viewport.cpp`
    (`DEFAULT_PERSPECTIVE_FIELD_OF_VIEW = 35°`, and `zoomToBox`'s
-   `dist = size.length()/2 / tan(fov/2)`), `RenderSettings.cpp` (background
+   `dist = size.length()/2 / tan(fov/2)`), `rendering/RenderSettings.cpp` (background
    `Color(1,1,1)`, "Transparent background" = `generateAlphaChannel`):
-   <https://github.com/Compizfox/ovito-tachyon/tree/master/src/ovito/core/viewport>
+   <https://github.com/Compizfox/ovito-tachyon/tree/master/src/ovito/core>
 6. Lambert's 1760 polygon formula, restated in modern terms by Heitz 2022, "Real-Time
    Shading with Free-Form Planar Area Lights Using LTCs", JCGT 11(1), and Arvo 1995,
    "Vertex-Based Formulations of Irradiance from Polygonal Sources":
