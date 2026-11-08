@@ -1,5 +1,6 @@
 """The analytic math (conftest's float64 port of the kernel formulas) against
-Monte-Carlo ground truth — the ported AO.md 9.1, 9.2, 9.3 and 9.5 suites."""
+Monte-Carlo ground truth: polygon PSA, whole-hull occlusion, the closed-
+surface PSA identity, and the shadow slab test."""
 
 import numpy as np
 import pytest
@@ -31,7 +32,7 @@ def mc(p, n, poly, rng, rays=RAYS):
 @pytest.mark.parametrize("seed", range(6))
 def test_polygon_psa_vs_monte_carlo(rng, seed):
     """A random triangle above the horizon: -PSA/pi is its cosine-weighted
-    occlusion (AO.md 9.1)."""
+    occlusion."""
     r = np.random.default_rng(20260207 + seed)
     n, u, v = basis(r.normal(size=3))
     h = r.uniform(0.6, 3.0)  # plane height above p
@@ -76,7 +77,7 @@ def test_psa_limits(rng):
     ],
 )
 def test_body_occ_vs_monte_carlo(rng, name, along, lateral):
-    """A random hull placed around the shaded point (AO.md 9.2)."""
+    """A random hull placed around the shaded point."""
     fac = random_template(rng, 9)
     n, u, v = basis([np.sin(0.3), 0.1, np.cos(0.3)])
     c = fac.r_b * (along * n + lateral * (0.6 * u + 0.8 * v))
@@ -94,7 +95,7 @@ def test_body_occ_vs_monte_carlo(rng, name, along, lateral):
     "tmpl", [lambda r: prism_template(5), lambda r: random_template(r, 11)]
 )
 def test_all_faces_signed_psa_identity(rng, tmpl):
-    """The signed PSA over ALL faces of a closed body sums to zero (AO.md 9.3)."""
+    """The signed PSA over ALL faces of a closed body sums to zero."""
     fac = tmpl(rng)
     worst = 0.0
     for _ in range(4):
@@ -121,7 +122,7 @@ def test_all_faces_signed_psa_identity(rng, tmpl):
 
 def test_slab_blocker_test_vs_brute_force(rng):
     """Shadow slab classification vs Moller-Trumbore over all hull triangles
-    (AO.md 9.5): zero mismatches over 40 random configurations."""
+    : zero mismatches over 40 random configurations."""
     bad = 0
     for _ in range(40):
         fac = random_template(rng, 8)

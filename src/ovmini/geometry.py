@@ -2,7 +2,7 @@
 
 Bodies are translated + rotated (quaternion w, x, y, z; body -> world)
 copies of ONE convex template.  Occlusion and shadows are evaluated per
-FACET (AO.md 8): the hull's triangles are merged into coplanar convex
+FACET (flat shading): the hull's triangles are merged into coplanar convex
 polygons (a pentagonal prism's 16 triangles become 7 facets), each with an
 outward normal, plane offset and centroid — the shaded point.
 """
@@ -48,7 +48,7 @@ def quat_to_matrix(quat):
 
 def extract_facets(tmpl_v, coplanar_tol=1e-6):
     """Hull the template vertices and merge coplanar triangles into convex
-    facets (AO.md 8; scipy's hull does not guarantee winding, slivers are
+    facets (scipy's hull does not guarantee winding, slivers are
     dropped).  Facets are wound counter-clockwise seen from OUTSIDE the
     body, so front-facing polygons evaluate negative in the Lambert
     projected-solid-angle sum, which the occlusion formula negates."""

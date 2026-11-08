@@ -1,5 +1,5 @@
-"""The raster path: Tachyon shading semantics to the byte (ported AO.md 9.7),
-camera/light math, soup wiring and the end-to-end pipeline."""
+"""The raster path: Tachyon shading semantics to the byte, camera/light
+math, soup wiring and the end-to-end pipeline."""
 
 import numpy as np
 import pytest

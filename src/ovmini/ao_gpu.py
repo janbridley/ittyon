@@ -1,12 +1,13 @@
 """Exact analytic ambient occlusion + key-light shadows as one GPU dispatch.
 
-Per (body, facet) centroid, in closed form (AO.md 4-8; math and validation
-in the README) — no Monte-Carlo: occlusion occ = 1 - prod_j (1 - occ_j) over
+Per (body, facet) centroid, in closed form (math and validation in the
+README) — no Monte-Carlo: occlusion occ = 1 - prod_j (1 - occ_j) over
 occluders within d_cut (each occ_j the Lambert 1760 edge sum of the front
 faces clipped to the shaded point's horizon half-space), and shadow S = 0
 iff some body crosses p + tL, t > 0 (exact slab test).  Neighbor scans are
-plain O(N^2) loops — auditable and exact (the grid-accelerated kernel and
-the clamped-sum rule remain in approx/).
+plain O(N^2) loops — auditable and exact; the multi-occluder product rule
+and its [max term, clamped sum] bracket are Kontkanen & Laine 2005,
+"Ambient Occlusion Fields", sec. 4.3 (links in the README).
 """
 
 import numpy as np
@@ -49,7 +50,7 @@ fn t_off(g: u32) -> f32 { return tmpl[o_off() + g]; }
 fn t_cnt(g: u32) -> u32 { return u32(tmpl[o_cnt() + g] + 0.5); }
 fn t_cent(g: u32) -> vec3<f32> { let o = o_cent() + 3u * g;
     return vec3<f32>(tmpl[o], tmpl[o + 1u], tmpl[o + 2u]); }
-// one Lambert edge term (AO.md 4.1): beta * (mhat . n) for the edge a -> b
+// one Lambert edge term (Lambert 1760 polygon formula): beta * (mhat . n) for edge a -> b
 fn edge_term(a : vec3<f32>, b : vec3<f32>, pl : vec3<f32>, nl : vec3<f32>) -> f32 {
     let va = (a - pl) / max(length(a - pl), 1e-20);
     let vb = (b - pl) / max(length(b - pl), 1e-20);
@@ -58,7 +59,7 @@ fn edge_term(a : vec3<f32>, b : vec3<f32>, pl : vec3<f32>, nl : vec3<f32>) -> f3
     if (ncr <= 1e-20) { return 0.0; }
     return atan2(ncr, dot(va, vb)) * dot(cr / ncr, nl);
 }
-// Exact occlusion of ONE front facet (AO.md 4.1-4.2): clip to the horizon
+// Exact occlusion of ONE front facet: clip to the horizon
 // half-space {(x - pl).nl >= 0} and Lambert-sum the result.  A convex
 // polygon crossed by a plane keeps one entry and one exit crossing, so the
 // clipped sum is the surviving edges plus the single horizon chord xout ->
@@ -92,20 +93,20 @@ fn facet_occ(g : u32, pl : vec3<f32>, nl : vec3<f32>) -> f32 {
     return -0.5 * psa / PI;
 }
 // exact occlusion of shaded point p (normal n_hat) by body j: the sum of its
-// front-facing facets clipped to the horizon (AO.md 4.2)
+// front-facing facets clipped to the horizon
 fn occ_by(j : u32, p : vec3<f32>, n_hat : vec3<f32>) -> f32 {
     let pl = body_rotT(j) * (p - body_center(j));   // p in j's local frame
-    if (dot(pl, pl) > P.d_cut * P.d_cut) { return 0.0; }   // AO.md 4.4 cull
+    if (dot(pl, pl) > P.d_cut * P.d_cut) { return 0.0; }   // cull: a body of radius r_b at distance d occludes < (r_b/d)^2
     let nl = body_rotT(j) * n_hat;
     var occ_j = 0.0;
     for (var g = 0u; g < P.n_tfacs; g = g + 1u) {
-        // strict front test: excludes facets of p's own body too (AO.md 4.2)
+        // strict front test: excludes facets of p's own body too
         if (dot(t_norm(g), pl) > t_off(g)) { occ_j = occ_j + facet_occ(g, pl, nl); }
     }
     return min(occ_j, 1.0);
 }
 // does body j block the ray p + tL, t > 0?  Exact slab test against the
-// convex body's facet planes (AO.md 7.2)
+// convex body's facet planes
 fn blocks(j : u32, p : vec3<f32>) -> bool {
     let rel = body_center(j) - p;
     let per2 = dot(rel, rel) - dot(rel, P.light) * dot(rel, P.light);
@@ -132,7 +133,7 @@ fn facet_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gi / P.n_tfacs;              // body = facet slot / K
     let g = gi % P.n_tfacs;              // its facet
     let Ri = transpose(body_rotT(i));    // local -> world
-    let p = body_center(i) + Ri * t_cent(g);      // facet centroid (AO.md 8)
+    let p = body_center(i) + Ri * t_cent(g);      // facet centroid = shaded point
     let n_hat = Ri * t_norm(g);
     var rem = 1.0;                       // prod_j (1 - occ_j)
     var S = 1.0;

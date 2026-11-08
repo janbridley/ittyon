@@ -1,5 +1,5 @@
 """The WGSL engine: vs the NumPy reference, vs Monte-Carlo unions, and its
-exact invariants (ported AO.md 9.6 + the M3 acceptance criteria)."""
+exact invariants (monotonicity in d_cut, no self-occlusion, union bounds)."""
 
 import numpy as np
 import pytest
@@ -94,9 +94,9 @@ def test_larger_cutoff_never_darkens_less(rng, device):
 
 
 def test_union_bounds_and_over_occlusion(rng, device):
-    """Against exact-union MC on a dense cluster (AO.md 9.6): the union stays
-    below the clamped sum (Kontkanen & Laine), the product rule stays within
-    [max term, clamped sum], and the pack over-occludes on average."""
+    """Against exact-union MC on a dense cluster: the union stays below the
+    clamped sum (Kontkanen & Laine 2005, sec. 4.3), the product rule stays
+    within [max term, clamped sum], and the pack over-occludes on average."""
     r = np.random.default_rng(42)  # deterministic dense-cluster scene
     fac = random_template(r, 8)
     pos, quat, _ = random_scene(r, 6, fac)
@@ -124,7 +124,7 @@ def test_union_bounds_and_over_occlusion(rng, device):
 
 def test_sparse_scene_matches_union_mc(rng, device):
     """With a single dominant occluder the analytic value IS the exact union:
-    direct MC ground truth for the engine (AO.md 9.6, sparse case)."""
+    direct MC ground truth for the engine (sparse case)."""
     fac = cube_template()
     quat = np.array([[1.0, 0, 0, 0], [0.9, 0.1, 0.1, 0.1]])
     quat /= np.linalg.norm(quat, axis=1, keepdims=True)

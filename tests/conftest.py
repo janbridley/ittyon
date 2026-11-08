@@ -117,8 +117,8 @@ def mc_union(pos, quat, fac, points, normals, rays, rng, owner=None):
 
 # ------------------------------------------ exact analytic math (float64) ----
 def lambert_psa(verts, count, p, n):
-    """Signed projected solid angle of padded planar polygons (AO.md 4.1);
-    front-facing polygons wound CCW from outside evaluate NEGATIVE."""
+    """Signed projected solid angle of padded planar polygons; front-facing
+    polygons wound CCW from outside evaluate NEGATIVE (Lambert 1760)."""
     M, E, _ = verts.shape
     k = np.arange(E)[None, :]
     c = count[:, None]
@@ -136,8 +136,8 @@ def lambert_psa(verts, count, p, n):
 
 
 def clip_keep_above(verts, p, n):
-    """Sutherland-Hodgman clip of ONE polygon to the half-space
-    (x - p).n >= 0 (the horizon half-space H, AO.md 4.2)."""
+    """Sutherland-Hodgman clip of ONE polygon to the horizon half-space
+    H = {(x - p).n >= 0}."""
     out = []
     count = len(verts)
     for e in range(count):
@@ -151,8 +151,8 @@ def clip_keep_above(verts, p, n):
 
 
 def body_occ(p_loc, n_loc, fac):
-    """Exact occlusion by one convex polyhedron (AO.md 4.2): the front faces
-    clipped to the horizon, Lambert-summed.  p_loc/n_loc in body-local frame."""
+    """Exact occlusion by one convex polyhedron: the front faces clipped to
+    the horizon, Lambert-summed.  p_loc/n_loc in body-local frame."""
     occ = 0.0
     for k in range(fac.K):
         if p_loc @ fac.normal[k] > fac.offset[k]:  # strict front test
@@ -168,7 +168,7 @@ def body_occ(p_loc, n_loc, fac):
 
 
 def ref_pair_terms(pos, quat, fac, d_cut_diam=3.0):
-    """Per-facet lists of per-occluder occ_j at facet centroids (AO.md 4-5)."""
+    """Per-facet lists of per-occluder occ_j at facet centroids."""
     R = om.quat_to_matrix(quat)
     d_cut = d_cut_diam * 2.0 * fac.r_b
     terms = []

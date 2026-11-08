@@ -23,7 +23,7 @@ MAT_AMBIENT, MAT_DIFFUSE, DIRECT_LIGHT_I = 0.3, 0.8, 0.9  # material, light
 MINCONTRIB = 0.001959  # tachyon's smallest gated contribution (~1/512)
 AO_LIGHT_SCALE = 0.2  # rt_rescale_lights(0.2) when AO is on
 AO_SKY = 0.8  # ambient_occlusion_brightness
-AO_CUTOFF_DIAM = 3.0  # d_cut in template diameters (AO.md 4.4)
+AO_CUTOFF_DIAM = 3.0  # d_cut in template diameters (each culled occluder < (r_b/d)^2)
 BG, MSAA = (1.0, 1.0, 1.0), 4  # render_image default bg; 2x MSAA fails on Metal
 
 WGSL = r"""struct Uniforms {

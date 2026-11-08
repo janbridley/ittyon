@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Render the pentagonal-prism scene `268.gsd` with ovmini.
+
+The GSD frame holds 13 824 rigid bodies of two types (A and B) whose
+`particles/type_shapes` chunk defines both as the SAME shape: a regular
+pentagonal prism of unit volume (circumradius 0.709907, half-height
+0.417273).  ovmini shades one convex template per scene and picks the
+color by type id, which is exactly this file's situation.
+
+Type 0 (A) is rendered as #71618D (slate purple), type 1 (B) as #FF9B7D
+(salmon).  Hex bytes are divided by 255 and fed straight into the shader:
+OVITO's Tachyon path applies no gamma (README, "quantization"), so the byte
+in is the float the renderer multiplies.
+
+Camera: OVITO's default perspective field of view, 35 deg vertical
+(Viewport.cpp: DEFAULT_PERSPECTIVE_FIELD_OF_VIEW), placed at the
+zoom-to-extents distance of Viewport::zoomToBox,
+    dist = 0.5 * diagonal / tan(fov / 2),
+from a 35 deg azimuth / 25 deg elevation vantage.  The light is
+`key_light_dir` (OVITO's default headlight: latitude +10, longitude -10
+in view space), and AO + shadows are computed exactly by `om.compute`.
+
+Usage:
+    python docs/examples/pentagonal_prisms.py            # full frame -> PNG
+    python ... --subset 1500 --seed 1                    # random subset
+    python ... --width 1600 --height 1200 --out prisms.png
+
+Note: `om.compute` scans every (body, facet) pair against every body,
+O(N^2 * K) work -- auditable and exact; the full 13 824-body frame renders
+in about two seconds on a discrete GPU.
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+import numpy as np
+
+try:  # installed package (uv run) ...
+    import ovmini as om
+except ImportError:  # ... or an editable checkout next to docs/
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+    import ovmini as om
+
+# per-type colors, indexed by particle typeid: A = slate purple, B = salmon
+COLORS = {0: "#71618D", 1: "#FF9B7D"}
+FOV_DEG = 35.0  # OVITO's default perspective fov (vertical)
+AZIMUTH, ELEVATION = np.radians(35.0), np.radians(25.0)
+DATA = Path(__file__).resolve().parents[2] / "268.gsd"
+
+
+def hex_rgb(code):
+    """'#71618D' -> (r, g, b) floats in [0, 1] (bytes / 255, no gamma)."""
+    code = code.lstrip("#")
+    return tuple(int(code[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+
+def load_frame(path, rng, subset=None):
+    """(pos, quat, typeid, facets) of the last frame; falls back to a small
+    jittered lattice of the same prism when gsd or the file is missing."""
+    pos = quat = tindex = verts = None
+    try:
+        import gsd.hoomd
+
+        with gsd.hoomd.open(str(path)) as frames:
+            frame = frames[-1]
+            pos = np.asarray(frame.particles.position, np.float64)
+            quat = np.asarray(frame.particles.orientation, np.float64)
+            tindex = np.asarray(frame.particles.typeid, np.int64)
+            shapes = frame.particles.type_shapes
+            verts = np.asarray(shapes[0]["vertices"], np.float64)
+            same = all(
+                np.allclose(verts, np.asarray(s["vertices"], np.float64))
+                for s in shapes[1:]
+            )
+            if not same:  # ovmini shades ONE template per scene
+                raise ValueError("the frame mixes several body shapes")
+    except (ImportError, KeyError, OSError, ValueError, IndexError) as e:
+        print(f"[fall back to a synthetic scene: {e}]")
+        return None
+    if subset and subset < len(pos):
+        pick = rng.choice(len(pos), subset, replace=False)
+        pos, quat, tindex = pos[pick], quat[pick], tindex[pick]
+    return pos, quat, tindex, om.extract_facets(verts)
+
+
+def synthetic_scene(rng, n=256):
+    """A small jittered lattice of unit-volume pentagonal prisms."""
+    a = np.pi / 2 + np.arange(5) * (2 * np.pi / 5)
+    r, h = 0.709907, 0.417273
+    ring = r * np.stack([np.cos(a), np.sin(a)], 1)
+    verts = np.vstack([np.c_[ring, np.full(5, h)], np.c_[ring, np.full(5, -h)]])
+    side = int(np.ceil(n ** (1 / 3)))
+    grid = np.stack(np.meshgrid(*[np.arange(side)] * 3, indexing="ij"), -1)
+    pos = (grid.reshape(-1, 3)[:n] + rng.uniform(0, 0.15, (n, 3))) * 2.2
+    quat = rng.normal(size=(n, 4))
+    return pos, quat, np.arange(n) % 2, om.extract_facets(verts)
+
+
+def look_at(eye, target, up):
+    """Right-handed view matrix, camera looking down -z (README's helper)."""
+    eye = np.asarray(eye, float)
+    f = np.asarray(target, float) - eye
+    f /= np.linalg.norm(f)
+    r = np.cross(f, up)
+    r /= np.linalg.norm(r)
+    u = np.cross(r, f)
+    M = np.eye(4)
+    M[0, :3], M[1, :3], M[2, :3] = r, u, -f
+    M[:3, 3] = -M[:3, :3] @ eye
+    return M
+
+
+def camera(pos, radius, width, height):
+    """(eye, target, view_proj) framing the scene like OVITO's zoomToBox.
+
+    The box is the scene extent -- centers grown by the body radius, as a
+    scene bounding box would be."""
+    lo, hi = pos.min(0) - radius, pos.max(0) + radius
+    center = 0.5 * (lo + hi)
+    # Viewport::zoomToBox, perspective branch: dist = size/2 / tan(fov/2)
+    dist = 0.5 * np.linalg.norm(hi - lo) / np.tan(np.radians(FOV_DEG) / 2)
+    dist = max(dist, 4.0 * radius)  # a lone body still gets a sane camera
+    eye = center + dist * np.array(
+        [
+            np.cos(ELEVATION) * np.sin(AZIMUTH),
+            np.cos(ELEVATION) * np.cos(AZIMUTH),
+            np.sin(ELEVATION),
+        ]
+    )
+    vp = om.perspective_vfov(FOV_DEG, width / height, 0.1, 4 * dist)
+    return eye, center, vp @ look_at(eye, center, (0.0, 0.0, 1.0))
+
+
+def write_png(path, img):
+    """(H, W, 4) uint8, straight alpha -> PNG (stdlib only, filter 0)."""
+    import struct
+    import zlib
+
+    h, w = img.shape[:2]
+    raw = b"".join(b"\x00" + img[y].tobytes() for y in range(h))
+
+    def chunk(tag, data):
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    Path(path).write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--data", type=Path, default=DATA, help="GSD frame")
+    p.add_argument("--out", type=Path, default=Path("pentagonal_prisms.png"))
+    p.add_argument("--width", type=int, default=1280)
+    p.add_argument("--height", type=int, default=960)
+    p.add_argument(
+        "--subset",
+        type=int,
+        default=0,
+        help="render a random subset of N bodies (default: all)",
+    )
+    p.add_argument("--seed", type=int, default=0, help="subset RNG seed")
+    p.add_argument("--opaque", action="store_true", help="white background (no alpha)")
+    args = p.parse_args(argv)
+    rng = np.random.default_rng(args.seed)
+
+    scene = load_frame(args.data, rng, args.subset or None)
+    if scene is None:
+        pos, quat, tindex, facets = synthetic_scene(rng)
+        src = "synthetic lattice"
+    else:
+        pos, quat, tindex, facets = scene
+        src = f"{args.data.name}, last frame"
+    print(
+        f"{len(pos)} bodies ({src}); {facets.K} facets each, "
+        f"r_b = {facets.r_b:.6g}, types "
+        + ", ".join(
+            f"{i}:{np.bincount(tindex, minlength=i + 1)[i]}"
+            for i in sorted(set(tindex.tolist()))
+        )
+    )
+
+    # colors indexed by typeid (gray fallback for unexpected type ids)
+    colors = [hex_rgb(COLORS.get(t, "#808080")) for t in range(int(tindex.max()) + 1)]
+    soup = om.build_soup(pos, quat, tindex, facets, colors)
+
+    eye, target, view_proj = camera(pos, facets.r_b, args.width, args.height)
+    light = om.key_light_dir(eye, target, (0.0, 0.0, 1.0))
+    print(f"computing exact AO + shadows ({len(pos)} x {len(pos)} pairs) ...")
+    occ, S = om.compute(pos, quat, facets, light)
+
+    img = om.render_rgba(
+        soup,
+        occ,
+        S,
+        args.width,
+        args.height,
+        view_proj,
+        light,  # -> (H, W, 4) uint8, straight alpha
+        light_scale=om.AO_LIGHT_SCALE,
+        sky=om.AO_SKY,
+        opaque_bg=args.opaque,
+    )
+    write_png(args.out, img)
+    covered = (img[..., 3] > 0).mean()
+    print(
+        f"wrote {args.out} ({args.width}x{args.height}, "
+        f"{100 * covered:.1f}% covered); "
+        f"mean occ {occ.mean():.3f}, {100 * (S == 0).mean():.1f}% shadowed"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
