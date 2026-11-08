@@ -7,6 +7,7 @@ struct Params {
     max_verts: u32,        // 12   facet vertex/edge stride E
     rb       : f32,        // 16   template circumradius
     d_cut    : f32,        // 20   AO cutoff radius
+    ao       : u32,        // 24   0 = shadows only (occ is light-independent)
     light    : vec3<f32>,  // 32   unit vector toward the light
 };
 @group(0) @binding(0) var<uniform> P : Params;
@@ -125,7 +126,7 @@ fn facet_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     var S = 1.0;
     for (var j = 0u; j < P.n_bodies; j = j + 1u) {
         if (j == i) { continue; }
-        rem = rem * (1.0 - occ_by(j, p, n_hat));
+        if (P.ao != 0u) { rem = rem * (1.0 - occ_by(j, p, n_hat)); }
         if (S == 1.0 && blocks(j, p)) { S = 0.0; }
     }
     res[gi] = 1.0 - rem;

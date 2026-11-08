@@ -80,8 +80,8 @@ def key_light_dir(view):
     return -(d_view[0] * right + d_view[1] * up + d_view[2] * (-fwd))
 
 
-def _pipeline(device):
-    """Raster pipeline for the SOUP_DTYPE layout (shader compile ~50 ms)."""
+def _pipeline(device, fmt):
+    """Raster pipeline for the SOUP_DTYPE layout into color format `fmt`."""
     attrs = [
         {"shader_location": i, "format": f, "offset": SOUP_DTYPE.fields[n][1]}
         for i, (n, f) in enumerate(
@@ -111,7 +111,7 @@ def _pipeline(device):
         fragment={
             "module": shader,
             "entry_point": "fs",
-            "targets": [{"format": wgpu.TextureFormat.rgba8unorm}],
+            "targets": [{"format": fmt}],
         },
     )
 
@@ -120,6 +120,136 @@ def _buf(device, data, usage):
     buf = device.create_buffer(size=len(data), usage=usage | wgpu.BufferUsage.COPY_DST)
     device.queue.write_buffer(buf, 0, data)
     return buf
+
+
+class Raster:
+    """A flat-shaded soup bound for repeated orthographic rasterization.
+
+    render_rgba is the one-shot form (draw into an offscreen texture and
+    read it back); an interactive window keeps one Raster alive and
+    re-draws it with new cameras straight into window textures -- e.g. a
+    rendercanvas canvas -- at frame rate.  Buffers and per-format
+    pipelines are built once; MSAA/depth targets are cached by size."""
+
+    def __init__(self, soup, occ, S, light_scale=1.0, sky=0.0, device=None):
+        self.device = device = device or get_device()
+        self._p = soup["p"]  # soup positions, for the per-draw depth bracket
+        self._n_verts = len(soup)
+        self.n_slots = len(occ)
+        self._light_scale, self._sky = light_scale, sky
+        self._vbuf = _buf(device, soup.tobytes(), wgpu.BufferUsage.VERTEX)
+        self._fbuf = _buf(
+            device,
+            np.concatenate(
+                [np.asarray(occ, np.float32), np.asarray(S, np.float32)]
+            ).tobytes(),
+            wgpu.BufferUsage.STORAGE,
+        )
+        self._ubuf = _buf(device, b"\0" * 128, wgpu.BufferUsage.UNIFORM)
+        self._pipes = {}  # color format -> (pipeline, bind group)
+        self._att = {}  # (width, height, format) -> (msaa, depth) textures
+
+    def draw(
+        self,
+        target_view,
+        width,
+        height,
+        view,
+        vfov,
+        light,
+        format=wgpu.TextureFormat.rgba8unorm,
+        clear=(0.0, 0.0, 0.0, 0.0),
+    ):
+        """Rasterize into `target_view` (the MSAA resolve target) at
+        width x height with the camera (view, vfov) and unit `light`.
+        The projection is composed here: the depth bracket runs from the
+        image plane to the deepest soup vertex in front of it, so nothing
+        clips and geometry behind the plane is not drawn (tachyon's
+        t > 0 ortho rays)."""
+        if not vfov > 0:
+            raise ValueError(f"vfov (vertical half-extent) must be > 0, got {vfov!r}")
+        view = np.asarray(view, np.float64)
+        zs = self._p @ view[2, :3] + view[2, 3]
+        far = -float(zs.min(initial=0.0))
+        pad = 1e-5 * (far + 1.0)  # margin against float32 rounding at both ends
+        proj = np.array(
+            [
+                [1.0 / (vfov * (width / height)), 0.0, 0.0, 0.0],
+                [0.0, 1.0 / vfov, 0.0, 0.0],
+                # z = -pad -> depth 0 (the image plane), z = -(far + pad) -> 1
+                [0.0, 0.0, -1.0 / (far + 2.0 * pad), pad / (far + 2.0 * pad)],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        )
+        u = np.zeros(32, np.float32)
+        u[:16] = (proj @ view).astype(np.float32).T.ravel()  # column-major
+        u[16:20], u[20] = [*np.asarray(light, np.float64), self._light_scale], self._sky
+        device = self.device
+        device.queue.write_buffer(self._ubuf, 0, u.tobytes())
+        pipe, bind = self._pipes.get(format) or self._make_pipe(format)
+        msaa, depth = self._targets(width, height, format)
+        enc = device.create_command_encoder()
+        rp = enc.begin_render_pass(
+            color_attachments=[
+                {
+                    "view": msaa.create_view(),
+                    "resolve_target": target_view,
+                    "clear_value": clear,
+                    "load_op": "clear",
+                    "store_op": "discard",
+                }
+            ],
+            depth_stencil_attachment={
+                "view": depth.create_view(),
+                "depth_clear_value": 1.0,
+                "depth_load_op": "clear",
+                "depth_store_op": "discard",
+            },
+        )
+        rp.set_pipeline(pipe)
+        rp.set_bind_group(0, bind)
+        rp.set_vertex_buffer(0, self._vbuf)
+        rp.draw(self._n_verts, 1, 0, 0)
+        rp.end()
+        device.queue.submit([enc.finish()])
+
+    def set_shadows(self, S):
+        """Rewrite the S half of the facet buffer (the key light moved)."""
+        self.device.queue.write_buffer(
+            self._fbuf, self.n_slots * 4, np.asarray(S, np.float32).tobytes()
+        )
+
+    def _make_pipe(self, format):
+        pipe = _pipeline(self.device, format)
+        bind = self.device.create_bind_group(
+            layout=pipe.get_bind_group_layout(0),
+            entries=[
+                {"binding": i, "resource": {"buffer": b, "offset": 0, "size": b.size}}
+                for i, b in enumerate([self._ubuf, self._fbuf])
+            ],
+        )
+        self._pipes[format] = (pipe, bind)
+        return self._pipes[format]
+
+    def _targets(self, width, height, format):
+        key = (width, height, format)
+        if key not in self._att:
+            self._att = {  # drop stale sizes of this format (resize churn)
+                k: v for k, v in self._att.items() if k[2] != format
+            }
+            ra = wgpu.TextureUsage.RENDER_ATTACHMENT
+            self._att[key] = (
+                self.device.create_texture(
+                    size=(width, height, 1), format=format, usage=ra, sample_count=MSAA
+                ),
+                self.device.create_texture(
+                    size=(width, height, 1),
+                    format=wgpu.TextureFormat.depth24plus,
+                    usage=ra,
+                    sample_count=MSAA,
+                ),
+            )
+        return self._att[key]
 
 
 def render_rgba(
@@ -149,85 +279,20 @@ def render_rgba(
     `occ`/`S` flat arrays (ao_gpu.compute or injected).  Defaults give the
     medium_shader; light_scale=AO_LIGHT_SCALE and sky=AO_SKY give the
     full_shader.  Transparent background unless opaque_bg."""
-    if not vfov > 0:
-        raise ValueError(f"vfov (vertical half-extent) must be > 0, got {vfov!r}")
-    view = np.asarray(view, np.float64)
-    # view-space z of every vertex; <= 0 via `initial` (geometry behind the
-    # image plane clips away, an empty soup renders empty)
-    zs = soup["p"] @ view[2, :3] + view[2, 3]
-    far = -float(zs.min(initial=0.0))
-    pad = 1e-5 * (far + 1.0)  # margin against float32 rounding at both ends
-    proj = np.array(
-        [
-            [1.0 / (vfov * (width / height)), 0.0, 0.0, 0.0],
-            [0.0, 1.0 / vfov, 0.0, 0.0],
-            # z = -pad -> depth 0 (the image plane), z = -(far + pad) -> 1
-            [0.0, 0.0, -1.0 / (far + 2.0 * pad), pad / (far + 2.0 * pad)],
-            [0.0, 0.0, 0.0, 1.0],
-        ]
-    )
-    view_proj = (proj @ view).astype(np.float32)
-    device = device or get_device()
-    vbuf = _buf(device, soup.tobytes(), wgpu.BufferUsage.VERTEX)
-    fbuf = _buf(
-        device,
-        np.concatenate(
-            [np.asarray(occ, np.float32), np.asarray(S, np.float32)]
-        ).tobytes(),
-        wgpu.BufferUsage.STORAGE,
-    )
-    u = np.zeros(32, np.float32)
-    u[:16] = view_proj.T.ravel()  # WGSL: column-major
-    u[16:20], u[20] = [*np.asarray(light, np.float64), light_scale], sky
-    ubuf = _buf(device, u.tobytes(), wgpu.BufferUsage.UNIFORM)
-    pipe = _pipeline(device)
-    bind = device.create_bind_group(
-        layout=pipe.get_bind_group_layout(0),
-        entries=[
-            {"binding": i, "resource": {"buffer": bb, "offset": 0, "size": bb.size}}
-            for i, bb in enumerate([ubuf, fbuf])
-        ],
-    )
-    ra, un, d24 = (
-        wgpu.TextureUsage.RENDER_ATTACHMENT,
-        wgpu.TextureFormat.rgba8unorm,
-        wgpu.TextureFormat.depth24plus,
-    )
-    specs = [(un, ra | wgpu.TextureUsage.COPY_SRC, 1), (un, ra, MSAA), (d24, ra, MSAA)]
-    tex, ms, depth = [
-        device.create_texture(
-            size=(width, height, 1), format=f, usage=u, sample_count=c
-        )
-        for f, u, c in specs
-    ]
+    r = Raster(soup, occ, S, light_scale=light_scale, sky=sky, device=device)
     clear = (*BG, 1.0) if opaque_bg else (0.0, 0.0, 0.0, 0.0)
-    enc = device.create_command_encoder()
-    rp = enc.begin_render_pass(
-        color_attachments=[
-            {
-                "view": ms.create_view(),
-                "resolve_target": tex.create_view(),
-                "clear_value": clear,
-                "load_op": "clear",
-                "store_op": "discard",
-            }
-        ],
-        depth_stencil_attachment={
-            "view": depth.create_view(),
-            "depth_clear_value": 1.0,
-            "depth_load_op": "clear",
-            "depth_store_op": "discard",
-        },
+    tex = r.device.create_texture(
+        size=(width, height, 1),
+        format=wgpu.TextureFormat.rgba8unorm,
+        usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.COPY_SRC,
     )
-    rp.set_pipeline(pipe)
-    rp.set_bind_group(0, bind)
-    rp.set_vertex_buffer(0, vbuf)
-    rp.draw(len(soup), 1, 0, 0)
-    rp.end()
+    r.draw(tex.create_view(), width, height, view, vfov, light, clear=clear)
+    device = r.device
     pitch = math.ceil(width * 4 / 256) * 256  # bytes_per_row: multiple of 256
     rbuf = device.create_buffer(
         size=pitch * height, usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ
     )
+    enc = device.create_command_encoder()
     enc.copy_texture_to_buffer(
         {"texture": tex}, {"buffer": rbuf, "bytes_per_row": pitch}, (width, height, 1)
     )

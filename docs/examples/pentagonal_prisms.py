@@ -44,6 +44,7 @@ try:  # installed package (uv run) ...
 except ImportError:  # ... or an editable checkout next to docs/
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
     import ovmini as om
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # the gui/ package
 
 # per-type colors, indexed by particle typeid: A = slate purple, B = salmon
 COLORS = {0: "#71618D", 1: "#FF9B7D"}
@@ -185,6 +186,9 @@ def main(argv=None):
     )
     p.add_argument("--seed", type=int, default=0, help="subset RNG seed")
     p.add_argument("--opaque", action="store_true", help="white background (no alpha)")
+    p.add_argument(
+        "--view", action="store_true", help="open an interactive window instead"
+    )
     args = p.parse_args(argv)
     rng = np.random.default_rng(args.seed)
 
@@ -206,6 +210,13 @@ def main(argv=None):
 
     # colors indexed by typeid (gray fallback for unexpected type ids)
     colors = [hex_rgb(COLORS.get(t, "#808080")) for t in range(int(tindex.max()) + 1)]
+
+    if args.view:  # interactive: drag to orbit, scroll to zoom (OVITO)
+        from gui import view as gui_view
+
+        gui_view(pos, quat, tindex, facets, colors, title=str(args.data.name))
+        return 0
+
     soup = om.build_soup(pos, quat, tindex, facets, colors)
 
     view, vfov = camera(pos, facets.r_b, args.width, args.height)

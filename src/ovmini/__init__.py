@@ -1,7 +1,7 @@
 """ovmini: a minimal Tachyon-style renderer with exact analytic ambient
 occlusion for scenes of congruent convex bodies (see README.md)."""
 
-from .ao_gpu import compute
+from .ao_gpu import compute, shadows
 from .geometry import Facets, build_soup, extract_facets, quat_to_matrix
 from .render import (
     AO_CUTOFF_DIAM,
@@ -13,6 +13,7 @@ from .render import (
     MAT_DIFFUSE,
     MINCONTRIB,
     MSAA,
+    Raster,
     get_device,
     key_light_dir,
     look_at,

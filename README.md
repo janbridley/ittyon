@@ -4,6 +4,42 @@ A minimal, auditable renderer in the style of OVITO's **Tachyon** backend for sc
 congruent convex bodies under an **orthographic camera**, with **exact analytic ambient
 occlusion and key-light shadows**
 
+## Usage
+
+```python
+import numpy as np
+import ovmini as om
+
+verts = np.array(  # ONE convex template: a cube
+    [[x, y, z] for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)]
+)
+fac = om.extract_facets(verts)  # hull -> coplanar facets (6 here)
+pos = np.array([[0.0, 0, 0], [1.6, 0.3, 0.2]])  # body centers
+quat = np.tile([1.0, 0, 0, 0], (2, 1))  # orientations (w, x, y, z)
+light = om.key_light_dir(om.look_at([1.2, 1.2, 4], [0.8, 0.15, 0.1], (0, 0, 1)))
+
+occ, S = om.compute(pos, quat, fac, light)  # exact AO + shadows (GPU)
+soup = om.build_soup(pos, quat, np.zeros(2, int), fac, [(1.0, 0.6, 0.2)])
+view = om.look_at([1.2, 1.2, 4], [0.8, 0.15, 0.1], (0, 0, 1))
+img = om.render_rgba(  # (H, W, 4) uint8, straight alpha
+    soup,
+    occ,
+    S,
+    640,
+    480,
+    view,
+    2.0,
+    light,
+    light_scale=om.AO_LIGHT_SCALE,
+    sky=om.AO_SKY,
+    opaque_bg=True,
+)
+```
+
+`docs/examples/pentagonal_prisms.py` is the same pipeline end to end, reading the 13
+824-prism GSD frame `268.gsd` (type 0 `#71618D`, type 1 `#FF9B7D`, ortho camera framed
+by `zoomToBox`'s rule) and writing a PNG.
+
 ## The shading model
 
 Tachyon's `full_shader` under OVITO's hardcoded defaults, with the occlusion `a(p)` and
@@ -31,16 +67,17 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
 
 ## Mathematics
 
-- **Occlusion** (`ao.wgsl`, driven by `ao_gpu.py`). Per shaded point, per occluder: only the *front-facing*
-  facets can be hit (convexity), and AO integrates over the upper hemisphere only, so
-  each front facet is clipped to the horizon half-space `{(x−p)·n ≥ 0}` and summed with
-  the Lambert (1760) projected-solid-angle edge formula [6]: one `atan2` per edge, exact
-  for any planar polygon. The clip is folded into the edge sum: a convex polygon crossed
-  by a plane keeps one entry and one exit crossing, so the clipped sum is the surviving
-  edges plus a single horizon chord. Per-occluder terms combine multiplicatively,
-  `occ = 1 − Πⱼ (1 − occⱼ)` (never fully blackens a buried facet); the product rule and
-  its `[max term, clamped sum]` bracket are Kontkanen & Laine 2005, sec. 4.3 [7].
-  Occluders beyond `d_cut = 3 · 2r_b` are culled (each contributes < (r_b/d)²).
+- **Occlusion** (`ao.wgsl`, driven by `ao_gpu.py`). Per shaded point, per occluder: only
+  the *front-facing* facets can be hit (convexity), and AO integrates over the upper
+  hemisphere only, so each front facet is clipped to the horizon half-space
+  `{(x−p)·n ≥ 0}` and summed with the Lambert (1760) projected-solid-angle edge formula
+  [6]: one `atan2` per edge, exact for any planar polygon. The clip is folded into the
+  edge sum: a convex polygon crossed by a plane keeps one entry and one exit crossing,
+  so the clipped sum is the surviving edges plus a single horizon chord. Per-occluder
+  terms combine multiplicatively, `occ = 1 − Πⱼ (1 − occⱼ)` (never fully blackens a
+  buried facet); the product rule and its `[max term, clamped sum]` bracket are
+  Kontkanen & Laine 2005, sec. 4.3 [7]. Occluders beyond `d_cut = 3 · 2r_b` are culled
+  (each contributes < (r_b/d)²).
 - **Shadows**. A directional light makes `S` constant across a facet: `S = 0` iff some
   body crosses `p + tL` for `t > 0`, decided by the exact slab test against the body's
   facet planes (touching contacts skipped by ε). Self-shadowing never applies to convex
@@ -91,10 +128,32 @@ carries per vertex. Requires numpy, scipy, and wgpu. The GPU kernels live in sta
 lintable files loaded verbatim at import: `src/ovmini/ao.wgsl` (the AO + shadow compute
 pass) and `src/ovmini/raster.wgsl` (the raster shader).
 
-A complete runnable pipeline — reading the 13 824-prism GSD frame `268.gsd`, coloring
-type 0 `#71618D` and type 1 `#FF9B7D`, auto-framing the ortho camera by
-`zoomToBox`'s rule — is
-[`docs/examples/pentagonal_prisms.py`](docs/examples/pentagonal_prisms.py).
+## Interactive view (`uv sync --group view`)
+
+The gui lives in [`gui/`](gui) — a separate package with no role in the `ovmini`
+distribution, consuming only the public renderer API: **buffers in** (`soup`, `occ`,
+`S`), **camera controls back out** (view matrix, fov, light, into `om.Raster.draw` and
+the shadow refresh). The one-liner:
+
+```python
+from gui import view
+
+view(pos, quat, typeid, fac, colors, title="ovmini")  # blocks until closed
+```
+
+opens a rendercanvas window (the **wx** backend): left-drag orbits the scene and the
+wheel zooms, with OVITO's own navigation math — the constrained `OrbitMode::modifyView`
+turntable (5/height rad per pixel, poles clamped) and `ZoomMode::zoom`'s ortho rule
+`fov *= exp(−1e-3 · angleDelta.y)` [8] (wheel rate calibrated per platform to wx's
+rotation units; note macOS "natural scrolling" may flip the zoom direction vs OVITO —
+see `gui/camera.py`). The scene is assumed centered at the origin, so there is no
+panning: zooming changes the orthographic `Viewport.fov` in world units. AO is computed
+once (it does not depend on the light); shadows follow OVITO's camera-locked key light
+and are refreshed by a shadows-only dispatch (`om.shadows`) once a navigation gesture
+settles — ~40 ms on the full 13 824-body frame, while raster frames take ~4 ms. For
+embedding, `gui.Viewer` takes the buffers directly (`soup`, `occ`, `S`, plus a
+`shadows(light) -> S` callback bound to your scene) and drives any RenderCanvas (the
+tests drive one offscreen); `gui.OrbitCamera` is the pure camera math.
 
 ## Validation (`.venv/bin/python -m pytest`)
 
@@ -119,9 +178,9 @@ type 0 `#71618D` and type 1 `#FF9B7D`, auto-framing the ortho camera by
 ## Scope (deliberately minimal)
 
 Included: the exact AO + shadow kernel, the Tachyon raster semantics under one
-orthographic camera, one convex
-template per scene (per-type *colors* still select by typeid), the multiplicative
-occluder rule, opaque bodies, transparent or white background.
+orthographic camera, one convex template per scene (per-type *colors* still select by
+typeid), the multiplicative occluder rule, opaque bodies, transparent or white
+background.
 
 ## Sources
 
@@ -168,3 +227,8 @@ claims against the actual code, defaults against the current documentation):
 7. Kontkanen & Laine 2005, "Ambient Occlusion Fields", I3D '05, sec. 4.3 —
    `max(Aa,Ab) ≤ Aab ≤ Aa+Ab` and `1 − Aab = (1 − Aa)(1 − Ab)`:
    <https://users.aalto.fi/~laines9/publications/kontkanen2005i3d_paper.pdf>
+8. OVITO `NavigationModes.cpp` (constrained `OrbitMode::modifyView`: speed
+   `5/window_height`, `deltaTheta = speed·dx`, `deltaPhi = −speed·dy`, phi kept in
+   `(ε, π−ε)`; `ZoomMode::zoom` ortho branch `fov *= exp(−1e-3·steps)`), and
+   `ViewportInputMode::wheelEvent` (`steps = angleDelta.y()`, 120 per notch):
+   <https://github.com/Compizfox/ovito-tachyon/tree/master/src/ovito/gui/base/viewport>

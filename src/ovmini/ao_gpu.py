@@ -7,7 +7,9 @@ faces clipped to the shaded point's horizon half-space), and shadow S = 0
 iff some body crosses p + tL, t > 0 (exact slab test).  Neighbor scans are
 plain O(N^2) loops — auditable and exact; the multi-occluder product rule
 and its [max term, clamped sum] bracket are Kontkanen & Laine 2005,
-"Ambient Occlusion Fields", sec. 4.3 (links in the README).
+"Ambient Occlusion Fields", sec. 4.3 (links in the README).  `shadows` runs
+the same dispatch with the occlusion half skipped (occ does not depend on
+the light; S does, through OVITO's camera-locked key light).
 """
 
 from pathlib import Path
@@ -26,6 +28,18 @@ def compute(pos, quat, facets, light, d_cut_diam=3.0, device=None):
     toward the light, d_cut = d_cut_diam * 2 r_b.  Returns (occ, S), flat
     float64 arrays of length N*K in body-major facet-slot order (the slots
     render_rgba looks up per vertex)."""
+    return _dispatch(pos, quat, facets, light, d_cut_diam, True, device)
+
+
+def shadows(pos, quat, facets, light, d_cut_diam=3.0, device=None):
+    """Shadow transmittance only (S, in compute's order and sense): occ is
+    light-independent, so an interactive view computes it once and refreshes
+    only S as the camera-locked key light turns (the dispatch skips the
+    occlusion half)."""
+    return _dispatch(pos, quat, facets, light, d_cut_diam, False, device)[1]
+
+
+def _dispatch(pos, quat, facets, light, d_cut_diam, ao, device):
     import wgpu
 
     pos = np.asarray(pos, np.float64)
@@ -48,6 +62,7 @@ def compute(pos, quat, facets, light, d_cut_diam=3.0, device=None):
     b = np.zeros(12, np.float32)  # the WGSL Params struct, 48 bytes
     b.view(np.uint32)[0:4] = np.array([N, NF, fac.K, E], np.uint32)
     b[4:6] = [fac.r_b, d_cut_diam * 2.0 * fac.r_b]
+    b.view(np.uint32)[6] = 1 if ao else 0
     b[8:11] = light
     device = device or get_device()
     bufs = [
