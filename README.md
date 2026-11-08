@@ -31,7 +31,7 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
 
 ## Mathematics
 
-- **Occlusion** (`ao_gpu.py`). Per shaded point, per occluder: only the *front-facing*
+- **Occlusion** (`ao.wgsl`, driven by `ao_gpu.py`). Per shaded point, per occluder: only the *front-facing*
   facets can be hit (convexity), and AO integrates over the upper hemisphere only, so
   each front facet is clipped to the horizon half-space `{(x−p)·n ≥ 0}` and summed with
   the Lambert (1760) projected-solid-angle edge formula [6]: one `atan2` per edge, exact
@@ -87,7 +87,9 @@ tachyon's ortho rays, which only register hits at `t > 0`.
 
 `render_rgba` takes any flat `occ`/`S` arrays, so tests (and callers) can inject known
 values; `compute`'s arrays are indexed in the same body-major facet-slot order the soup
-carries per vertex. Requires numpy, scipy, and wgpu.
+carries per vertex. Requires numpy, scipy, and wgpu. The GPU kernels live in standalone,
+lintable files loaded verbatim at import: `src/ovmini/ao.wgsl` (the AO + shadow compute
+pass) and `src/ovmini/raster.wgsl` (the raster shader).
 
 A complete runnable pipeline — reading the 13 824-prism GSD frame `268.gsd`, coloring
 type 0 `#71618D` and type 1 `#FF9B7D`, auto-framing the ortho camera by
