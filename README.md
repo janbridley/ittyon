@@ -37,8 +37,9 @@ img = om.render_rgba(  # (H, W, 4) uint8, straight alpha
 ```
 
 `docs/examples/pentagonal_prisms.py` is the same pipeline end to end, reading the 13
-824-prism GSD frame `268.gsd` (type 0 `#71618D`, type 1 `#FF9B7D`, ortho camera framed
-by `zoomToBox`'s rule) and writing a PNG.
+824-prism GSD frame `268.gsd` (type 0 `#71618D` opaque, type 1 `#FF9B7D` at opacity 0.05
+— a 95%-transparent ghost pile seen through the opaque one, ortho camera framed by
+`zoomToBox`'s rule) and writing a PNG.
 
 ## The shading model
 
@@ -95,11 +96,13 @@ import ovmini as om
 
 fac = om.extract_facets(template_vertices)  # hull -> coplanar facets
 soup = om.build_soup(pos, quat, typeid, fac, colors)  # flat-shaded soup
+#                        alphas=[1.0, 0.05]  <- per-type opacity (optional)
 
 view = om.look_at(center, center + view_dir, (0, 0, 1))  # ortho camera:
 # the eye is the image-window center; only it and the view direction matter
 light = om.key_light_dir(view)  # OVITO's default headlight
 occ, S = om.compute(pos, quat, fac, light)  # exact AO + shadows (GPU)
+#                    alpha=per_body_opacity  <- one-alpha physics (optional)
 
 img = om.render_rgba(  # -> (H, W, 4) uint8, straight alpha
     soup,
@@ -112,6 +115,7 @@ img = om.render_rgba(  # -> (H, W, 4) uint8, straight alpha
     light,
     light_scale=om.AO_LIGHT_SCALE,
     sky=om.AO_SKY,
+    # edges=True, edge_width=1.0, edge_translucent=False  <- facet ink (optional)
 )
 ```
 
@@ -150,16 +154,15 @@ see `gui/camera.py`). The scene is assumed centered at the origin, so there is n
 panning: zooming changes the orthographic `Viewport.fov` in world units. AO is computed
 once (it does not depend on the light); shadows follow OVITO's camera-locked key light
 and are refreshed by a shadows-only dispatch (`om.shadows`) once a navigation gesture
-settles — ~40 ms on the full 13 824-body frame, while raster frames take ~4 ms.
-How the moving-frame shadows behave is the `MODE` constant at the top of
-`gui/window.py` (a code choice, not a UI control): **"live"** re-runs the
-shadows-only dispatch in every moving frame — each frame is then byte-identical to
-`render_rgba` and nothing pops at all — while **"freeze"** rasterizes the settled
-shadows during motion (196 fps at 13 824 bodies) and pops the refresh in at settle.
-For embedding, `gui.Viewer`
-takes the buffers directly (`soup`, `occ`, `S`, plus a `shadows(light) -> S`
-callback bound to your scene) and drives any RenderCanvas (the tests drive one
-offscreen); `gui.OrbitCamera` is the pure camera math.
+settles — ~40 ms on the full 13 824-body frame, while raster frames take ~4 ms. How the
+moving-frame shadows behave is the `MODE` constant at the top of `gui/window.py` (a code
+choice, not a UI control): **"live"** re-runs the shadows-only dispatch in every moving
+frame — each frame is then byte-identical to `render_rgba` and nothing pops at all —
+while **"freeze"** rasterizes the settled shadows during motion (196 fps at 13 824
+bodies) and pops the refresh in at settle. For embedding, `gui.Viewer` takes the buffers
+directly (`soup`, `occ`, `S`, plus a `shadows(light) -> S` callback bound to your scene)
+and drives any RenderCanvas (the tests drive one offscreen); `gui.OrbitCamera` is the
+pure camera math.
 
 ## Validation (`.venv/bin/python -m pytest`)
 
@@ -180,13 +183,30 @@ offscreen); `gui.OrbitCamera` is the pure camera math.
 - **Ortho camera**: framing and linearity checked through rendered pixels, moving the
   eye along the view axis changes no byte, depth ordering of stacked bodies, and
   geometry behind the image plane clips (tachyon's `t > 0` ortho rays).
+- **Translucency** (`tests/test_transparency.py`): the one-alpha physics against the
+  float64 reference, single-layer and over-operator exactness, the opaque-MSAA-edge
+  regression, order independence and eye-distance invariance to the byte, two-layer
+  bounds, scene-scale parity against an exact sorted painter (float64), facet-ink
+  invariants, and the GUI's fullscreen composite vs the CPU composite.
+
+## Translucency and facet edges
+
+Per-type opacity (`build_soup(..., alphas=...)`), the matching per-body physics
+(`compute(..., alpha=...)`: translucent occluders weight the AO product and transmit
+`1-alpha` of the shadow light, Tachyon's `shadowfilter` rule) and rendering through
+weighted blended OIT — two MSAA passes plus a composite, no geometry sorting, exact
+alpha per sample, byte-identical to the plain renderer when every alpha is 1. The
+design, its error bounds and the validation numbers live in
+[TRANSPARENCY.md](TRANSPARENCY.md). `edges=True` adds ~1 px black facet-boundary ink
+(analytic per-sample pixel distance, color only, translucent bodies opt in via
+`edge_translucent`).
 
 ## Scope (deliberately minimal)
 
 Included: the exact AO + shadow kernel, the Tachyon raster semantics under one
-orthographic camera, one convex template per scene (per-type *colors* still select by
-typeid), the multiplicative occluder rule, opaque bodies, transparent or white
-background.
+orthographic camera, one convex template per scene (per-type *colors and opacities*
+still select by typeid), the multiplicative occluder rule, opaque or translucent bodies,
+transparent or white background, optional facet-edge ink.
 
 ## Sources
 

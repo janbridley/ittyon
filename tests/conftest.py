@@ -174,31 +174,50 @@ def ref_pair_terms(pos, quat, fac, d_cut_diam=3.0):
     return terms
 
 
-def ref_scene(pos, quat, fac, light, d_cut_diam=3.0):
-    """NumPy reference for ao_gpu.compute: product rule + exact slab shadows."""
+def ref_scene(pos, quat, fac, light, d_cut_diam=3.0, alpha=None):
+    """NumPy reference for ao_gpu.compute: product rule + exact slab shadows.
+
+    With per-body `alpha` (the one-alpha principle, TRANSPARENCY.md): each
+    occluder j weights its occlusion by alpha_j (alpha <= 1e-6 occludes
+    nothing) and its shadow by its transparency 1 - alpha_j, while any
+    blocker with alpha >= 1-1e-6 forces S = 0 (Tachyon's shadowfilter).
+    alpha=None is the all-opaque reference, value for value."""
     R = om.quat_to_matrix(quat)
     light = np.asarray(light, np.float64)
     light /= np.linalg.norm(light)
-    terms = ref_pair_terms(pos, quat, fac, d_cut_diam)
-    occ = np.array([1.0 - np.prod([1.0 - min(t, 1.0) for t in tl]) for tl in terms])
-    pts = np.array(
-        [pos[i] + R[i] @ fac.centroid[k] for i in range(len(pos)) for k in range(fac.K)]
-    )
-    S = np.ones(len(pts))
-    for q, p in enumerate(pts):
-        for j in range(len(pos)):
-            if j == q // fac.K:
-                continue
-            rel = pos[j] - p
-            per2 = rel @ rel - (rel @ light) ** 2
-            if per2 < (fac.r_b + 1e-9) ** 2:
-                pl = R[j].T @ (p - pos[j])
-                if ray_blocked_convex(
-                    (fac.offset - fac.normal @ pl)[None],
-                    (fac.normal @ (R[j].T @ light))[None],
-                )[0]:
-                    S[q] = 0.0
-                    break
+    N = len(pos)
+    alpha = np.ones(N) if alpha is None else np.asarray(alpha, np.float64)
+    if len(alpha) != N:
+        raise ValueError(f"alpha needs one entry per body ({N}), got {len(alpha)}")
+    d_cut = d_cut_diam * 2.0 * fac.r_b
+    occ, S = np.zeros(N * fac.K), np.ones(N * fac.K)
+    q = 0
+    for i in range(N):
+        for k in range(fac.K):
+            p = pos[i] + R[i] @ fac.centroid[k]
+            n = R[i] @ fac.normal[k]
+            rem = 1.0
+            for j in range(N):
+                if j == i:
+                    continue
+                if np.linalg.norm(p - pos[j]) <= d_cut:
+                    t = body_occ(R[j].T @ (p - pos[j]), R[j].T @ n, fac)
+                    if alpha[j] > 1e-6:
+                        rem *= 1.0 - min(alpha[j] * t, 1.0)
+                rel = pos[j] - p
+                per2 = rel @ rel - (rel @ light) ** 2
+                if S[q] > 0.0 and per2 < (fac.r_b + 1e-9) ** 2:
+                    pl = R[j].T @ (p - pos[j])
+                    if ray_blocked_convex(
+                        (fac.offset - fac.normal @ pl)[None],
+                        (fac.normal @ (R[j].T @ light))[None],
+                    )[0]:
+                        if alpha[j] >= 1.0 - 1e-6:
+                            S[q] = 0.0
+                        else:
+                            S[q] *= 1.0 - alpha[j]
+            occ[q] = 1.0 - rem
+            q += 1
     return occ, S
 
 

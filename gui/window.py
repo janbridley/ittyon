@@ -60,6 +60,9 @@ class Viewer:
         el=EL0,
         light_scale=AO_LIGHT_SCALE,
         sky=AO_SKY,
+        edges=False,
+        edge_width=1.0,
+        edge_translucent=False,
         device=None,
     ):
         self.device = device = device or get_device()
@@ -81,6 +84,7 @@ class Viewer:
             vfov=1.0, dist=2.0 * float(np.linalg.norm(hi - lo)), az=az, el=el
         )
         self._shadows = shadows
+        self._edges = (edges, edge_width, edge_translucent)
         self.raster = Raster(
             soup, occ, S, light_scale=light_scale, sky=sky, device=device
         )
@@ -135,6 +139,9 @@ class Viewer:
             light,
             format=self._fmt,
             clear=(*BG, 1.0),
+            edges=self._edges[0],
+            edge_width=self._edges[1],
+            edge_translucent=self._edges[2],
         )
 
     def _handle(self, ev):
@@ -162,27 +169,33 @@ class Viewer:
         self.canvas.request_draw()
 
 
-def view(pos, quat, tindex, facets, colors, **kwargs):
+def view(pos, quat, tindex, facets, colors, alphas=None, **kwargs):
     """Open the interactive orthographic window (rendercanvas "wx" backend)
     and run its loop until the window is closed.
 
-    Same scene arguments as om.build_soup (plus Viewer keyword arguments):
-    builds the buffers, computes the AO once, wires om.shadows as the
-    shadow-refresh callback for this scene, opens the window."""
+    Same scene arguments as om.build_soup (plus Viewer keyword arguments,
+    e.g. edges=True for facet-edge ink): builds the buffers, computes the
+    AO once, wires om.shadows as the shadow-refresh callback for this
+    scene (per-body alphas feed the one-alpha physics), opens the window."""
     from rendercanvas.wx import loop
 
     az = kwargs.pop("az", AZ0)
     el = kwargs.pop("el", EL0)
     device = kwargs.pop("device", None)
     d_cut_diam = kwargs.pop("d_cut_diam", AO_CUTOFF_DIAM)
-    soup = build_soup(pos, quat, tindex, facets, colors)
+    alpha_b = None if alphas is None else np.asarray(alphas, float)[tindex]
+    soup = build_soup(pos, quat, tindex, facets, colors, alphas)
     cam = OrbitCamera(1.0, 1.0, az, el)  # orientation only: for the light
-    occ, S = compute(pos, quat, facets, key_light_dir(cam.view()), d_cut_diam, device)
+    occ, S = compute(
+        pos, quat, facets, key_light_dir(cam.view()), d_cut_diam, alpha_b, device
+    )
     Viewer(
         soup,
         occ,
         S,
-        shadows=lambda light: shadows(pos, quat, facets, light, d_cut_diam, device),
+        shadows=lambda light: shadows(
+            pos, quat, facets, light, d_cut_diam, alpha_b, device
+        ),
         **kwargs,
     )
     loop.run()

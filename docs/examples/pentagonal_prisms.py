@@ -8,9 +8,12 @@ pentagonal prism of unit volume (circumradius 0.709907, half-height
 color by type id, which is exactly this file's situation.
 
 Type 0 (A) is rendered as #71618D (slate purple), type 1 (B) as #FF9B7D
-(salmon).  Hex bytes are divided by 255 and fed straight into the shader:
-OVITO's Tachyon path applies no gamma (README, "quantization"), so the byte
-in is the float the renderer multiplies.
+(salmon) at opacity 0.05 -- a 95%-transparent ghost pile you see the
+opaque A pile through (TRANSPARENCY.md: weighted blended OIT, no sorting;
+the B bodies also occlude and shadow at 0.05 strength, the one-alpha
+principle).  Hex bytes are divided by 255 and fed straight into the
+shader: OVITO's Tachyon path applies no gamma (README, "quantization"),
+so the byte in is the float the renderer multiplies.
 
 Camera: ORTHOGRAPHIC (the only camera ovmini has; OVITO's orthogonal
 viewport type, where `Viewport.fov` is the vertical half-extent in world
@@ -27,6 +30,8 @@ Usage:
     python docs/examples/pentagonal_prisms.py            # full frame -> PNG
     python ... --subset 1500 --seed 1                    # random subset
     python ... --width 1600 --height 1200 --out prisms.png
+    python ... --alpha-b 0.2                             # ghost opacity
+    python ... --edges                                   # facet-edge ink
 
 Note: `om.compute` scans every (body, facet) pair against every body,
 O(N^2 * K) work -- auditable and exact; the full 13 824-body frame renders
@@ -46,8 +51,10 @@ except ImportError:  # ... or an editable checkout next to docs/
     import ovmini as om
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # the gui/ package
 
-# per-type colors, indexed by particle typeid: A = slate purple, B = salmon
+# per-type colors and opacities, indexed by particle typeid:
+# A = opaque slate purple, B = salmon at 0.05 opacity (95% transparent)
 COLORS = {0: "#71618D", 1: "#FF9B7D"}
+ALPHA_B = 0.05
 AZIMUTH, ELEVATION = np.radians(90 + 35.0), np.radians(25.0)
 VIEW_DIR = np.array(
     [
@@ -187,9 +194,22 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=0, help="subset RNG seed")
     p.add_argument("--opaque", action="store_true", help="white background (no alpha)")
     p.add_argument(
+        "--alpha-b",
+        type=float,
+        default=ALPHA_B,
+        help="opacity of type-1 (B) bodies in (0, 1] (default 0.05)",
+    )
+    p.add_argument(
+        "--edges",
+        action="store_true",
+        help="draw ~1 px facet-boundary ink on the opaque bodies",
+    )
+    p.add_argument(
         "--view", action="store_true", help="open an interactive window instead"
     )
     args = p.parse_args(argv)
+    if not 0.0 < args.alpha_b <= 1.0:
+        p.error(f"--alpha-b must lie in (0, 1], got {args.alpha_b}")
     rng = np.random.default_rng(args.seed)
 
     scene = load_frame(args.data, rng, args.subset or None)
@@ -208,21 +228,35 @@ def main(argv=None):
         )
     )
 
-    # colors indexed by typeid (gray fallback for unexpected type ids)
+    # colors and opacities indexed by typeid (gray fallback for unexpected
+    # type ids): type 1 renders at --alpha-b, everything else opaque
     colors = [hex_rgb(COLORS.get(t, "#808080")) for t in range(int(tindex.max()) + 1)]
+    alphas = [args.alpha_b if t == 1 else 1.0 for t in range(int(tindex.max()) + 1)]
+    alpha_bodies = np.asarray(alphas)[tindex]
 
     if args.view:  # interactive: drag to orbit, scroll to zoom (OVITO)
         from gui import view as gui_view
 
-        gui_view(pos, quat, tindex, facets, colors, title=str(args.data.name))
+        gui_view(
+            pos,
+            quat,
+            tindex,
+            facets,
+            colors,
+            alphas=alphas,
+            edges=args.edges,
+            title=str(args.data.name),
+        )
         return 0
 
-    soup = om.build_soup(pos, quat, tindex, facets, colors)
+    soup = om.build_soup(pos, quat, tindex, facets, colors, alphas)
 
     view, vfov = camera(pos, facets.r_b, args.width, args.height)
     light = om.key_light_dir(view)  # OVITO's camera-locked headlight
     print(f"computing exact AO + shadows ({len(pos)} x {len(pos)} pairs) ...")
-    occ, S = om.compute(pos, quat, facets, light, d_cut_diam=om.AO_CUTOFF_DIAM)
+    occ, S = om.compute(
+        pos, quat, facets, light, d_cut_diam=om.AO_CUTOFF_DIAM, alpha=alpha_bodies
+    )
 
     img = om.render_rgba(
         soup,
@@ -236,12 +270,13 @@ def main(argv=None):
         light_scale=om.AO_LIGHT_SCALE,
         sky=om.AO_SKY,
         opaque_bg=args.opaque,
+        edges=args.edges,
     )
     write_png(args.out, img)
     covered = (img[..., 3] > 0).mean()
     print(
         f"wrote {args.out} ({args.width}x{args.height}, "
-        f"{100 * covered:.1f}% covered); "
+        f"{100 * covered:.1f}% covered); type-1 opacity {args.alpha_b:g}; "
         f"mean occ {occ.mean():.3f}, {100 * (S == 0).mean():.1f}% shadowed"
     )
     return 0

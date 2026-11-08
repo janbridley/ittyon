@@ -104,17 +104,49 @@ def extract_facets(tmpl_v, coplanar_tol=1e-6):
     )
 
 
-# interleaved vertex layout, 40 B: position, flat normal, color, facet slot
+# interleaved vertex layout, 44 B: position, flat normal, color, facet slot, opacity
 SOUP_DTYPE = np.dtype(
-    [("p", "<f4", (3,)), ("n", "<f4", (3,)), ("c", "<f4", (3,)), ("fslot", "<u4")]
+    [
+        ("p", "<f4", (3,)),
+        ("n", "<f4", (3,)),
+        ("c", "<f4", (3,)),
+        ("fslot", "<u4"),
+        ("a", "<f4"),
+    ]
 )
 
 
-def build_soup(pos, quat, tindex, facets, colors):
-    """Flat-shaded triangle soup; tindex picks each body's color.  Vertex
-    normals are the template facet normals (the planes the AO kernel
+class Soup(np.ndarray):
+    """A SOUP_DTYPE triangle soup that carries its facet polygons with it.
+
+    `corners` is the (N*K, E, 3) float32 table of every facet slot's polygon
+    corners in world space (body-rotated template corners, vertex 0 padding
+    beyond each facet's count): the raster's facet-edge ink derives its
+    per-fragment pixel distance to the facet boundary from it.  Kept as an
+    ndarray subclass so every soup built by build_soup stays a plain
+    structured array to existing callers (soup["p"], len(soup), tobytes)."""
+
+    corners: np.ndarray | None = None
+
+    def __new__(cls, arr, corners):
+        obj = arr.view(cls)
+        obj.corners = corners
+        return obj
+
+    def __array_finalize__(self, obj):
+        if obj is not None:
+            self.corners = getattr(obj, "corners", None)
+
+
+def build_soup(pos, quat, tindex, facets, colors, alphas=None):
+    """Flat-shaded triangle soup; tindex picks each body's color and opacity.
+    Vertex normals are the template facet normals (the planes the AO kernel
     shades); every vertex carries its facet SLOT (body * K + facet), the
-    index the raster uses to look up its AO/shadow result."""
+    index the raster uses to look up its AO/shadow result, and its body's
+    opacity alpha in [0, 1] (1 = opaque; `alphas` is per-type like `colors`,
+    None = all opaque).  The one-alpha principle (TRANSPARENCY.md): the soup
+    alpha drives both the display blend and, as `compute`'s per-body alpha,
+    the AO/shadow physics."""
     pos = np.asarray(pos, np.float64)
     tindex = np.asarray(tindex, np.int64)
     R = quat_to_matrix(quat)
@@ -129,9 +161,21 @@ def build_soup(pos, quat, tindex, facets, colors):
         axis=0,
     )
     soup["c"] = np.repeat(
-        np.asarray(colors, np.float64)[tindex], 3 * len(facets.faces), axis=0
+        np.asarray(colors, np.float64).reshape(-1, 3)[tindex],
+        3 * len(facets.faces),
+        axis=0,
     )
     soup["fslot"] = np.repeat(
         (np.arange(len(pos))[:, None] * facets.K + facets.tri_facet[None, :]).ravel(), 3
     )
-    return soup
+    alphas = np.ones(len(colors)) if alphas is None else np.asarray(alphas, np.float64)
+    if len(alphas) != len(colors):
+        raise ValueError(
+            f"alphas needs one entry per color/type ({len(colors)}), got {len(alphas)}"
+        )
+    soup["a"] = np.repeat(np.clip(alphas[tindex], 0.0, 1.0), 3 * len(facets.faces))
+    # every facet slot's polygon corners in world space (padded with corner 0)
+    polys = (
+        np.einsum("nij,fkj->nfki", R, facets.verts) + pos[:, None, None, :]
+    ).astype(np.float32)
+    return Soup(soup, polys.reshape(len(pos) * facets.K, facets.E, 3))

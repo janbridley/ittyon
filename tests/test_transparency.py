@@ -1,0 +1,521 @@
+"""Translucency and facet-edge ink: the one-alpha physics against the NumPy
+reference, and the weighted-blended-OIT render against hand-computed
+exact cases (the bounds, invariants and regression cases of TRANSPARENCY.md)."""
+
+import numpy as np
+import pytest
+from conftest import cube_template, prism_template, random_scene, ref_scene
+
+import ovmini as om
+
+LZ = np.array([0.0, 0.0, 1.0])
+VIEW = om.look_at(np.array([0.0, 0.0, 10.0]), [0, 0, 0], (0, 1, 0))
+W = H = 64
+VFOV = 8.0  # vertical half-extent: the frame spans [-8, 8] world units
+LIGHT = np.array([0.3, -0.2, 0.927])
+
+
+def scene(pos, alphas=None, colors=None, fac=None, tid=None):
+    """A soup + matching all-open (occ 0, S 1) facet arrays for `pos`
+    (`alphas`/`colors` are per-type, exactly as build_soup takes them)."""
+    fac = cube_template() if fac is None else fac
+    tid = np.zeros(len(pos), int) if tid is None else tid
+    colors = [(0.8, 0.2, 0.2)] * (int(tid.max()) + 1) if colors is None else colors
+    soup = om.build_soup(
+        pos, np.tile([1.0, 0, 0, 0], (len(pos), 1)), tid, fac, colors, alphas
+    )
+    return soup, np.zeros(len(pos) * fac.K), np.ones(len(pos) * fac.K)
+
+
+def render(soup, occ, S, view=VIEW, vfov=VFOV, **kw):
+    return om.render_rgba(soup, occ, S, W, H, view, vfov, LZ, **kw)
+
+
+def shade(color, lam=1.0, a=1.0, s=1.0, ls=1.0, sky=0.0):
+    """The medium/full shader formula on a fully covered facet centroid."""
+    lam = lam if lam > om.MINCONTRIB else 0.0
+    m = om.MAT_AMBIENT + om.MAT_DIFFUSE * (ls * om.DIRECT_LIGHT_I * lam * s + sky * a)
+    return np.clip(np.asarray(color, float) * m, 0.0, 1.0)
+
+
+def rbyte(x):
+    """The composite path's quantization: floor(255 x + 1/2), as uint8."""
+    return np.clip(np.floor(np.asarray(x, float) * 255.0 + 0.5), 0, 255).astype(int)
+
+
+# ------------------------------------------------------------- the physics ---
+@pytest.mark.parametrize("alpha_v", [0.9, 0.5, 0.2, 0.05])
+def test_alpha_physics_vs_numpy_reference(rng, device, alpha_v):
+    """compute with per-body alpha agrees with the float64 reference far
+    below 8-bit resolution: accessibility to 1e-4, S to 1e-6."""
+    fac = prism_template(5)
+    pos, quat, _ = random_scene(rng, 8, fac)
+    occ_g, S_g = om.compute(
+        pos, quat, fac, LIGHT, 2.5, np.full(len(pos), alpha_v), device=device
+    )
+    occ_n, S_n = ref_scene(pos, quat, fac, LIGHT, 2.5, np.full(len(pos), alpha_v))
+    acc = np.abs((1 - np.clip(occ_g, 0, 1)) - (1 - np.clip(occ_n, 0, 1))).max()
+    assert acc < 1e-4
+    assert np.abs(S_g - S_n).max() < 1e-6
+
+
+def test_translucent_occluder_shadows_by_transparency(device):
+    """Tachyon's shadowfilter (intersect.c): a translucent blocker
+    transmits 1-alpha of the light, an opaque one blocks fully -- whichever
+    order the blockers come in."""
+    fac = cube_template()
+    pos = np.array([[0.0, 0, 0], [0.0, 0, 1.1], [0.0, 0, 2.2]])
+    quat = np.tile([1.0, 0, 0, 0], (3, 1))
+    _, S = om.compute(pos, quat, fac, LZ, alpha=[1.0, 0.25, 0.5], device=device)
+    S = S.reshape(3, fac.K)
+    key = {tuple(np.round(n, 6)): k for k, n in enumerate(fac.normal)}
+    assert S[0, key[(0, 0, 1)]] == pytest.approx(0.75 * 0.5, rel=1e-6)  # both
+    _, S = om.compute(pos, quat, fac, LZ, alpha=[1.0, 0.25, 1.0], device=device)
+    assert S.reshape(3, fac.K)[0, key[(0, 0, 1)]] == 0.0  # opaque override
+
+
+def test_lone_translucent_body_no_self_effect(device):
+    """A lone translucent body neither occludes nor shadows itself."""
+    occ, S = om.compute(
+        np.zeros((1, 3)),
+        np.array([[1.0, 0, 0, 0]]),
+        cube_template(),
+        LIGHT,
+        alpha=[0.05],
+        device=device,
+    )
+    assert occ == pytest.approx(np.zeros(6), abs=1e-12)
+    assert (S == 1.0).all()
+
+
+def test_alpha_length_validated(rng, device):
+    fac = cube_template()
+    pos, quat, _ = random_scene(rng, 3, fac)
+    for bad in (np.ones(2), np.ones(4)):
+        with pytest.raises(ValueError):
+            om.compute(pos, quat, fac, LIGHT, 3.0, bad, device=device)
+    with pytest.raises(ValueError):  # per-type alphas follow len(colors)
+        om.build_soup(pos, quat, np.zeros(3, int), fac, [(1, 1, 1)], [1.0, 0.5])
+
+
+def test_alpha_none_is_bit_identical_to_all_opaque(rng, device):
+    """alpha=None, all-ones alpha and no alpha at all: identical arrays and
+    byte-identical renders -- the opaque path is never disturbed."""
+    fac = prism_template(5)
+    pos, quat, tid = random_scene(rng, 6, fac)
+    colors = [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
+    o0, S0 = om.compute(pos, quat, fac, LIGHT, device=device)
+    o1, S1 = om.compute(pos, quat, fac, LIGHT, 3.0, None, device=device)
+    o2, S2 = om.compute(pos, quat, fac, LIGHT, 3.0, np.ones(len(pos)), device=device)
+    assert np.array_equal(o0, o1) and np.array_equal(S0, S1)
+    assert np.array_equal(o0, o2) and np.array_equal(S0, S2)
+    soup0 = om.build_soup(pos, quat, tid, fac, colors)
+    soup2 = om.build_soup(pos, quat, tid, fac, colors, [1.0, 1.0])
+    img0 = om.render_rgba(soup0, o0, S0, W, H, VIEW, 6.0, LIGHT)
+    img2 = om.render_rgba(soup2, o2, S2, W, H, VIEW, 6.0, LIGHT)
+    assert (img0 == img2).all()
+
+
+# ------------------------------------------------------------ exact renders ---
+@pytest.mark.parametrize("alpha_v", [0.9, 0.5, 0.25, 0.05])
+def test_single_translucent_layer_exact(device, alpha_v):
+    """One layer over the background: straight color = the shaded color,
+    alpha byte = round(255 alpha) (interior pixel, MSAA-invariant)."""
+    c = (0.1, 0.1, 0.9)
+    soup, occ, S = scene(np.zeros((1, 3)), [alpha_v], colors=[c])
+    img = render(soup, occ, S)
+    assert img[32, 32, :3].tolist() == rbyte(shade(c)).tolist()
+    assert img[32, 32, 3] == rbyte(alpha_v)
+
+
+def test_translucent_over_opaque_is_the_over_operator(device):
+    """One translucent layer fully in front of an opaque body: the exact
+    over operator alpha*c + (1-alpha)*q, alpha byte 255."""
+    c_t, c_o = (0.1, 0.1, 0.9), (0.9, 0.1, 0.1)
+    pos = np.array([[0.0, 0, 0.0], [0.0, 0, 1.0]])  # opaque far, ghost near
+    soup, occ, S = scene(pos, [1.0, 0.25], colors=[c_o, c_t], tid=[0, 1])
+    img = render(soup, occ, S)
+    q = np.floor(shade(c_o) * 255) / 255  # the opaque pass truncates
+    assert img[32, 32, :3].tolist() == rbyte(0.25 * shade(c_t) + 0.75 * q).tolist()
+    assert img[32, 32, 3] == 255
+
+
+def test_opaque_occludes_translucent_behind_exactly(device):
+    """A translucent body fully behind an opaque one is depth-killed: the
+    image is byte-identical to the plain opaque render of the front body."""
+    c_t, c_o = (0.1, 0.1, 0.9), (0.9, 0.1, 0.1)
+    pos = np.array([[0.0, 0, 0.0], [0.0, 0, 1.0]])  # ghost far, opaque near
+    soup, occ, S = scene(pos, [0.25, 1.0], colors=[c_t, c_o], tid=[0, 1])
+    plain, occ1, S1 = scene(pos[1:], colors=[c_o], tid=[0])
+    assert (render(soup, occ, S) == render(plain, occ1, S1)).all()
+
+
+def test_opaque_msaa_edge_over_translucent_regression(device):
+    """Review finding #1: where an opaque body's MSAA edge overlaps
+    translucent geometry behind it, alpha AND rgb are the exact per-sample
+    composite through the coverages measured on separate renders --
+    compositing from one revealage errs up to 64/255 here."""
+    fac = cube_template(0.4375)
+    c_t, a = (0.2, 0.2, 0.8), 0.25
+    ang = np.pi / 8  # the OPAQUE cube turned 45 deg about z: its diamond
+    quat = np.array(
+        [  # silhouette edges (never pixel-aligned) cut across
+            [np.cos(ang), 0, 0, np.sin(ang)],  # the axis-aligned ghost's fully
+            [1.0, 0, 0, 0],  # covered interior behind it
+        ]
+    )
+    pos = np.array([[0.0, 0, 0.0], [0.0, 0, -1.2]])
+    o0, s0 = np.zeros(fac.K), np.ones(fac.K)
+    vfov = 2.0  # 16 px per world unit: the ghost's fully covered interior
+    q0 = om.render_rgba(  # holds plenty of the diamond's edge pixels
+        om.build_soup(pos[:1], quat[:1], [0], fac, [(0.8, 0.2, 0.2)]),
+        o0,
+        s0,
+        W,
+        H,
+        VIEW,
+        vfov,
+        LZ,
+    )
+    g0 = om.render_rgba(  # the ghost alone, opaque: its per-pixel coverage
+        om.build_soup(pos[1:], quat[1:], [0], fac, [c_t]), o0, s0, W, H, VIEW, vfov, LZ
+    )
+    img = om.render_rgba(
+        om.build_soup(pos, quat, [0, 1], fac, [(0.8, 0.2, 0.2), c_t], [1.0, a]),
+        np.zeros(2 * fac.K),
+        np.ones(2 * fac.K),
+        W,
+        H,
+        VIEW,
+        vfov,
+        LZ,
+    )
+    # where the ghost fully covers (its interior: the visible facet of both
+    # bodies is the front (+z) face, one color each) the composite is exact
+    # per sample: opaque-covered samples show q, the rest ghost over bg
+    box = np.s_[18:47, 18:47]
+    inside = (g0[box][..., 3] == 255) & (q0[box][..., 3] > 0)
+    # snap the opaque's resolved alpha byte back to the exact k/4 coverage
+    k = np.rint(q0[box][..., 3][inside].astype(float) * 4 / 255.0)
+    cov = (k / 4.0)[:, None]
+    q_op = q0[box][..., :3].astype(float)[inside]
+    got = img[box][inside]
+    assert inside.sum() > 8
+    assert ((cov > 0) & (cov < 1)).any()  # the MSAA edge case is exercised
+    want_prem = cov * q_op + (1.0 - cov) * a * 255.0 * shade(c_t)
+    want_a = cov[:, 0] + (1.0 - cov[:, 0]) * a
+    assert (got[..., 3] == rbyte(want_a)).all()
+    # want_prem is already in byte units: quantize, don't rescale
+    assert (got[..., :3] == np.floor(want_prem / want_a[:, None] + 0.5)).all()
+
+
+def test_translucent_render_is_order_independent(device):
+    """Any permutation of the translucent bodies gives the same image (the
+    accumulation is commutative; with two layers even the f16 rounding
+    is), so draw-order bugs are unrepresentable."""
+    colors = [(0.9, 0.1, 0.1), (0.1, 0.1, 0.9)]
+    pos = np.array([[0.0, 0, 0.0], [0.0, 0, 1.0]])
+    a = scene(pos, [0.3, 0.3], colors=colors, tid=[0, 1])
+    swapped = scene(pos[::-1].copy(), [0.3, 0.3], colors=colors, tid=[1, 0])
+    assert (render(*a) == render(*swapped)).all()
+
+
+@pytest.mark.parametrize("alpha_v,bound", [(0.2, 14.2), (0.05, 3.3)])
+def test_two_layers_bounded_vs_sorted(device, alpha_v, bound):
+    """Two equal-alpha layers at ONE depth (equal weights): the straight
+    color stays within alpha/(2(2-alpha)) * Dc of the sorted composite."""
+    c1, c2 = (0.9, 0.1, 0.1), (0.1, 0.1, 0.9)
+    pos = np.array([[0.0, 0, 0.0], [0.25, 0, 0.0]])  # same depth, overlapping
+    soup, occ, S = scene(pos, [alpha_v, alpha_v], colors=[c1, c2], tid=[0, 1])
+    img = render(soup, occ, S)
+    got = img[32, 31, :3].astype(float)  # inside both silhouettes
+    assert got.min() > 0  # covered by translucent geometry
+    s1 = np.floor(shade(c1) * 255) / 255  # sorted, either order: check both
+    s2 = np.floor(shade(c2) * 255) / 255
+    for near, far in ((s1, s2), (s2, s1)):
+        straight = (alpha_v * near + (1 - alpha_v) * alpha_v * far) / (
+            2 * alpha_v - alpha_v**2
+        )
+        err = np.abs(got - 255 * straight)
+        assert (err <= bound + 1.5).all(), (err, bound)
+
+
+def test_two_separated_layers_within_tilt_bound(device):
+    """Extreme depth separation at alpha 0.2: the 2:1 depth tilt keeps the
+    color error under ~0.36 * Dc (the plan's worst case)."""
+    c1, c2 = (0.9, 0.1, 0.1), (0.1, 0.1, 0.9)
+    a = 0.2
+    pos = np.array([[0.0, 0, 0.0], [0.0, 0, 1.4]])  # near body red, far blue
+    soup, occ, S = scene(pos, [a, a], colors=[c1, c2], tid=[0, 1])
+    img = render(soup, occ, S)
+    got = img[32, 32, :3].astype(float)
+    near = np.floor(shade(c1) * 255) / 255
+    far = np.floor(shade(c2) * 255) / 255
+    straight = (a * near + (1 - a) * a * far) / (2 * a - a * a)
+    assert (
+        np.abs(got - 255 * straight) <= 0.36 * 255 * np.abs(near - far).max() + 1.5
+    ).all()
+
+
+def test_empty_soup_renders_pure_background(device):
+    """An empty soup renders pure background: transparent or white."""
+    for opaque_bg, want in ((False, (0, 0, 0, 0)), (True, (255, 255, 255, 255))):
+        img = om.render_rgba(
+            om.build_soup(
+                np.zeros((0, 3)),
+                np.zeros((0, 4)),
+                np.zeros(0, int),
+                cube_template(),
+                [],
+            ),
+            np.zeros(0),
+            np.zeros(0),
+            W,
+            H,
+            VIEW,
+            VFOV,
+            LZ,
+            opaque_bg=opaque_bg,
+        )
+        assert (img == np.array(want, np.uint8)).all()
+
+
+def test_translucent_render_is_eye_distance_invariant(device):
+    """The WBOIT depth weight is normalized to the scene's own extent, so
+    sliding the eye along the view axis changes no byte here either."""
+    soup, occ, S = scene(
+        np.array([[0.0, 0, 0.0], [0.0, 0, 1.0]]),
+        [0.3, 0.3],
+        colors=[(0.9, 0.1, 0.1), (0.1, 0.1, 0.9)],
+        tid=[0, 1],
+    )
+    imgs = [
+        render(soup, occ, S, view=om.look_at([0.0, 0, d], [0, 0, 0], (0, 1, 0)))
+        for d in (10.0, 40.0)
+    ]
+    assert (imgs[0] == imgs[1]).all()
+
+
+# ------------------------------------------ scene-scale parity vs a painter ---
+def painter_rgba(
+    soup,
+    occ,
+    S,
+    view,
+    vfov,
+    light,
+    w,
+    h,
+    sub=3,
+    light_scale=om.AO_LIGHT_SCALE,
+    sky=om.AO_SKY,
+):
+    """The exact sorted composite (painter's algorithm) in float64: every
+    triangle rasterized at sub x sub subsamples per pixel, translucent
+    layers combined far-to-near with the over operator over the quantized
+    opaque color -- the reference the WBOIT path is measured against (the
+    predecessor engine's exact path, TRANSPARENCY.md)."""
+    light = np.asarray(light, float)
+    tri = soup["p"].reshape(-1, 3, 3)
+    v4 = np.concatenate([tri, np.ones((*tri.shape[:2], 1))], -1) @ np.asarray(view).T
+    ndc = np.stack([v4[..., 0] / (vfov * w / h), v4[..., 1] / vfov], -1)
+    px = np.stack(
+        [(ndc[..., 0] * 0.5 + 0.5) * w, (1.0 - (ndc[..., 1] * 0.5 + 0.5)) * h], -1
+    )  # rows top-down
+    slot = soup["fslot"].reshape(-1, 3)[:, 0]
+    a_p = 1.0 - np.clip(occ[slot], 0, 1)
+    ndl = np.abs(soup["n"].reshape(-1, 3, 3)[:, 0] @ light)
+    lam = np.where(ndl > om.MINCONTRIB, ndl, 0.0)
+    shade = om.MAT_AMBIENT + om.MAT_DIFFUSE * (
+        light_scale * om.DIRECT_LIGHT_I * lam * S[slot] + sky * a_p
+    )
+    c = np.clip(soup["c"].reshape(-1, 3, 3)[:, 0] * shade[:, None], 0, 1)
+    alpha = soup["a"].reshape(-1, 3)[:, 0]
+    opq = alpha >= 1.0 - 1e-6
+    c = np.where(opq[:, None], np.floor(c * 255) / 255, c)  # opaque: trunc
+    # the translucent pass culls back faces (a closed body's far side would
+    # blend too and square its alpha): keep facets facing the camera
+    facing = (soup["n"].reshape(-1, 3, 3)[:, 0] @ np.asarray(view)[:3, :3].T)[:, 2] > 0
+
+    def x2(a, b):  # the 2D scalar cross product
+        return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+
+    hs, ws = h * sub, w * sub
+    prem = np.zeros((hs, ws, 3))
+    trans = np.ones((hs, ws))  # transmittance per subsample (0 once opaque)
+    for t in np.argsort(v4[..., 2].mean(1)):  # farthest first (z is negative
+        # in front of the camera): the over chain runs back to front
+        if not opq[t] and not facing[t]:
+            continue  # back-face culled, as the translucent pass does
+        v = px[t] * sub  # subsample-grid coordinates
+        area = x2(v[1] - v[0], v[2] - v[0])
+        if abs(area) < 1e-12:
+            continue
+        x0, x1 = (
+            max(int(np.floor(v[:, 0].min())), 0),
+            min(int(np.ceil(v[:, 0].max())) + 1, ws),
+        )
+        y0, y1 = (
+            max(int(np.floor(v[:, 1].min())), 0),
+            min(int(np.ceil(v[:, 1].max())) + 1, hs),
+        )
+        if x0 >= x1 or y0 >= y1:
+            continue
+        gx, gy = np.meshgrid(np.arange(x0, x1) + 0.5, np.arange(y0, y1) + 0.5)
+        sv = np.stack([gx, gy], -1)
+        b = [x2(v[(i + 1) % 3] - sv, v[(i + 2) % 3] - sv) for i in range(3)]
+        hit = np.logical_and.reduce(
+            [bb >= 0 for bb in b] if area > 0 else [bb <= 0 for bb in b]
+        )
+        if opq[t]:
+            prem[y0:y1, x0:x1][hit] = c[t]  # an opaque surface restarts the
+            trans[y0:y1, x0:x1][hit] = 0.0  # chain: nearer ghosts blend on
+        else:  # the over operator, far to near
+            p, tr = prem[y0:y1, x0:x1], trans[y0:y1, x0:x1]
+            prem[y0:y1, x0:x1] = np.where(
+                hit[..., None], alpha[t] * c[t] + (1.0 - alpha[t]) * p, p
+            )
+            trans[y0:y1, x0:x1] = np.where(hit, tr * (1.0 - alpha[t]), tr)
+    a_px = 1.0 - trans.reshape(h, sub, w, sub).mean((1, 3))
+    prem_px = prem.reshape(h, sub, w, sub, 3).mean((1, 3))
+    straight = np.where(
+        a_px[..., None] > 0, prem_px / np.maximum(a_px, 1e-30)[..., None], 0.0
+    )
+    out = np.zeros((h, w, 4))
+    out[..., :3] = np.floor(np.clip(straight, 0, 1) * 255 + 0.5)
+    out[..., 3] = np.floor(np.clip(a_px, 0, 1) * 255 + 0.5)
+    return out, a_px
+
+
+def test_scene_scale_parity_vs_sorted_painter(rng, device):
+    """The plan's scene-scale check at alpha_b = 0.1: identical silhouette,
+    alpha max-error 1/255, ghost-pile color differences small and bounded
+    (measured on interior pixels, where subsample positions cannot differ)."""
+    fac = prism_template(5)
+    pos, quat, tid = random_scene(rng, 40, fac)
+    colors = [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
+    alpha_b = np.where(tid == 1, 0.1, 1.0)
+    soup = om.build_soup(pos, quat, tid, fac, colors, [1.0, 0.1])
+    light = om.key_light_dir(VIEW)
+    occ, S = om.compute(pos, quat, fac, light, alpha=alpha_b, device=device)
+    got = om.render_rgba(
+        soup, occ, S, 96, 96, VIEW, 5.0, light, om.AO_LIGHT_SCALE, om.AO_SKY
+    )
+    ref, a_px = painter_rgba(soup, occ, S, VIEW, 5.0, light, 96, 96)
+    fg_ref = a_px > 0
+    assert 0.05 < fg_ref.mean() < 0.9  # silhouette: both agree where covered
+    assert ((got[..., 3] > 0) == fg_ref).mean() > 0.985
+    solid = a_px == 1.0  # erode a pixel: subsample patterns differ, so only
+    interior = solid.copy()  # compare away from every boundary
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            interior &= np.roll(np.roll(solid, dy, 0), dx, 1)
+    assert interior.sum() > 200
+    assert np.abs(got[interior, 3].astype(int) - ref[interior, 3]).max() <= 1
+    d = np.abs(got[interior, :3].astype(int) - ref[interior, :3]).max(-1)
+    assert d.mean() < 6.0 and np.median(d) <= 2.0  # ghost piles: small error
+
+
+def test_deep_pile_is_finite_and_converges(device):
+    """The rgba16float revealage product stays finite and converges to the
+    tau -> 1 limit for deep piles: 40 stacked ghosts of alpha 0.05 give
+    1 - 0.95^40 = 0.87 total opacity, byte-exact up to f16 accumulation."""
+    n, a = 40, 0.05
+    pos = np.array([[0.0, 0, -1.1 * i] for i in range(n)])  # a stack, no overlaps
+    soup, occ, S = scene(pos, [a], colors=[(0.1, 0.1, 0.9)])  # one type, alpha a
+    img = render(soup, occ, S)
+    assert np.isfinite(img).all()
+    want = rbyte(1.0 - (1.0 - a) ** n)
+    # the f16 revealage product rounds (1-a) to 2^-11 steps: 40 of them
+    # compound to about one output quantum
+    assert abs(int(img[32, 32, 3]) - want) <= 1
+    shallow, occ, S = scene(pos[:20], [a], colors=[(0.1, 0.1, 0.9)])
+    got20 = int(render(shallow, occ, S)[32, 32, 3])
+    assert abs(got20 - rbyte(1.0 - (1.0 - a) ** 20)) <= 1
+    assert got20 < img[32, 32, 3]  # deeper pile: more opaque (tau -> 1)
+
+
+def test_edges_are_antialiased_per_sample(device):
+    """The ink decision is made at every MSAA sample (a sample-interpolated
+    varying), so a diagonal facet boundary resolves to intermediate k/4 ink
+    levels exactly like the silhouette.  A per-pixel decision -- the pixel
+    center, which is what @builtin(position) gives even under per-sample
+    invocation on some backends -- is binary and fails this."""
+    ang = np.pi / 8  # 45 deg: the facet boundary crosses sample columns
+    fac = cube_template(1.2)
+    soup = om.build_soup(
+        np.zeros((1, 3)),
+        [[np.cos(ang), 0, 0, np.sin(ang)]],
+        [0],
+        fac,
+        [(0.9, 0.7, 0.5)],
+    )
+    occ, S = np.zeros(fac.K), np.ones(fac.K)
+    plain = om.render_rgba(soup, occ, S, 96, 96, VIEW, 4.0, LZ)
+    inked = om.render_rgba(
+        soup, occ, S, 96, 96, VIEW, 4.0, LZ, edges=True, edge_width=1.0
+    )
+    assert (inked[..., 3] == plain[..., 3]).all()  # still color-only
+    solid = plain[..., 3] == 255  # interior pixels: no MSAA coverage mixing
+    p = plain[solid][:, :3].astype(float)
+    i = inked[solid][:, :3].astype(float)
+    inked_px = i.sum(-1) < 0.98 * p.sum(-1)
+    assert inked_px.sum() > 20  # the strip is there
+    frac = i[inked_px].sum(-1) / p[inked_px].sum(-1)
+    partial = (frac > 0.05) & (frac < 0.95)
+    assert partial.sum() > 10  # graded, not binary: a per-pixel decision
+    # yields only fully-inked or untouched pixels (the sample pattern comes
+    # in symmetric pairs along a 45-deg edge, so half levels dominate)
+
+
+# --------------------------------------------------------------- the edges ---
+def cube(alpha=None, colors=None):
+    return scene(np.zeros((1, 3)), alpha, colors)
+
+
+def test_edges_byte_identical_when_off(device):
+    """Without edges -- or with edge_width 0 -- every pixel, alpha included,
+    is bit for bit the plain render (the ink multiplies by exactly 1.0)."""
+    soup, occ, S = cube(colors=[(0.7, 0.5, 0.3)])
+    plain = render(soup, occ, S)
+    assert (render(soup, occ, S, edges=False) == plain).all()
+    assert (render(soup, occ, S, edges=True, edge_width=0.0) == plain).all()
+
+
+def test_edges_ink_opaque_facet_boundaries(device):
+    """~1 px black ink along the projected facet boundary: color only (the
+    alpha channel is untouched), strictly local (the facet center keeps its
+    plain bytes), and PLACED ON THE BODY -- an off-center body pins the
+    projection (a y-flipped or untranslated corner table inks the middle of
+    the frame instead of the mesh)."""
+    center = np.array([[4.0, 3.0, 0.0]])  # far off the image center
+    soup, occ, S = scene(center, colors=[(0.7, 0.5, 0.3)])
+    plain = render(soup, occ, S, vfov=4.0)  # ~16 px across: room for ink + core
+    inked = render(soup, occ, S, vfov=4.0, edges=True, edge_width=1.0)
+    assert (inked[..., 3] == plain[..., 3]).all()  # coverage untouched
+    fg = plain[..., 3] == 255
+    assert fg.any()
+    ink = (inked[..., :3] != plain[..., :3]).any(-1)
+    assert ink.any()
+    assert fg[ink].all()  # ink lands on the body, not elsewhere
+    assert np.allclose(ink.nonzero()[0].mean(), fg.nonzero()[0].mean(), atol=2)
+    assert np.allclose(ink.nonzero()[1].mean(), fg.nonzero()[1].mean(), atol=2)
+    py, px = np.nonzero(fg)
+    mid = (py.min() + py.max()) // 2, (px.min() + px.max()) // 2
+    assert (inked[mid] == plain[mid]).all()  # facet center untouched
+    assert (inked[fg][..., :3] <= plain[fg][..., :3]).all()  # ink darkens
+    assert (inked[..., :3] == 0).any()  # some fully-inked sample goes black
+
+
+def test_edges_on_translucent_bodies_are_opt_in(device):
+    """edges=True leaves a translucent-only scene byte-identical;
+    edge_translucent=True darkens color contributions only -- the alpha
+    channel stays byte-identical (the exact-alpha composite is invariant)."""
+    soup, occ, S = cube(alpha=[0.25], colors=[(0.2, 0.6, 0.9)])
+    plain = render(soup, occ, S)
+    assert (render(soup, occ, S, edges=True) == plain).all()
+    inked = render(soup, occ, S, edges=True, edge_translucent=True)
+    assert (inked[..., 3] == plain[..., 3]).all()
+    fg = plain[..., 3] > 0
+    assert (inked[fg][..., :3] != plain[fg][..., :3]).any()
+    assert (inked[fg][..., :3] <= plain[fg][..., :3]).all()

@@ -182,6 +182,42 @@ def test_viewer_offscreen_end_to_end(rng, device, monkeypatch):
     assert (got[m] == want[m]).all()
 
 
+def test_viewer_translucent_offscreen(rng, device):
+    """The on-screen WBOIT path (fullscreen GPU composite) against the
+    readback path (render_rgba's CPU composite): the same image within the
+    1-quantum float32-vs-float64 slack, on pixels the ghosts actually
+    touch (found against an all-opaque render of the same scene)."""
+    rendercanvas = pytest.importorskip("rendercanvas.offscreen")
+    fac = prism_template(5)
+    pos, quat, tid = random_scene(rng, 8, fac)
+    colors = [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
+    soup = om.build_soup(pos, quat, tid, fac, colors, [1.0, 0.05])  # ghosts
+    alpha_b = np.where(tid == 1, 0.05, 1.0)
+    light0 = om.key_light_dir(OrbitCamera(1.0, 1.0, AZ0, EL0).view())
+    occ, S = om.compute(pos, quat, fac, light0, alpha=alpha_b, device=device)
+    canvas = rendercanvas.OffscreenRenderCanvas(size=(128, 128))
+    v = Viewer(soup, occ, S, canvas=canvas, device=device)
+    got = canvas.draw()
+
+    soup_op = om.build_soup(pos, quat, tid, fac, colors)  # all opaque
+    kw = dict(
+        width=128,
+        height=128,
+        view=v.cam.view(),
+        vfov=v.cam.vfov,
+        light=om.key_light_dir(v.cam.view()),
+        light_scale=om.AO_LIGHT_SCALE,
+        sky=om.AO_SKY,
+        opaque_bg=True,
+        device=device,
+    )
+    want = om.render_rgba(soup, occ, S, **kw)
+    plain = om.render_rgba(soup_op, occ, S, **kw)
+    ghosts = (want != plain).any(-1)  # pixels the ghost pile changes
+    assert ghosts.mean() > 0.05
+    assert np.abs(got.astype(int) - want.astype(int)).max() <= 1
+
+
 def test_wx_backend_importable():
     """The gui's backend module imports headlessly (no window needed);
     view() is the wx entry point."""

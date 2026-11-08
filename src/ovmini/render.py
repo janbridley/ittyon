@@ -10,8 +10,12 @@ sky = 0 and light_scale = 1 give the plain medium_shader.  Quantization is
 trunc(255 c) with no gamma, the headlight is camera-locked, shading is
 double-sided, AA is 4x MSAA (sources in the README).  The ortho projection
 (OVITO's Viewport.fov = vertical half-extent in world units, depth bracket
-from the image plane to the scene) is composed inside render_rgba.
-"""
+from the image plane to the scene) is composed at draw time.
+
+Translucency (TRANSPARENCY.md): any body with soup alpha < 1 renders through
+weighted blended OIT -- two raster passes plus a composite -- so no geometry
+is ever sorted and draw-order bugs are unrepresentable.  All-opaque scenes
+take the single-pass quantizing path, unchanged, bit for bit."""
 
 import math
 from pathlib import Path
@@ -29,6 +33,8 @@ AO_LIGHT_SCALE = 0.2  # rt_rescale_lights(0.2) when AO is on
 AO_SKY = 0.8  # ambient_occlusion_brightness
 AO_CUTOFF_DIAM = 3.0  # d_cut in template diameters (each culled occluder < (r_b/d)^2)
 BG, MSAA = (1.0, 1.0, 1.0), 4  # render_image default bg; 2x MSAA fails on Metal
+OPAQUE_EPS = 1e-6  # alpha at/above 1 - OPAQUE_EPS is opaque (kernel + routing)
+WBOIT_FMT = wgpu.TextureFormat.rgba16float  # f16: 32F cannot be multisampled
 
 WGSL = (Path(__file__).with_name("raster.wgsl")).read_text(encoding="utf-8")
 
@@ -80,8 +86,40 @@ def key_light_dir(view):
     return -(d_view[0] * right + d_view[1] * up + d_view[2] * (-fwd))
 
 
-def _pipeline(device, fmt):
-    """Raster pipeline for the SOUP_DTYPE layout into color format `fmt`."""
+_ADD = {
+    "color": {"src_factor": "one", "dst_factor": "one", "operation": "add"},
+    "alpha": {"src_factor": "one", "dst_factor": "one", "operation": "add"},
+}
+# dst *= 1 - src.a: transmittance per covered sample (src.a = body alpha)
+_MUL = {
+    "color": {
+        "src_factor": "zero",
+        "dst_factor": "one-minus-src-alpha",
+        "operation": "add",
+    },
+    "alpha": {
+        "src_factor": "zero",
+        "dst_factor": "one-minus-src-alpha",
+        "operation": "add",
+    },
+}
+
+
+def _pipeline(device, fmt, kind, sample=False):
+    """One pipeline variant for the SOUP_DTYPE layout (see raster.wgsl).
+
+    opaque: 1 color target, depth write -- the all-opaque quantizing path.
+    cover:  the opaque pass when translucent triangles exist: the same
+            target plus the coverage revealage (cleared 1, multiplied by
+            1 - src.a = 0 per covered opaque sample).
+    trans:  the translucent pass: accumulation + the two revealage
+            products, back-face culled, depth-tested without write.
+    composite: the fullscreen WBOIT composite (on-screen draws).
+
+    sample=True picks the sample-rate-shading variant of the raster kinds:
+    used only for the facet-edge ink, whose analytic distance must be
+    measured at each MSAA sample to resolve like the silhouette.  The no-ink
+    paths keep their per-pixel invocation, byte for byte."""
     attrs = [
         {"shader_location": i, "format": f, "offset": SOUP_DTYPE.fields[n][1]}
         for i, (n, f) in enumerate(
@@ -90,33 +128,76 @@ def _pipeline(device, fmt):
                 ("n", "float32x3"),
                 ("c", "float32x3"),
                 ("fslot", "uint32"),
+                ("a", "float32"),
             ]
         )
     ]
     shader = device.create_shader_module(code=WGSL)
-    return device.create_render_pipeline(
+    suffix = "_s" if sample else ""  # the per-sample (sample-varying) entries
+    vertex = {
+        "module": shader,
+        "entry_point": "vs" + suffix,
+        "buffers": [{"array_stride": SOUP_DTYPE.itemsize, "attributes": attrs}],
+    }
+    depth = {
+        "format": wgpu.TextureFormat.depth24plus,
+        "depth_write_enabled": True,
+        "depth_compare": "less",
+    }
+    if kind in ("opaque", "cover"):
+        targets = [{"format": fmt, "blend": None}]
+        if kind == "cover":
+            targets.append({"format": WBOIT_FMT, "blend": _MUL})
+        return device.create_render_pipeline(
+            layout="auto",
+            vertex=vertex,
+            primitive={"topology": "triangle-list", "cull_mode": "none"},
+            depth_stencil=depth,
+            multisample={"count": MSAA},
+            fragment={
+                "module": shader,
+                "entry_point": "fs_opaque" + suffix,
+                "targets": targets,
+            },
+        )
+    if kind == "trans":
+        return device.create_render_pipeline(
+            layout="auto",
+            vertex=vertex,
+            # facet winding is outward by construction: culling the far side
+            # of a closed body stops it blending (and squaring its alpha)
+            primitive={"topology": "triangle-list", "cull_mode": "back"},
+            depth_stencil={
+                "format": wgpu.TextureFormat.depth24plus,
+                "depth_write_enabled": False,
+                "depth_compare": "less",  # occlusion by opaque grains, exact
+            },
+            multisample={"count": MSAA},
+            fragment={
+                "module": shader,
+                "entry_point": "fs_trans" + suffix,
+                "targets": [
+                    {"format": WBOIT_FMT, "blend": _ADD},  # accum +=
+                    {"format": WBOIT_FMT, "blend": _MUL},  # Rtl *= 1 - alpha
+                    {"format": WBOIT_FMT, "blend": _MUL},  # Rcov *= 1 - alpha
+                ],
+            },
+        )
+    return device.create_render_pipeline(  # composite
         layout="auto",
-        vertex={
-            "module": shader,
-            "entry_point": "vs",
-            "buffers": [{"array_stride": SOUP_DTYPE.itemsize, "attributes": attrs}],
-        },
+        vertex={"module": shader, "entry_point": "vs_full"},
         primitive={"topology": "triangle-list", "cull_mode": "none"},
-        depth_stencil={
-            "format": wgpu.TextureFormat.depth24plus,
-            "depth_write_enabled": True,
-            "depth_compare": "less",
-        },
-        multisample={"count": MSAA},
+        multisample={"count": 1},
         fragment={
             "module": shader,
-            "entry_point": "fs",
+            "entry_point": "fs_full",
             "targets": [{"format": fmt}],
         },
     )
 
 
 def _buf(device, data, usage):
+    data = data if len(data) else b"\0" * 4  # WebGPU forbids size-0 buffers
     buf = device.create_buffer(size=len(data), usage=usage | wgpu.BufferUsage.COPY_DST)
     device.queue.write_buffer(buf, 0, data)
     return buf
@@ -129,7 +210,12 @@ class Raster:
     read it back); an interactive window keeps one Raster alive and
     re-draws it with new cameras straight into window textures -- e.g. a
     rendercanvas canvas -- at frame rate.  Buffers and per-format
-    pipelines are built once; MSAA/depth targets are cached by size."""
+    pipelines are built once; MSAA/depth targets are cached by size.
+
+    Translucent triangles (soup alpha < 1 - 1e-6) are split into an index
+    buffer (a stable argsort of the per-triangle mask, opaque first) so
+    the two passes draw disjoint index ranges: vertices, facet slots and
+    AO results never move, the ordering is transient."""
 
     def __init__(self, soup, occ, S, light_scale=1.0, sky=0.0, device=None):
         self.device = device = device or get_device()
@@ -137,7 +223,19 @@ class Raster:
         self._n_verts = len(soup)
         self.n_slots = len(occ)
         self._light_scale, self._sky = light_scale, sky
+        tri_alpha = (
+            np.asarray(soup["a"], np.float64).reshape(-1, 3)[:, 0]
+            if self._n_verts
+            else np.zeros(0)
+        )
+        self._trans = bool((tri_alpha < 1.0 - OPAQUE_EPS).any())
+        self._n_opaque = 3 * int((tri_alpha >= 1.0 - OPAQUE_EPS).sum())
         self._vbuf = _buf(device, soup.tobytes(), wgpu.BufferUsage.VERTEX)
+        self._ibuf = None
+        if self._trans:  # stable argsort: every opaque triangle first
+            order = np.argsort(tri_alpha < 1.0 - OPAQUE_EPS, kind="stable")
+            idx = (3 * order[:, None] + np.arange(3)).ravel().astype(np.uint32)
+            self._ibuf = _buf(device, idx.tobytes(), wgpu.BufferUsage.INDEX)
         self._fbuf = _buf(
             device,
             np.concatenate(
@@ -145,9 +243,20 @@ class Raster:
             ).tobytes(),
             wgpu.BufferUsage.STORAGE,
         )
-        self._ubuf = _buf(device, b"\0" * 128, wgpu.BufferUsage.UNIFORM)
-        self._pipes = {}  # color format -> (pipeline, bind group)
-        self._att = {}  # (width, height, format) -> (msaa, depth) textures
+        self._ubuf = _buf(device, b"\0" * 160, wgpu.BufferUsage.UNIFORM)
+        corners = getattr(soup, "corners", None)  # facet-edge ink data
+        self.has_corners = corners is not None
+        self._E = 0 if corners is None else int(corners.shape[1])
+        self._cbuf = _buf(  # a placeholder keeps the bind group complete
+            device,
+            (corners if corners is not None else np.zeros((1, 1, 3), np.float32))
+            .astype(np.float32)
+            .ravel()
+            .tobytes(),
+            wgpu.BufferUsage.STORAGE,
+        )
+        self._pipes = {}  # (kind, color format) -> (pipeline, raster bind group)
+        self._att = {}  # (width, height, color format) -> attachment bundle
 
     def draw(
         self,
@@ -159,15 +268,223 @@ class Raster:
         light,
         format=wgpu.TextureFormat.rgba8unorm,
         clear=(0.0, 0.0, 0.0, 0.0),
+        edges=False,
+        edge_width=1.0,
+        edge_translucent=False,
     ):
-        """Rasterize into `target_view` (the MSAA resolve target) at
-        width x height with the camera (view, vfov) and unit `light`.
+        """Rasterize into `target_view` at width x height with the camera
+        (view, vfov) and unit `light`.
+
         The projection is composed here: the depth bracket runs from the
         image plane to the deepest soup vertex in front of it, so nothing
         clips and geometry behind the plane is not drawn (tachyon's
-        t > 0 ortho rays)."""
+        t > 0 ortho rays).  All-opaque soups MSAA-resolve straight into the
+        target (the byte-exact single-pass path); translucent soups resolve
+        into offscreen attachments and a fullscreen pass composites the
+        target from them.  `edges`/`edge_width`/`edge_translucent` toggle
+        the facet-boundary ink (TRANSPARENCY.md): color-only, on opaque
+        bodies by default."""
+        enc = self.device.create_command_encoder()
+        if self._trans and "q_res" not in self._att.get((width, height, format), {}):
+            self._wboit_targets(width, height, format)
+        q_view = (
+            target_view
+            if not self._trans
+            else self._att[(width, height, format)]["q_res"].create_view()
+        )
+        self._passes(
+            enc,
+            format,
+            width,
+            height,
+            view,
+            vfov,
+            light,
+            q_view,
+            clear,
+            edges,
+            edge_width,
+            edge_translucent,
+        )
+        if self._trans:  # the fullscreen composite into the target
+            pipe, _ = self._pipe("composite", format)
+            rp = enc.begin_render_pass(
+                color_attachments=[
+                    {
+                        "view": target_view,
+                        "clear_value": clear,
+                        "load_op": "clear",
+                        "store_op": "store",
+                    }
+                ]
+            )
+            rp.set_pipeline(pipe)
+            rp.set_bind_group(0, self._comp_bind(width, height, format))
+            rp.draw(3, 1, 0, 0)
+            rp.end()
+        self.device.queue.submit([enc.finish()])
+
+    def set_shadows(self, S):
+        """Rewrite the S half of the facet buffer (the key light moved)."""
+        self.device.queue.write_buffer(
+            self._fbuf, self.n_slots * 4, np.asarray(S, np.float32).tobytes()
+        )
+
+    # ------------------------------------------------------------- internals
+    def _pipe(self, kind, fmt, sample=False):
+        key = (kind, fmt, sample)
+        if key not in self._pipes:
+            pipe = _pipeline(self.device, fmt, kind, sample)
+            bind = None
+            if kind != "composite":
+                bind = self.device.create_bind_group(
+                    layout=pipe.get_bind_group_layout(0),
+                    entries=[
+                        {
+                            "binding": i,
+                            "resource": {"buffer": b, "offset": 0, "size": b.size},
+                        }
+                        for i, b in enumerate([self._ubuf, self._fbuf, self._cbuf])
+                    ],
+                )
+            self._pipes[key] = (pipe, bind)
+        return self._pipes[key]
+
+    def _passes(
+        self,
+        enc,
+        fmt,
+        width,
+        height,
+        view,
+        vfov,
+        light,
+        q_view,
+        clear,
+        edges,
+        edge_width,
+        edge_translucent,
+    ):
+        """Record the opaque pass (and the translucent pass when the soup
+        has translucent triangles), resolving the quantized opaque color
+        into q_view."""
         if not vfov > 0:
             raise ValueError(f"vfov (vertical half-extent) must be > 0, got {vfov!r}")
+        if (edges or edge_translucent) and not self.has_corners:
+            raise ValueError("edges need a soup built by build_soup (facet corners)")
+        u = self._uniforms(
+            view, vfov, width, height, light, clear, edges, edge_width, edge_translucent
+        )
+        self.device.queue.write_buffer(self._ubuf, 0, u.tobytes())
+        att = self._targets(width, height, fmt)
+        if not self._trans:
+            # the unchanged all-opaque path: one quantizing pass, MSAA
+            # resolve directly into the target, depth discarded
+            pipe, bind = self._pipe("opaque", fmt, sample=edges)
+            rp = enc.begin_render_pass(
+                color_attachments=[
+                    {
+                        "view": att["msaa"].create_view(),
+                        "resolve_target": q_view,
+                        "clear_value": clear,
+                        "load_op": "clear",
+                        "store_op": "discard",
+                    }
+                ],
+                depth_stencil_attachment={
+                    "view": att["depth"].create_view(),
+                    "depth_clear_value": 1.0,
+                    "depth_load_op": "clear",
+                    "depth_store_op": "discard",
+                },
+            )
+            rp.set_pipeline(pipe)
+            rp.set_bind_group(0, bind)
+            rp.set_vertex_buffer(0, self._vbuf)
+            rp.draw(self._n_verts, 1, 0, 0)
+            rp.end()
+            return
+        pipe, bind = self._pipe("cover", fmt, sample=edges)
+        rp = enc.begin_render_pass(
+            color_attachments=[
+                {
+                    "view": att["msaa"].create_view(),
+                    "resolve_target": q_view,
+                    "clear_value": clear,
+                    "load_op": "clear",
+                    "store_op": "discard",
+                },
+                {  # coverage revealage: cleared 1, zeroed per covered sample
+                    "view": att["rcov_msaa"].create_view(),
+                    "clear_value": (1.0, 1.0, 1.0, 1.0),
+                    "load_op": "clear",
+                    "store_op": "store",
+                },
+            ],
+            depth_stencil_attachment={  # kept for the translucent pass
+                "view": att["depth"].create_view(),
+                "depth_clear_value": 1.0,
+                "depth_load_op": "clear",
+                "depth_store_op": "store",
+            },
+        )
+        rp.set_pipeline(pipe)
+        rp.set_bind_group(0, bind)
+        rp.set_vertex_buffer(0, self._vbuf)
+        rp.set_index_buffer(self._ibuf, "uint32")
+        rp.draw_indexed(self._n_opaque, 1, 0, 0, 0)
+        rp.end()
+        pipe, bind = self._pipe("trans", fmt, sample=edge_translucent)
+        rp = enc.begin_render_pass(
+            color_attachments=[
+                {
+                    "view": att["accum_msaa"].create_view(),
+                    "resolve_target": att["accum_res"].create_view(),
+                    "clear_value": (0.0, 0.0, 0.0, 0.0),
+                    "load_op": "clear",
+                    "store_op": "discard",
+                },
+                {  # translucent-only transmittance, cleared 1
+                    "view": att["rtl_msaa"].create_view(),
+                    "resolve_target": att["rtl_res"].create_view(),
+                    "clear_value": (1.0, 1.0, 1.0, 1.0),
+                    "load_op": "clear",
+                    "store_op": "discard",
+                },
+                {  # the pass-1 coverage revealage, carried on
+                    "view": att["rcov_msaa"].create_view(),
+                    "resolve_target": att["rcov_res"].create_view(),
+                    "load_op": "load",
+                    "store_op": "discard",
+                },
+            ],
+            depth_stencil_attachment={  # test against opaque depth, no write
+                "view": att["depth"].create_view(),
+                "depth_clear_value": 1.0,
+                "depth_load_op": "load",
+                "depth_store_op": "discard",
+            },
+        )
+        rp.set_pipeline(pipe)
+        rp.set_bind_group(0, bind)
+        rp.set_vertex_buffer(0, self._vbuf)
+        rp.set_index_buffer(self._ibuf, "uint32")
+        rp.draw_indexed(self._n_verts - self._n_opaque, 1, self._n_opaque, 0, 0)
+        rp.end()
+
+    def _uniforms(
+        self,
+        view,
+        vfov,
+        width,
+        height,
+        light,
+        clear,
+        edges,
+        edge_width,
+        edge_translucent,
+    ):
+        """The 160-byte Uniforms struct (raster.wgsl) as flat float32."""
         view = np.asarray(view, np.float64)
         zs = self._p @ view[2, :3] + view[2, 3]
         far = -float(zs.min(initial=0.0))
@@ -181,55 +498,22 @@ class Raster:
                 [0.0, 0.0, 0.0, 1.0],
             ]
         )
-        u = np.zeros(32, np.float32)
+        # WBOIT depth weight: clip.z -> [0, 1] over the soup's OWN depth
+        # extent (the projection bracket compresses toward 1 when the eye
+        # is far from the scene), so sliding the eye along the view axis
+        # changes no byte of a translucent render either.  zs.max needs no
+        # initial: every zs is negative unless geometry sits behind the
+        # image plane, which the max(0, .) clamp folds away.
+        d_near = max(0.0, -float(zs.max())) if len(zs) else 0.0
+        extent = max(far - d_near, 1e-30)
+        flags = (1 if edges else 0) | (2 if edge_translucent else 0)
+        u = np.zeros(40, np.float32)
         u[:16] = (proj @ view).astype(np.float32).T.ravel()  # column-major
         u[16:20], u[20] = [*np.asarray(light, np.float64), self._light_scale], self._sky
-        device = self.device
-        device.queue.write_buffer(self._ubuf, 0, u.tobytes())
-        pipe, bind = self._pipes.get(format) or self._make_pipe(format)
-        msaa, depth = self._targets(width, height, format)
-        enc = device.create_command_encoder()
-        rp = enc.begin_render_pass(
-            color_attachments=[
-                {
-                    "view": msaa.create_view(),
-                    "resolve_target": target_view,
-                    "clear_value": clear,
-                    "load_op": "clear",
-                    "store_op": "discard",
-                }
-            ],
-            depth_stencil_attachment={
-                "view": depth.create_view(),
-                "depth_clear_value": 1.0,
-                "depth_load_op": "clear",
-                "depth_store_op": "discard",
-            },
-        )
-        rp.set_pipeline(pipe)
-        rp.set_bind_group(0, bind)
-        rp.set_vertex_buffer(0, self._vbuf)
-        rp.draw(self._n_verts, 1, 0, 0)
-        rp.end()
-        device.queue.submit([enc.finish()])
-
-    def set_shadows(self, S):
-        """Rewrite the S half of the facet buffer (the key light moved)."""
-        self.device.queue.write_buffer(
-            self._fbuf, self.n_slots * 4, np.asarray(S, np.float32).tobytes()
-        )
-
-    def _make_pipe(self, format):
-        pipe = _pipeline(self.device, format)
-        bind = self.device.create_bind_group(
-            layout=pipe.get_bind_group_layout(0),
-            entries=[
-                {"binding": i, "resource": {"buffer": b, "offset": 0, "size": b.size}}
-                for i, b in enumerate([self._ubuf, self._fbuf])
-            ],
-        )
-        self._pipes[format] = (pipe, bind)
-        return self._pipes[format]
+        u[24:28] = [width, height, edge_width, flags]  # the view vec4
+        u[28:32] = [self._E, (far + 2.0 * pad) / extent, (-pad - d_near) / extent, 0.0]
+        u[32:36] = [*clear[:3], 1.0 if clear[3] >= 1.0 else 0.0]
+        return u
 
     def _targets(self, width, height, format):
         key = (width, height, format)
@@ -238,18 +522,132 @@ class Raster:
                 k: v for k, v in self._att.items() if k[2] != format
             }
             ra = wgpu.TextureUsage.RENDER_ATTACHMENT
-            self._att[key] = (
-                self.device.create_texture(
+            self._att[key] = {
+                "msaa": self.device.create_texture(
                     size=(width, height, 1), format=format, usage=ra, sample_count=MSAA
                 ),
-                self.device.create_texture(
+                "depth": self.device.create_texture(
                     size=(width, height, 1),
                     format=wgpu.TextureFormat.depth24plus,
                     usage=ra,
                     sample_count=MSAA,
                 ),
-            )
+            }
         return self._att[key]
+
+    def _wboit_targets(self, width, height, format):
+        """The translucent path's extra attachments (created on first use):
+        the resolved opaque color q, the accumulation buffer, the two
+        revealage products and their multisampled sources.  q resolves
+        rgba8unorm (tachyon quantization); everything else rgba16float --
+        WebGPU rejects multisampled 32-bit float targets (TRANSPARENCY.md)."""
+        bundle = self._targets(width, height, format)
+        ra, ex = (
+            wgpu.TextureUsage.RENDER_ATTACHMENT,
+            wgpu.TextureUsage.RENDER_ATTACHMENT
+            | wgpu.TextureUsage.COPY_SRC
+            | wgpu.TextureUsage.TEXTURE_BINDING,
+        )
+
+        def tex(fmt, sample_count, usage):
+            return self.device.create_texture(
+                size=(width, height, 1),
+                format=fmt,
+                usage=usage,
+                sample_count=sample_count,
+            )
+
+        bundle["q_res"] = tex(wgpu.TextureFormat.rgba8unorm, 1, ex)
+        for name in ("accum", "rtl", "rcov"):
+            bundle[name + "_msaa"] = tex(WBOIT_FMT, MSAA, ra)
+            bundle[name + "_res"] = tex(WBOIT_FMT, 1, ex)
+        return bundle
+
+    def _comp_bind(self, width, height, fmt):
+        """The composite pass's bind group, owned by the attachment bundle
+        it reads (a resize drops both together)."""
+        bundle = self._att[(width, height, fmt)]
+        if "comp_bind" not in bundle:
+            pipe, _ = self._pipe("composite", fmt)
+            bundle["comp_bind"] = self.device.create_bind_group(
+                layout=pipe.get_bind_group_layout(0),
+                entries=[
+                    {
+                        "binding": 0,
+                        "resource": {
+                            "buffer": self._ubuf,
+                            "offset": 0,
+                            "size": self._ubuf.size,
+                        },
+                    }
+                ]
+                + [
+                    {"binding": i, "resource": bundle[n].create_view()}
+                    for i, n in enumerate(
+                        ["q_res", "accum_res", "rtl_res", "rcov_res"], 1
+                    )
+                ],
+            )
+        return bundle["comp_bind"]
+
+
+def _read_pixels(device, texture, width, height, dtype):
+    """One-shot readback of a resolved 4-channel texture -> (H, W, 4)."""
+    bytes_px = 4 * np.dtype(dtype).itemsize
+    pitch = math.ceil(width * bytes_px / 256) * 256  # bytes_per_row: 256 | pitch
+    rbuf = device.create_buffer(
+        size=pitch * height, usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ
+    )
+    enc = device.create_command_encoder()
+    enc.copy_texture_to_buffer(
+        {"texture": texture},
+        {"buffer": rbuf, "bytes_per_row": pitch},
+        (width, height, 1),
+    )
+    device.queue.submit([enc.finish()])
+    rbuf.map_sync(wgpu.MapMode.READ)
+    img = (
+        np.frombuffer(rbuf.read_mapped(), dtype)
+        .reshape(height, pitch // np.dtype(dtype).itemsize)[:, : width * 4]
+        .reshape(height, width, 4)
+        .copy()
+    )
+    rbuf.unmap()
+    return img
+
+
+def _composite(q_img, accum, rtl, rcov, opaque_bg):
+    """The WBOIT composite (TRANSPARENCY.md) on the CPU, in float64:
+
+        chat = accum.rgb / accum.a      alpha-weighted average layer color
+        a    = 1 - Rcov                 exact total opacity, per sample
+        prem = chat*(1 - Rtl) + (Rtl - Rcov)*q + Rcov*bg
+        straight = prem / a
+
+    Rtl - Rcov counts exactly the samples the opaque body won the depth
+    test, so both the alpha and the opaque color's weight are exact per
+    MSAA sample: compositing from one independently averaged revealage
+    errs by up to 64/255 where an opaque MSAA edge overlaps translucent
+    geometry behind it.  Quantization is floor(255 c + 1/2), not tachyon's
+    trunc: these pixels have no trunc'd counterpart."""
+    cov = q_img[..., 3:4].astype(np.float64) / 255.0
+    q = np.where(
+        cov > 0.0,
+        q_img[..., :3].astype(np.float64) / 255.0 / np.maximum(cov, 1.0 / 255.0),
+        0.0,
+    )
+    aw = accum[..., 3:4]
+    chat = np.where(aw > 0.0, accum[..., :3] / np.maximum(aw, 1e-30), 0.0)
+    rtl_v, rcov_v = rtl[..., 0:1], rcov[..., 0:1]
+    a = np.clip(1.0 - rcov_v, 0.0, 1.0)
+    bg = np.asarray(BG if opaque_bg else (0.0, 0.0, 0.0), np.float64)
+    prem = chat * (1.0 - rtl_v) + (rtl_v - rcov_v) * q + rcov_v * bg
+    af = np.where(opaque_bg, 1.0, a)
+    straight = np.where(af > 0.0, prem / np.maximum(af, 1e-30), 0.0)
+    out = np.zeros(q_img.shape, np.uint8)
+    out[..., :3] = np.clip(np.floor(straight * 255.0 + 0.5), 0, 255).astype(np.uint8)
+    out[..., 3] = np.clip(np.floor(af[..., 0] * 255.0 + 0.5), 0, 255).astype(np.uint8)
+    return out
 
 
 def render_rgba(
@@ -264,6 +662,9 @@ def render_rgba(
     light_scale=1.0,
     sky=0.0,
     opaque_bg=False,
+    edges=False,
+    edge_width=1.0,
+    edge_translucent=False,
     device=None,
 ):
     """Orthographic raster of the soup offscreen -> (H, W, 4) uint8,
@@ -272,43 +673,86 @@ def render_rgba(
     `view` from look_at and `vfov`, OVITO's orthographic Viewport.fov: the
     vertical HALF-extent of the view in world units (the horizontal
     half-extent is vfov * width / height; the image spans -vfov..+vfov).
-    The projection is composed here -- nothing to pick and nothing to get
-    wrong: the depth bracket runs from the image plane to the deepest
-    vertex in front of it, so the soup can never clip itself, and geometry
-    behind the plane is not drawn, like tachyon's t > 0 ortho rays.
-    `occ`/`S` flat arrays (ao_gpu.compute or injected).  Defaults give the
-    medium_shader; light_scale=AO_LIGHT_SCALE and sky=AO_SKY give the
-    full_shader.  Transparent background unless opaque_bg."""
+    The projection is composed at draw time -- nothing to pick and nothing
+    to get wrong: the depth bracket runs from the image plane to the
+    deepest vertex in front of it, so the soup can never clip itself, and
+    geometry behind the plane is not drawn, like tachyon's t > 0 ortho
+    rays.  `occ`/`S` flat arrays (ao_gpu.compute or injected).  Defaults
+    give the medium_shader; light_scale=AO_LIGHT_SCALE and sky=AO_SKY give
+    the full_shader.  Transparent background unless opaque_bg.
+
+    Any body with soup alpha < 1 (build_soup alphas) renders through the
+    weighted-blended-OIT path and composites on the CPU; all-opaque soups
+    take the single-pass quantizing path, bit for bit.  `edges` draws ~1 px
+    black ink along each facet polygon's boundary (analytic per-sample
+    pixel distance, color only) on opaque bodies, or on translucent ones
+    too with edge_translucent=True."""
     r = Raster(soup, occ, S, light_scale=light_scale, sky=sky, device=device)
     clear = (*BG, 1.0) if opaque_bg else (0.0, 0.0, 0.0, 0.0)
-    tex = r.device.create_texture(
+    device = r.device
+    fmt = wgpu.TextureFormat.rgba8unorm
+    if not len(soup):  # an empty soup renders pure background
+        img = np.zeros((height, width, 4), np.uint8)
+        if opaque_bg:
+            img[..., :3] = np.round(np.asarray(BG) * 255).astype(np.uint8)
+            img[..., 3] = 255
+        return img
+    qtex = device.create_texture(
         size=(width, height, 1),
-        format=wgpu.TextureFormat.rgba8unorm,
+        format=fmt,
         usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.COPY_SRC,
     )
-    r.draw(tex.create_view(), width, height, view, vfov, light, clear=clear)
-    device = r.device
-    pitch = math.ceil(width * 4 / 256) * 256  # bytes_per_row: multiple of 256
-    rbuf = device.create_buffer(
-        size=pitch * height, usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ
-    )
+    if not r._trans:  # the unchanged all-opaque readback
+        r.draw(
+            qtex.create_view(),
+            width,
+            height,
+            view,
+            vfov,
+            light,
+            format=fmt,
+            clear=clear,
+            edges=edges,
+            edge_width=edge_width,
+            edge_translucent=edge_translucent,
+        )
+        img = _read_pixels(device, qtex, width, height, np.uint8)
+        # resolved pixels are premultiplied by MSAA coverage (alpha = k/4);
+        # recover straight RGB exactly, as tachyon would have written it
+        a = img[..., 3:4].astype(np.float64)
+        img[..., :3] = np.where(
+            a > 0,
+            np.rint(img[..., :3].astype(np.float64) * 255.0 / np.maximum(a, 1)),
+            0,
+        ).astype(np.uint8)
+        return img
+    att = r._att.get((width, height, fmt))
+    if att is None or "q_res" not in att:
+        att = r._wboit_targets(width, height, fmt)
     enc = device.create_command_encoder()
-    enc.copy_texture_to_buffer(
-        {"texture": tex}, {"buffer": rbuf, "bytes_per_row": pitch}, (width, height, 1)
+    r._passes(
+        enc,
+        fmt,
+        width,
+        height,
+        view,
+        vfov,
+        light,
+        qtex.create_view(),
+        clear,
+        edges,
+        edge_width,
+        edge_translucent,
     )
     device.queue.submit([enc.finish()])
-    rbuf.map_sync(wgpu.MapMode.READ)
-    img = (
-        np.frombuffer(rbuf.read_mapped(), np.uint8)
-        .reshape(height, pitch)[:, : width * 4]
-        .reshape(height, width, 4)
-        .copy()
+    q_img = _read_pixels(device, qtex, width, height, np.uint8)
+    accum = _read_pixels(device, att["accum_res"], width, height, np.float16)
+    rtl = _read_pixels(device, att["rtl_res"], width, height, np.float16)
+    rcov = _read_pixels(device, att["rcov_res"], width, height, np.float16)
+    return _composite(
+        q_img,
+        accum.astype(np.float64),
+        rtl.astype(np.float64),
+        rcov.astype(np.float64),
+        opaque_bg,
     )
-    rbuf.unmap()
-    # resolved pixels are premultiplied by MSAA coverage (alpha = k/4);
-    # recover straight RGB exactly, as tachyon would have written it
-    a = img[..., 3:4].astype(np.float64)
-    img[..., :3] = np.where(
-        a > 0, np.rint(img[..., :3].astype(np.float64) * 255.0 / np.maximum(a, 1)), 0
-    ).astype(np.uint8)
-    return img

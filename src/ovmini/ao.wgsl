@@ -11,12 +11,14 @@ struct Params {
     light    : vec3<f32>,  // 32   unit vector toward the light
 };
 @group(0) @binding(0) var<uniform> P : Params;
-@group(0) @binding(1) var<storage, read> bodies : array<f32>;  // [c 3N][R 9N]
+@group(0) @binding(1) var<storage, read> bodies : array<f32>;  // [c 3N][R 9N][alpha N]
 // tmpl = [verts 3KE][normals 3K][offset K][count K][centroid 3K]
 @group(0) @binding(2) var<storage, read> tmpl : array<f32>;
 @group(0) @binding(3) var<storage, read_write> res : array<f32>;  // [occ NF][S NF]
 fn body_center(i: u32) -> vec3<f32> { let b = 3u * i;
     return vec3<f32>(bodies[b], bodies[b + 1u], bodies[b + 2u]); }
+// body opacity alpha_j in [0, 1] (1 = opaque; the one-alpha principle)
+fn body_alpha(i: u32) -> f32 { return bodies[12u * P.n_bodies + i]; }
 // mat3x3 columns are the uploaded ROWS of R, so m * v == R^T * v (local frame)
 fn body_rotT(i: u32) -> mat3x3<f32> { let o = 3u * P.n_bodies + 9u * i;
     return mat3x3<f32>(vec3<f32>(bodies[o], bodies[o+1u], bodies[o+2u]),
@@ -122,12 +124,20 @@ fn facet_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let Ri = transpose(body_rotT(i));    // local -> world
     let p = body_center(i) + Ri * t_cent(g);      // facet centroid = shaded point
     let n_hat = Ri * t_norm(g);
-    var rem = 1.0;                       // prod_j (1 - occ_j)
+    var rem = 1.0;                       // prod_j (1 - alpha_j*occ_j)
     var S = 1.0;
     for (var j = 0u; j < P.n_bodies; j = j + 1u) {
         if (j == i) { continue; }
-        if (P.ao != 0u) { rem = rem * (1.0 - occ_by(j, p, n_hat)); }
-        if (S == 1.0 && blocks(j, p)) { S = 0.0; }
+        let aj = body_alpha(j);
+        // translucent occluders shadow by their transparency (Tachyon's
+        // shadowfilter multiplies (1 - opacity) per hit), an opaque blocker
+        // (alpha >= 1-1e-6) fully blocks; alpha <= 1e-6 blocks nothing.
+        if (P.ao != 0u && aj > 1e-6) {
+            rem = rem * (1.0 - min(aj * occ_by(j, p, n_hat), 1.0));
+        }
+        if (S > 0.0 && blocks(j, p)) {
+            S = select(0.0, S * (1.0 - aj), aj < 1.0 - 1e-6);
+        }
     }
     res[gi] = 1.0 - rem;
     res[NF + gi] = S;

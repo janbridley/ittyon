@@ -22,32 +22,42 @@ from .render import _buf, get_device
 WGSL = (Path(__file__).with_name("ao.wgsl")).read_text(encoding="utf-8")
 
 
-def compute(pos, quat, facets, light, d_cut_diam=3.0, device=None):
+def compute(pos, quat, facets, light, d_cut_diam=3.0, alpha=None, device=None):
     """AO + shadow transmittance for every (body, facet) centroid: pos (N, 3),
     quat (N, 4) (w, x, y, z), the scene's ONE template, light = unit vector
-    toward the light, d_cut = d_cut_diam * 2 r_b.  Returns (occ, S), flat
-    float64 arrays of length N*K in body-major facet-slot order (the slots
-    render_rgba looks up per vertex)."""
-    return _dispatch(pos, quat, facets, light, d_cut_diam, True, device)
+    toward the light, d_cut = d_cut_diam * 2 r_b, alpha = per-body opacities
+    in [0, 1] (None = all opaque; the one-alpha principle, TRANSPARENCY.md:
+    occluder j weights the occlusion product by alpha_j and shadows by its
+    transparency 1 - alpha_j, an alpha >= 1-1e-6 blocker fully blocks).
+    Returns (occ, S), flat float64 arrays of length N*K in body-major
+    facet-slot order (the slots render_rgba looks up per vertex)."""
+    return _dispatch(pos, quat, facets, light, d_cut_diam, alpha, True, device)
 
 
-def shadows(pos, quat, facets, light, d_cut_diam=3.0, device=None):
+def shadows(pos, quat, facets, light, d_cut_diam=3.0, alpha=None, device=None):
     """Shadow transmittance only (S, in compute's order and sense): occ is
     light-independent, so an interactive view computes it once and refreshes
     only S as the camera-locked key light turns (the dispatch skips the
-    occlusion half)."""
-    return _dispatch(pos, quat, facets, light, d_cut_diam, False, device)[1]
+    occlusion half).  `alpha` as in compute."""
+    return _dispatch(pos, quat, facets, light, d_cut_diam, alpha, False, device)[1]
 
 
-def _dispatch(pos, quat, facets, light, d_cut_diam, ao, device):
+def _dispatch(pos, quat, facets, light, d_cut_diam, alpha, ao, device):
     import wgpu
 
     pos = np.asarray(pos, np.float64)
     N = len(pos)
+    if alpha is None:
+        alpha = np.ones(N)
+    else:
+        alpha = np.asarray(alpha, np.float64).ravel()
+        if len(alpha) != N:
+            raise ValueError(f"alpha needs one entry per body ({N}), got {len(alpha)}")
+        alpha = np.clip(alpha, 0.0, 1.0)
     fac = facets
     E, NF = int(fac.count.max()), N * fac.K
     R = quat_to_matrix(quat)
-    bodies = np.concatenate([pos.ravel(), R.ravel()]).astype(np.float32)
+    bodies = np.concatenate([pos.ravel(), R.ravel(), alpha]).astype(np.float32)
     tmpl = np.concatenate(
         [
             fac.verts.ravel(),
