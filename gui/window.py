@@ -1,10 +1,10 @@
 """The rendercanvas window: buffers in, camera controls out.
 
-`Viewer` takes the scene's buffers -- `soup` (om.build_soup), `occ`/`S`
-(flat om.compute arrays) -- and passes the UI controls back into the
+`Viewer` takes the scene's buffers -- `soup` (ittyon.build_soup), `occ`/`S`
+(flat ittyon.compute arrays) -- and passes the UI controls back into the
 renderer's calls: every frame hands the current (view, vfov, light) to
-om.Raster.draw, and when the camera-locked key light turns it hands the
-new light to the `shadows(light) -> S` callback (bind om.shadows to your
+ittyon.Raster.draw, and when the camera-locked key light turns it hands the
+new light to the `shadows(light) -> S` callback (bind ittyon.shadows to your
 scene) for a shadow-buffer refresh.  No scene descriptors live here;
 nothing in the renderer imports this package.
 """
@@ -13,7 +13,7 @@ import time
 
 import numpy as np
 
-from ovmini import (
+from ittyon import (
     AO_CUTOFF_DIAM,
     AO_LIGHT_SCALE,
     AO_SKY,
@@ -54,7 +54,7 @@ class Viewer:
         *,
         shadows=None,
         canvas=None,
-        title="ovmini",
+        title="ittyon",
         size=(900, 700),
         max_fps=60.0,
         az=AZ0,
@@ -112,7 +112,7 @@ class Viewer:
 
     def _frame(self, corners, aspect):
         """zoomToBox's ortho rule from the scene box's view-space extents
-        (om.fit_vfov; `aspect` is the canvas' width/height)."""
+        (ittyon.fit_vfov; `aspect` is the canvas' width/height)."""
         view = self.cam.view()
         c = corners @ view[:3, :3].T + view[:3, 3]
         return fit_vfov(
@@ -173,10 +173,10 @@ def view(pos, quat, tindex, facets, colors, alphas=None, edges=None, **kwargs):
     """Open the interactive orthographic window (rendercanvas "wx" backend)
     and run its loop until the window is closed.
 
-    Same scene arguments as om.build_soup (plus Viewer keyword arguments);
+    Same scene arguments as ittyon.build_soup (plus Viewer keyword arguments);
     `edges=True` turns on the facet-boundary ink for this template at
     `edge_width` scene units: builds the buffers, computes the AO once,
-    wires om.shadows as the shadow-refresh callback for this scene
+    wires ittyon.shadows as the shadow-refresh callback for this scene
     (per-body alphas feed the one-alpha physics), opens the window."""
     from rendercanvas.wx import loop
 

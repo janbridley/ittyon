@@ -6,7 +6,7 @@ import numpy as np
 import rowan
 import pytest
 
-import ovmini as om
+import ittyon
 from conftest import (
     basis,
     body_occ,

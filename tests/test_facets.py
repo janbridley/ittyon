@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy.spatial import ConvexHull
 
-import ovmini as om
+import ittyon
 from conftest import cube_template, prism_template, random_template
 
 CASES = [

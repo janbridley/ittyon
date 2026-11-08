@@ -6,10 +6,10 @@ import numpy as np
 import pytest
 from conftest import cube_template, prism_template, random_scene, ref_scene
 
-import ovmini as om
+import ittyon
 
 LZ = np.array([0.0, 0.0, 1.0])
-VIEW = om.look_at(np.array([0.0, 0.0, 10.0]), [0, 0, 0], (0, 1, 0))
+VIEW = ittyon.look_at(np.array([0.0, 0.0, 10.0]), [0, 0, 0], (0, 1, 0))
 W = H = 64
 VFOV = 8.0  # vertical half-extent: the frame spans [-8, 8] world units
 LIGHT = np.array([0.3, -0.2, 0.927])
@@ -27,20 +27,20 @@ def scene(pos, alphas=None, colors=None, fac=None, tid=None):
     fac = cube_template() if fac is None else fac
     tid = np.zeros(len(pos), int) if tid is None else tid
     colors = [(0.8, 0.2, 0.2)] * (int(tid.max()) + 1) if colors is None else colors
-    soup = om.build_soup(
+    soup = ittyon.build_soup(
         pos, np.tile([1.0, 0, 0, 0], (len(pos), 1)), tid, fac, colors, alphas
     )
     return soup, np.zeros(len(pos) * fac.K), np.ones(len(pos) * fac.K)
 
 
 def render(soup, occ, S, view=VIEW, vfov=VFOV, **kw):
-    return om.render_rgba(soup, occ, S, W, H, view, vfov, LZ, **kw)
+    return ittyon.render_rgba(soup, occ, S, W, H, view, vfov, LZ, **kw)
 
 
 def shade(color, lam=1.0, a=1.0, s=1.0, ls=1.0, sky=0.0):
     """The medium/full shader formula on a fully covered facet centroid."""
-    lam = lam if lam > om.MINCONTRIB else 0.0
-    m = om.MAT_AMBIENT + om.MAT_DIFFUSE * (ls * om.DIRECT_LIGHT_I * lam * s + sky * a)
+    lam = lam if lam > ittyon.MINCONTRIB else 0.0
+    m = ittyon.MAT_AMBIENT + ittyon.MAT_DIFFUSE * (ls * ittyon.DIRECT_LIGHT_I * lam * s + sky * a)
     return np.clip(np.asarray(color, float) * m, 0.0, 1.0)
 
 
@@ -56,7 +56,7 @@ def test_alpha_physics_vs_numpy_reference(rng, device, alpha_v):
     below 8-bit resolution: accessibility to 1e-4, S to 1e-6."""
     fac = prism_template(5)
     pos, quat, _ = random_scene(rng, 8, fac)
-    occ_g, S_g = om.compute(
+    occ_g, S_g = ittyon.compute(
         pos, quat, fac, LIGHT, 2.5, np.full(len(pos), alpha_v), device=device
     )
     occ_n, S_n = ref_scene(pos, quat, fac, LIGHT, 2.5, np.full(len(pos), alpha_v))
@@ -72,17 +72,17 @@ def test_translucent_occluder_shadows_by_transparency(device):
     fac = cube_template()
     pos = np.array([[0.0, 0, 0], [0.0, 0, 1.1], [0.0, 0, 2.2]])
     quat = np.tile([1.0, 0, 0, 0], (3, 1))
-    _, S = om.compute(pos, quat, fac, LZ, alpha=[1.0, 0.25, 0.5], device=device)
+    _, S = ittyon.compute(pos, quat, fac, LZ, alpha=[1.0, 0.25, 0.5], device=device)
     S = S.reshape(3, fac.K)
     key = {tuple(np.round(n, 6)): k for k, n in enumerate(fac.normal)}
     assert S[0, key[(0, 0, 1)]] == pytest.approx(0.75 * 0.5, rel=1e-6)  # both
-    _, S = om.compute(pos, quat, fac, LZ, alpha=[1.0, 0.25, 1.0], device=device)
+    _, S = ittyon.compute(pos, quat, fac, LZ, alpha=[1.0, 0.25, 1.0], device=device)
     assert S.reshape(3, fac.K)[0, key[(0, 0, 1)]] == 0.0  # opaque override
 
 
 def test_lone_translucent_body_no_self_effect(device):
     """A lone translucent body neither occludes nor shadows itself."""
-    occ, S = om.compute(
+    occ, S = ittyon.compute(
         np.zeros((1, 3)),
         np.array([[1.0, 0, 0, 0]]),
         cube_template(),
@@ -99,9 +99,9 @@ def test_alpha_length_validated(rng, device):
     pos, quat, _ = random_scene(rng, 3, fac)
     for bad in (np.ones(2), np.ones(4)):
         with pytest.raises(ValueError):
-            om.compute(pos, quat, fac, LIGHT, 3.0, bad, device=device)
+            ittyon.compute(pos, quat, fac, LIGHT, 3.0, bad, device=device)
     with pytest.raises(ValueError):  # per-type alphas follow len(colors)
-        om.build_soup(pos, quat, np.zeros(3, int), fac, [(1, 1, 1)], [1.0, 0.5])
+        ittyon.build_soup(pos, quat, np.zeros(3, int), fac, [(1, 1, 1)], [1.0, 0.5])
 
 
 def test_alpha_none_is_bit_identical_to_all_opaque(rng, device):
@@ -110,15 +110,15 @@ def test_alpha_none_is_bit_identical_to_all_opaque(rng, device):
     fac = prism_template(5)
     pos, quat, tid = random_scene(rng, 6, fac)
     colors = [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
-    o0, S0 = om.compute(pos, quat, fac, LIGHT, device=device)
-    o1, S1 = om.compute(pos, quat, fac, LIGHT, 3.0, None, device=device)
-    o2, S2 = om.compute(pos, quat, fac, LIGHT, 3.0, np.ones(len(pos)), device=device)
+    o0, S0 = ittyon.compute(pos, quat, fac, LIGHT, device=device)
+    o1, S1 = ittyon.compute(pos, quat, fac, LIGHT, 3.0, None, device=device)
+    o2, S2 = ittyon.compute(pos, quat, fac, LIGHT, 3.0, np.ones(len(pos)), device=device)
     assert np.array_equal(o0, o1) and np.array_equal(S0, S1)
     assert np.array_equal(o0, o2) and np.array_equal(S0, S2)
-    soup0 = om.build_soup(pos, quat, tid, fac, colors)
-    soup2 = om.build_soup(pos, quat, tid, fac, colors, [1.0, 1.0])
-    img0 = om.render_rgba(soup0, o0, S0, W, H, VIEW, 6.0, LIGHT)
-    img2 = om.render_rgba(soup2, o2, S2, W, H, VIEW, 6.0, LIGHT)
+    soup0 = ittyon.build_soup(pos, quat, tid, fac, colors)
+    soup2 = ittyon.build_soup(pos, quat, tid, fac, colors, [1.0, 1.0])
+    img0 = ittyon.render_rgba(soup0, o0, S0, W, H, VIEW, 6.0, LIGHT)
+    img2 = ittyon.render_rgba(soup2, o2, S2, W, H, VIEW, 6.0, LIGHT)
     assert (img0 == img2).all()
 
 
@@ -173,8 +173,8 @@ def test_opaque_msaa_edge_over_translucent_regression(device):
     pos = np.array([[0.0, 0, 0.0], [0.0, 0, -1.2]])
     o0, s0 = np.zeros(fac.K), np.ones(fac.K)
     vfov = 2.0  # 16 px per world unit: the ghost's fully covered interior
-    q0 = om.render_rgba(  # holds plenty of the diamond's edge pixels
-        om.build_soup(pos[:1], quat[:1], [0], fac, [(0.8, 0.2, 0.2)]),
+    q0 = ittyon.render_rgba(  # holds plenty of the diamond's edge pixels
+        ittyon.build_soup(pos[:1], quat[:1], [0], fac, [(0.8, 0.2, 0.2)]),
         o0,
         s0,
         W,
@@ -183,11 +183,11 @@ def test_opaque_msaa_edge_over_translucent_regression(device):
         vfov,
         LZ,
     )
-    g0 = om.render_rgba(  # the ghost alone, opaque: its per-pixel coverage
-        om.build_soup(pos[1:], quat[1:], [0], fac, [c_t]), o0, s0, W, H, VIEW, vfov, LZ
+    g0 = ittyon.render_rgba(  # the ghost alone, opaque: its per-pixel coverage
+        ittyon.build_soup(pos[1:], quat[1:], [0], fac, [c_t]), o0, s0, W, H, VIEW, vfov, LZ
     )
-    img = om.render_rgba(
-        om.build_soup(pos, quat, [0, 1], fac, [(0.8, 0.2, 0.2), c_t], [1.0, a]),
+    img = ittyon.render_rgba(
+        ittyon.build_soup(pos, quat, [0, 1], fac, [(0.8, 0.2, 0.2), c_t], [1.0, a]),
         np.zeros(2 * fac.K),
         np.ones(2 * fac.K),
         W,
@@ -266,8 +266,8 @@ def test_two_separated_layers_within_tilt_bound(device):
 def test_empty_soup_renders_pure_background(device):
     """An empty soup renders pure background: transparent or white."""
     for opaque_bg, want in ((False, (0, 0, 0, 0)), (True, (255, 255, 255, 255))):
-        img = om.render_rgba(
-            om.build_soup(
+        img = ittyon.render_rgba(
+            ittyon.build_soup(
                 np.zeros((0, 3)),
                 np.zeros((0, 4)),
                 np.zeros(0, int),
@@ -296,7 +296,7 @@ def test_translucent_render_is_eye_distance_invariant(device):
         tid=[0, 1],
     )
     imgs = [
-        render(soup, occ, S, view=om.look_at([0.0, 0, d], [0, 0, 0], (0, 1, 0)))
+        render(soup, occ, S, view=ittyon.look_at([0.0, 0, d], [0, 0, 0], (0, 1, 0)))
         for d in (10.0, 40.0)
     ]
     assert (imgs[0] == imgs[1]).all()
@@ -313,8 +313,8 @@ def painter_rgba(
     w,
     h,
     sub=3,
-    light_scale=om.AO_LIGHT_SCALE,
-    sky=om.AO_SKY,
+    light_scale=ittyon.AO_LIGHT_SCALE,
+    sky=ittyon.AO_SKY,
 ):
     """The exact sorted composite (painter's algorithm) in float64: every
     triangle rasterized at sub x sub subsamples per pixel, translucent
@@ -330,9 +330,9 @@ def painter_rgba(
     slot = soup["fslot"].reshape(-1, 3)[:, 0]
     a_p = 1.0 - np.clip(occ[slot], 0, 1)
     ndl = np.abs(soup["n"].reshape(-1, 3, 3)[:, 0] @ light)
-    lam = np.where(ndl > om.MINCONTRIB, ndl, 0.0)
-    shade = om.MAT_AMBIENT + om.MAT_DIFFUSE * (
-        light_scale * om.DIRECT_LIGHT_I * lam * S[slot] + sky * a_p
+    lam = np.where(ndl > ittyon.MINCONTRIB, ndl, 0.0)
+    shade = ittyon.MAT_AMBIENT + ittyon.MAT_DIFFUSE * (
+        light_scale * ittyon.DIRECT_LIGHT_I * lam * S[slot] + sky * a_p
     )
     c = np.clip(soup["c"].reshape(-1, 3, 3)[:, 0] * shade[:, None], 0, 1)
     alpha = soup["a"].reshape(-1, 3)[:, 0]
@@ -400,11 +400,11 @@ def test_scene_scale_parity_vs_sorted_painter(rng, device):
     pos, quat, tid = random_scene(rng, 40, fac)
     colors = [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
     alpha_b = np.where(tid == 1, 0.1, 1.0)
-    soup = om.build_soup(pos, quat, tid, fac, colors, [1.0, 0.1])
-    light = om.key_light_dir(VIEW)
-    occ, S = om.compute(pos, quat, fac, light, alpha=alpha_b, device=device)
-    got = om.render_rgba(
-        soup, occ, S, 96, 96, VIEW, 5.0, light, om.AO_LIGHT_SCALE, om.AO_SKY
+    soup = ittyon.build_soup(pos, quat, tid, fac, colors, [1.0, 0.1])
+    light = ittyon.key_light_dir(VIEW)
+    occ, S = ittyon.compute(pos, quat, fac, light, alpha=alpha_b, device=device)
+    got = ittyon.render_rgba(
+        soup, occ, S, 96, 96, VIEW, 5.0, light, ittyon.AO_LIGHT_SCALE, ittyon.AO_SKY
     )
     ref, a_px = painter_rgba(soup, occ, S, VIEW, 5.0, light, 96, 96)
     fg_ref = a_px > 0
@@ -447,7 +447,7 @@ def test_edges_use_analytic_pixel_area_coverage(device):
     truth, and soft=0 must fall back to the hard pixel-center cut."""
     ang = np.radians(10.0)  # 20 deg: oblique to the 4x sample pattern
     fac = cube_template(1.2)
-    soup = om.build_soup(
+    soup = ittyon.build_soup(
         np.zeros((1, 3)),
         [[np.cos(ang), 0, 0, np.sin(ang)]],
         [0],
@@ -456,12 +456,12 @@ def test_edges_use_analytic_pixel_area_coverage(device):
     )
     occ, S = np.zeros(fac.K), np.ones(fac.K)
     w = 96
-    plain = om.render_rgba(soup, occ, S, w, w, VIEW, 4.0, LZ)
+    plain = ittyon.render_rgba(soup, occ, S, w, w, VIEW, 4.0, LZ)
 
     def ink_fraction(img):
         return 1.0 - img[..., :3].mean(-1) / np.maximum(plain[..., :3].mean(-1), 1)
 
-    img = om.render_rgba(
+    img = ittyon.render_rgba(
         soup, occ, S, w, w, VIEW, 4.0, LZ, edges=fac, edge_width=px(2.0)
     )  # softness defaults to 0.5: the exact box ramp
     assert (img[..., 3] == plain[..., 3]).all()  # still color-only
@@ -472,7 +472,7 @@ def test_edges_use_analytic_pixel_area_coverage(device):
     assert np.unique(np.round(frac[changed], 2)).size > 10  # continuous ramp
     # close to the supersampled ground truth (the limit MSAA approaches)
     n = 8
-    big = om.render_rgba(  # scene-unit width: no scaling with the size
+    big = ittyon.render_rgba(  # scene-unit width: no scaling with the size
         soup, occ, S, w * n, w * n, VIEW, 4.0, LZ, edges=fac, edge_width=px(2.0)
     )
     ref = ink_fraction(
@@ -498,8 +498,8 @@ def test_edges_are_half_width_centered(device):
     soup, occ, S = scene(  # 12 px/world, silhouette at cols/rows 38..57
         np.zeros((1, 3)), colors=[(0.7, 0.5, 0.3)], fac=fac
     )
-    plain = om.render_rgba(soup, occ, S, 96, 96, VIEW, 4.0, LZ)
-    inked = om.render_rgba(
+    plain = ittyon.render_rgba(soup, occ, S, 96, 96, VIEW, 4.0, LZ)
+    inked = ittyon.render_rgba(
         soup, occ, S, 96, 96, VIEW, 4.0, LZ, edges=fac, edge_width=px(1.0)
     )  # softness 0.5: the pixel-area ramp
     assert plain[48, 37, 3] == 0  # outside the cube

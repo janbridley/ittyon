@@ -1,4 +1,4 @@
-# ovmini
+# ittyon
 
 A minimal, auditable renderer in the style of OVITO's **Tachyon** backend for scenes of
 congruent convex bodies under an **orthographic camera**, with **exact analytic ambient
@@ -8,20 +8,20 @@ occlusion and key-light shadows**
 
 ```python
 import numpy as np
-import ovmini as om
+import ittyon
 
 verts = np.array(  # ONE convex template: a cube
     [[x, y, z] for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)]
 )
-fac = om.extract_facets(verts)  # hull -> coplanar facets (6 here)
+fac = ittyon.extract_facets(verts)  # hull -> coplanar facets (6 here)
 pos = np.array([[0.0, 0, 0], [1.6, 0.3, 0.2]])  # body centers
 quat = np.tile([1.0, 0, 0, 0], (2, 1))  # orientations (w, x, y, z)
-light = om.key_light_dir(om.look_at([1.2, 1.2, 4], [0.8, 0.15, 0.1], (0, 0, 1)))
+light = ittyon.key_light_dir(ittyon.look_at([1.2, 1.2, 4], [0.8, 0.15, 0.1], (0, 0, 1)))
 
-occ, S = om.compute(pos, quat, fac, light)  # exact AO + shadows (GPU)
-soup = om.build_soup(pos, quat, np.zeros(2, int), fac, [(1.0, 0.6, 0.2)])
-view = om.look_at([1.2, 1.2, 4], [0.8, 0.15, 0.1], (0, 0, 1))
-img = om.render_rgba(  # (H, W, 4) uint8, straight alpha
+occ, S = ittyon.compute(pos, quat, fac, light)  # exact AO + shadows (GPU)
+soup = ittyon.build_soup(pos, quat, np.zeros(2, int), fac, [(1.0, 0.6, 0.2)])
+view = ittyon.look_at([1.2, 1.2, 4], [0.8, 0.15, 0.1], (0, 0, 1))
+img = ittyon.render_rgba(  # (H, W, 4) uint8, straight alpha
     soup,
     occ,
     S,
@@ -30,8 +30,8 @@ img = om.render_rgba(  # (H, W, 4) uint8, straight alpha
     view,
     2.0,
     light,
-    light_scale=om.AO_LIGHT_SCALE,
-    sky=om.AO_SKY,
+    light_scale=ittyon.AO_LIGHT_SCALE,
+    sky=ittyon.AO_SKY,
     opaque_bg=True,
 )
 ```
@@ -92,22 +92,22 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
 
 ```python
 import numpy as np
-import ovmini as om
+import ittyon
 
-fac = om.extract_facets(template_vertices)  # hull -> coplanar facets
-soup = om.build_soup(pos, quat, typeid, fac, colors)  # flat-shaded soup
+fac = ittyon.extract_facets(template_vertices)  # hull -> coplanar facets
+soup = ittyon.build_soup(pos, quat, typeid, fac, colors)  # flat-shaded soup
 #                        alphas=[1.0, 0.05]  <- per-type opacity (optional)
 
-view = om.look_at(center, center + view_dir, (0, 0, 1))  # ortho camera:
+view = ittyon.look_at(center, center + view_dir, (0, 0, 1))  # ortho camera:
 # the eye is the image-window center; only it and the view direction matter
-light = om.key_light_dir(view)  # OVITO's default headlight
-occ, S = om.compute(pos, quat, fac, light)  # exact AO + shadows (GPU)
+light = ittyon.key_light_dir(view)  # OVITO's default headlight
+occ, S = ittyon.compute(pos, quat, fac, light)  # exact AO + shadows (GPU)
 #                    alpha=per_body_opacity  <- one-alpha physics (optional)
 
-vfov = om.fit_vfov(box_w, box_h, height / width)  # zoomToBox's ortho rule
+vfov = ittyon.fit_vfov(box_w, box_h, height / width)  # zoomToBox's ortho rule
 #       (the vertical half-extent that frames view-space box extents, 0.55 margin)
 
-img = om.render_rgba(  # -> (H, W, 4) uint8, straight alpha
+img = ittyon.render_rgba(  # -> (H, W, 4) uint8, straight alpha
     soup,
     occ,
     S,
@@ -116,8 +116,8 @@ img = om.render_rgba(  # -> (H, W, 4) uint8, straight alpha
     view,
     fov_y,  # vertical half-extent of the view, in world units
     light,
-    light_scale=om.AO_LIGHT_SCALE,
-    sky=om.AO_SKY,
+    light_scale=ittyon.AO_LIGHT_SCALE,
+    sky=ittyon.AO_SKY,
     # edges=fac, edge_width=0.05  <- facet ink (optional, scene units)
 )
 ```
@@ -133,20 +133,20 @@ tachyon's ortho rays, which only register hits at `t > 0`.
 values; `compute`'s arrays are indexed in the same body-major facet-slot order the soup
 carries per vertex. Requires numpy, scipy, rowan (quaternions), coxeter (the template
 hull's coplanar facets), and wgpu. The GPU kernels live in standalone, lintable files
-loaded verbatim at import: `src/ovmini/ao.wgsl` (the AO + shadow compute pass) and
-`src/ovmini/raster.wgsl` (the raster shader).
+loaded verbatim at import: `src/ittyon/ao.wgsl` (the AO + shadow compute pass) and
+`src/ittyon/raster.wgsl` (the raster shader).
 
 ## Interactive view (`uv sync --group view`)
 
-The gui lives in [`gui/`](gui) — a separate package with no role in the `ovmini`
+The gui lives in [`gui/`](gui) — a separate package with no role in the `ittyon`
 distribution, consuming only the public renderer API: **buffers in** (`soup`, `occ`,
-`S`), **camera controls back out** (view matrix, fov, light, into `om.Raster.draw` and
+`S`), **camera controls back out** (view matrix, fov, light, into `ittyon.Raster.draw` and
 the shadow refresh). The one-liner:
 
 ```python
 from gui import view
 
-view(pos, quat, typeid, fac, colors, title="ovmini")  # blocks until closed
+view(pos, quat, typeid, fac, colors, title="ittyon")  # blocks until closed
 ```
 
 opens a rendercanvas window (the **wx** backend): left-drag orbits the scene and the
@@ -157,7 +157,7 @@ rotation units; note macOS "natural scrolling" may flip the zoom direction vs OV
 see `gui/camera.py`). The scene is assumed centered at the origin, so there is no
 panning: zooming changes the orthographic `Viewport.fov` in world units. AO is computed
 once (it does not depend on the light); shadows follow OVITO's camera-locked key light
-and are refreshed by a shadows-only dispatch (`om.shadows`) once a navigation gesture
+and are refreshed by a shadows-only dispatch (`ittyon.shadows`) once a navigation gesture
 settles — ~40 ms on the full 13 824-body frame, while raster frames take ~4 ms. How the
 moving-frame shadows behave is the `MODE` constant at the top of `gui/window.py` (a code
 choice, not a UI control): **"live"** re-runs the shadows-only dispatch in every moving

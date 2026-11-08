@@ -8,11 +8,11 @@ import numpy as np
 import rowan
 import pytest
 
-import ovmini as om
+import ittyon
 
 EPS = 1e-9
 
-# The camera (om.look_at) and om.key_light_dir come from the package; the
+# The camera (ittyon.look_at) and ittyon.key_light_dir come from the package; the
 # references below are the test-only ground truth.
 
 
@@ -227,7 +227,7 @@ def prism_template(n=5, r=1.0, h=0.5):
     """Regular n-gonal prism (the reference scene's template shape)."""
     a = np.pi / 2 + np.arange(n) * (2 * np.pi / n)
     ring = np.stack([r * np.cos(a), r * np.sin(a)], 1)
-    return om.extract_facets(
+    return ittyon.extract_facets(
         np.vstack([np.c_[ring, np.full(n, h)], np.c_[ring, np.full(n, -h)]])
     )
 
@@ -236,13 +236,13 @@ def cube_template(s=0.5):
     v = np.array(
         [[x, y, z] for x in (-s, s) for y in (-s, s) for z in (-s, s)], np.float64
     )
-    return om.extract_facets(v)
+    return ittyon.extract_facets(v)
 
 
 def random_template(rng, n_pts=9):
     """Random convex hull template."""
     v = rng.normal(size=(n_pts, 3))
-    return om.extract_facets(v - v.mean(0))
+    return ittyon.extract_facets(v - v.mean(0))
 
 
 def random_scene(rng, n, fac, spread=3.5):
@@ -264,6 +264,6 @@ def rng():
 @pytest.fixture(scope="session")
 def device():
     try:
-        return om.get_device()
+        return ittyon.get_device()
     except Exception as e:  # pragma: no cover
         pytest.skip(f"no wgpu adapter/device: {e}")

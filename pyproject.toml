@@ -1,5 +1,5 @@
 [project]
-name = "ovmini"
+name = "ittyon"
 version = "0.1.0"
 description = "Minimal Tachyon-style GPU renderer with exact analytic ambient occlusion for convex-body scenes"
 readme = "README.md"
@@ -11,7 +11,7 @@ dependencies = ["coxeter>=0.11", "numpy>=1.24", "rowan>=1.3", "scipy>=1.10", "wg
 
 [dependency-groups]
 dev = ["pytest>=8"]
-# for the gui/ package (not part of the ovmini distribution)
+# for the gui/ package (not part of the ittyon distribution)
 view = ["rendercanvas>=3.0", "wxpython>=4.2"]
 
 [build-system]
@@ -19,6 +19,6 @@ requires = ["uv_build>=0.13.7,<0.14.0"]
 build-backend = "uv_build"
 
 [tool.pytest.ini_options]
-pythonpath = ["src", "."]  # ovmini + the gui/ package
+pythonpath = ["src", "."]  # ittyon + the gui/ package
 testpaths = ["tests"]
 addopts = "-q"

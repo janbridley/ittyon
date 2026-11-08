@@ -5,14 +5,14 @@ import numpy as np
 import rowan
 import pytest
 
-import ovmini as om
-from ovmini.geometry import Facets, SOUP_DTYPE
+import ittyon
+from ittyon.geometry import Facets, SOUP_DTYPE
 from conftest import cube_template, prism_template, random_scene
 
 C = np.array([1.0, 0.5, 0.25])  # channels land on x.5 / x.25 values
 EYE, W, H = np.array([0.0, 0, 10.0]), 64, 64
 # distance-free ortho camera: any eye along +z looking at the origin works
-VIEW = om.look_at(EYE, [0, 0, 0], (0, 1, 0))
+VIEW = ittyon.look_at(EYE, [0, 0, 0], (0, 1, 0))
 VFOV = 8.0  # vertical half-extent in world units (frame spans y in [-8, 8])
 
 
@@ -36,10 +36,10 @@ def tri_facets():
 def render(
     fac, occ, S, light, light_scale=1.0, sky=0.0, opaque_bg=False, color=C, device=None
 ):
-    soup = om.build_soup(
+    soup = ittyon.build_soup(
         np.zeros((1, 3)), np.array([[1.0, 0, 0, 0]]), np.zeros(1, int), fac, [color]
     )
-    return om.render_rgba(
+    return ittyon.render_rgba(
         soup,
         occ,
         S,
@@ -68,9 +68,9 @@ def pixel_of(view, vfov, p, w, h):
 
 def expected(lam, a, s, light_scale, sky, color=C):
     """The full_shader/medium_shader formula with Tachyon's trunc(255 c)."""
-    lam = lam if lam > om.MINCONTRIB else 0.0
-    shade = om.MAT_AMBIENT + om.MAT_DIFFUSE * (
-        light_scale * om.DIRECT_LIGHT_I * lam * s + sky * a
+    lam = lam if lam > ittyon.MINCONTRIB else 0.0
+    shade = ittyon.MAT_AMBIENT + ittyon.MAT_DIFFUSE * (
+        light_scale * ittyon.DIRECT_LIGHT_I * lam * s + sky * a
     )
     return (np.clip(color * shade, 0, 1) * 255).astype(np.uint8)
 
@@ -79,10 +79,10 @@ LZ = np.array([0.0, 0.0, 1.0])  # N.L = 1 for the +z triangle
 CASES = [  # name, light, a, S, light_scale, sky
     ("medium_shader facing", LZ, 1.0, 1.0, 1.0, 0.0),
     ("medium_shader away", -LZ, 1.0, 1.0, 1.0, 0.0),
-    ("full_shader open+lit", LZ, 1.0, 1.0, om.AO_LIGHT_SCALE, om.AO_SKY),
-    ("full_shader shadowed", LZ, 1.0, 0.0, om.AO_LIGHT_SCALE, om.AO_SKY),
-    ("full_shader buried", LZ, 0.0, 0.0, om.AO_LIGHT_SCALE, om.AO_SKY),
-    ("full_shader half-occ", LZ, 0.5, 0.25, om.AO_LIGHT_SCALE, om.AO_SKY),
+    ("full_shader open+lit", LZ, 1.0, 1.0, ittyon.AO_LIGHT_SCALE, ittyon.AO_SKY),
+    ("full_shader shadowed", LZ, 1.0, 0.0, ittyon.AO_LIGHT_SCALE, ittyon.AO_SKY),
+    ("full_shader buried", LZ, 0.0, 0.0, ittyon.AO_LIGHT_SCALE, ittyon.AO_SKY),
+    ("full_shader half-occ", LZ, 0.5, 0.25, ittyon.AO_LIGHT_SCALE, ittyon.AO_SKY),
 ]
 
 
@@ -108,7 +108,7 @@ def test_mincontrib_gate(device):
     """0 < N.L < tachyon's MINCONTRIB contributes nothing (shade.c gate)."""
     dim = np.array([1.0, 0.0, 0.001])
     dim /= np.linalg.norm(dim)
-    assert dim[2] < om.MINCONTRIB < LZ[2]
+    assert dim[2] < ittyon.MINCONTRIB < LZ[2]
     gated, _ = render(
         tri_facets(), np.array([0.0]), np.array([1.0]), dim, device=device
     )
@@ -159,7 +159,7 @@ def test_camera_and_key_light():
     ]:
         c = VIEW[:3, :3] @ np.asarray(p, float) + VIEW[:3, 3]
         assert np.allclose((c[0] / (VFOV * W / H), c[1] / VFOV), ndc, atol=1e-9)
-    L = om.key_light_dir(VIEW)
+    L = ittyon.key_light_dir(VIEW)
     assert L == pytest.approx([-0.1710, 0.1736, 0.9698], abs=5e-5)
     assert np.linalg.norm(L) == pytest.approx(1.0)
     assert L @ (-VIEW[2, :3]) < 0  # toward the camera: a headlight
@@ -175,7 +175,7 @@ def test_ortho_framing(device):
     pts = np.array(
         [[0, vfov * 0.9, 0], [0, -vfov * 0.9, 0], [hw * 0.9, 0, 0], [-hw * 0.9, 0, 0]]
     )
-    soup = om.build_soup(
+    soup = ittyon.build_soup(
         pts,
         np.tile(np.array([1.0, 0, 0, 0]), (4, 1)),
         np.zeros(4, int),
@@ -183,13 +183,13 @@ def test_ortho_framing(device):
         [(1.0, 1.0, 1.0)],
     )
     occ, S = np.zeros(4 * fac.K), np.ones(4 * fac.K)
-    img = om.render_rgba(soup, occ, S, W, H, VIEW, vfov, LZ, device=device)
+    img = ittyon.render_rgba(soup, occ, S, W, H, VIEW, vfov, LZ, device=device)
     for p in pts:  # a cube centered on each near-edge marker covers it
         x, y = pixel_of(VIEW, vfov, p, W, H)
         assert img[y, x, 3] == 255, (p, x, y)
 
     def covered(vfov):  # opaque pixels of one cube at the frame center
-        soup1 = om.build_soup(
+        soup1 = ittyon.build_soup(
             np.zeros((1, 3)),
             np.array([[1.0, 0, 0, 0]]),
             np.zeros(1, int),
@@ -197,7 +197,7 @@ def test_ortho_framing(device):
             [C],
         )
         return (
-            om.render_rgba(
+            ittyon.render_rgba(
                 soup1,
                 np.zeros(fac.K),
                 np.ones(fac.K),
@@ -221,14 +221,14 @@ def test_ortho_image_is_distance_invariant(device):
     direction must not change one rendered byte -- nor may the auto-fit
     depth bracket."""
     fac = cube_template()
-    soup = om.build_soup(
+    soup = ittyon.build_soup(
         np.zeros((1, 3)), np.array([[1.0, 0, 0, 0]]), np.zeros(1, int), fac, [C]
     )
     occ, S = np.zeros(fac.K), np.ones(fac.K)
     imgs = []
     for dist in (10.0, 40.0):
-        view = om.look_at([0.0, 0, dist], [0, 0, 0], (0, 1, 0))
-        imgs.append(om.render_rgba(soup, occ, S, W, H, view, 2.0, LZ, device=device))
+        view = ittyon.look_at([0.0, 0, dist], [0, 0, 0], (0, 1, 0))
+        imgs.append(ittyon.render_rgba(soup, occ, S, W, H, view, 2.0, LZ, device=device))
     assert (imgs[0] == imgs[1]).all()
 
 
@@ -239,12 +239,12 @@ def test_ortho_depth_ordering(device):
     fac = cube_template()
     pos = np.array([[0.0, 0, 4.0], [0.0, 0, 0.0]])  # body 0 near, body 1 far
     colors = [(0.9, 0.1, 0.1), (0.1, 0.1, 0.9)]
-    soup = om.build_soup(
+    soup = ittyon.build_soup(
         pos, np.array([[1.0, 0, 0, 0]] * 2), np.array([0, 1]), fac, colors
     )
     occ = np.zeros(2 * fac.K)
     S = np.ones(2 * fac.K)
-    img = om.render_rgba(soup, occ, S, W, H, VIEW, 2.0, LZ, device=device)
+    img = ittyon.render_rgba(soup, occ, S, W, H, VIEW, 2.0, LZ, device=device)
     fg = img[..., 3] == 255
     px = img[fg][:, :3].astype(int)
     assert 100 < fg.sum() < W * H  # the (shared) silhouette is in frame
@@ -258,16 +258,16 @@ def test_ortho_image_plane_clips(device):
     cam_orthographic_ray, intersect.c): a body behind the plane is not
     drawn and cannot occlude the one in front of it."""
     fac = cube_template()
-    view = om.look_at([0.0, 0, 0], [0, 0, -1], (0, 1, 0))  # plane at z = 0
+    view = ittyon.look_at([0.0, 0, 0], [0, 0, -1], (0, 1, 0))  # plane at z = 0
     pos = np.array([[0.0, 0, -3.0], [0.0, 0, 3.0]])  # in front / behind
-    soup = om.build_soup(
+    soup = ittyon.build_soup(
         pos,
         np.array([[1.0, 0, 0, 0]] * 2),
         np.array([0, 1]),
         fac,
         [(0.9, 0.1, 0.1), (0.1, 0.1, 0.9)],
     )
-    img = om.render_rgba(
+    img = ittyon.render_rgba(
         soup,
         np.zeros(2 * fac.K),
         np.ones(2 * fac.K),
@@ -291,7 +291,7 @@ def test_build_soup_wiring(rng):
     q = rng.normal(size=(3, 4))
     q /= np.linalg.norm(q, axis=1, keepdims=True)
     tid = np.array([0, 1, 0])
-    soup = om.build_soup(pos, q, tid, fac, [(0.1, 0.2, 0.3), (0.4, 0.5, 0.6)])
+    soup = ittyon.build_soup(pos, q, tid, fac, [(0.1, 0.2, 0.3), (0.4, 0.5, 0.6)])
     assert soup.dtype == SOUP_DTYPE and len(soup) == 3 * 3 * len(fac.faces)
     R = rowan.to_matrix(rowan.normalize(q))
     corner = 0
@@ -317,19 +317,19 @@ def test_facet_slot_lookup_end_to_end(device):
     fac = cube_template()
     pos = np.array([[0.0, 0, 0], [2.2, 0, 0]])
     quat = np.array([[1.0, 0, 0, 0]] * 2)
-    soup = om.build_soup(
+    soup = ittyon.build_soup(
         pos, quat, np.array([0, 1]), fac, [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
     )
     k_z = int(np.where((fac.normal == [0, 0, 1]).all(1))[0][0])
     S = np.ones(2 * fac.K)
     cb = np.array([0.15, 0.45, 0.85])  # body 1's color
-    bright = expected(1.0, 1.0, 1.0, om.AO_LIGHT_SCALE, om.AO_SKY, color=cb)
-    buried = expected(1.0, 0.0, 1.0, om.AO_LIGHT_SCALE, om.AO_SKY, color=cb)
+    bright = expected(1.0, 1.0, 1.0, ittyon.AO_LIGHT_SCALE, ittyon.AO_SKY, color=cb)
+    buried = expected(1.0, 0.0, 1.0, ittyon.AO_LIGHT_SCALE, ittyon.AO_SKY, color=cb)
     for o, want in [
         (np.zeros(2 * fac.K), bright),
         (np.where(np.arange(2 * fac.K) == fac.K + k_z, 1.0, 0.0), buried),
     ]:
-        img = om.render_rgba(
+        img = ittyon.render_rgba(
             soup,
             o,
             S,
@@ -338,14 +338,14 @@ def test_facet_slot_lookup_end_to_end(device):
             VIEW,
             VFOV,
             LZ,
-            om.AO_LIGHT_SCALE,
-            om.AO_SKY,
+            ittyon.AO_LIGHT_SCALE,
+            ittyon.AO_SKY,
             device=device,
         )
         x0, y0 = pixel_of(VIEW, VFOV, pos[0] + fac.centroid[k_z], W, H)
         x1, y1 = pixel_of(VIEW, VFOV, pos[1] + fac.centroid[k_z], W, H)
         c0 = np.array([0.85, 0.45, 0.10])
-        untouched = expected(1.0, 1.0, 1.0, om.AO_LIGHT_SCALE, om.AO_SKY, color=c0)
+        untouched = expected(1.0, 1.0, 1.0, ittyon.AO_LIGHT_SCALE, ittyon.AO_SKY, color=c0)
         assert img[y0, x0, :3].tolist() == untouched.tolist()  # body 0 keeps
         assert img[y1, x1, :3].tolist() == want.tolist()  # body 1 varies
 
@@ -355,20 +355,20 @@ def test_end_to_end_with_analytic_ao(rng, device):
     shadows measurably darken the pack without moving its silhouette."""
     fac = prism_template(5)
     pos, quat, tid = random_scene(rng, 8, fac)
-    L = om.key_light_dir(VIEW)
-    occ, S = om.compute(pos, quat, fac, L, device=device)
-    soup = om.build_soup(pos, quat, tid, fac, [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)])
+    L = ittyon.key_light_dir(VIEW)
+    occ, S = ittyon.compute(pos, quat, fac, L, device=device)
+    soup = ittyon.build_soup(pos, quat, tid, fac, [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)])
     kw = dict(
         width=96,
         height=96,
         view=VIEW,
         vfov=4.0,
         light=L,
-        light_scale=om.AO_LIGHT_SCALE,
-        sky=om.AO_SKY,
+        light_scale=ittyon.AO_LIGHT_SCALE,
+        sky=ittyon.AO_SKY,
     )
-    lit = om.render_rgba(soup, occ, S, device=device, **kw)
-    flat = om.render_rgba(
+    lit = ittyon.render_rgba(soup, occ, S, device=device, **kw)
+    flat = ittyon.render_rgba(
         soup, np.zeros_like(occ), np.ones_like(S), device=device, **kw
     )
     fg = lit[..., 3] > 0

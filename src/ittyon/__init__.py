@@ -1,4 +1,4 @@
-"""ovmini: a minimal Tachyon-style renderer with exact analytic ambient
+"""ittyon: a minimal Tachyon-style renderer with exact analytic ambient
 occlusion for scenes of congruent convex bodies (see README.md)."""
 
 from .ao_gpu import compute, shadows

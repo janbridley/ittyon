@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from conftest import prism_template, random_scene
 
-import ovmini as om
+import ittyon
 from gui import AZ0, EL0, WHEEL_RATE, OrbitCamera, Viewer, view
 
 UP = np.array([0.0, 0.0, 1.0])
@@ -111,8 +111,8 @@ def test_shadows_only_dispatch(rng, device):
     fac = prism_template(5)
     pos, quat, _ = random_scene(rng, 10, fac)
     light = np.array([0.3, -0.2, 0.927])
-    occ, S = om.compute(pos, quat, fac, light, 2.5, device=device)
-    assert (om.shadows(pos, quat, fac, light, 2.5, device=device) == S).all()
+    occ, S = ittyon.compute(pos, quat, fac, light, 2.5, device=device)
+    assert (ittyon.shadows(pos, quat, fac, light, 2.5, device=device) == S).all()
     assert occ.shape == S.shape == (len(pos) * fac.K,)
 
 
@@ -126,15 +126,15 @@ def test_viewer_offscreen_end_to_end(rng, device, monkeypatch):
     fac = prism_template(5)
     pos, quat, tid = random_scene(rng, 8, fac)
     colors = [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
-    soup = om.build_soup(pos, quat, tid, fac, colors)
-    light0 = om.key_light_dir(OrbitCamera(1.0, 1.0, AZ0, EL0).view())
-    occ, S = om.compute(pos, quat, fac, light0, device=device)
+    soup = ittyon.build_soup(pos, quat, tid, fac, colors)
+    light0 = ittyon.key_light_dir(OrbitCamera(1.0, 1.0, AZ0, EL0).view())
+    occ, S = ittyon.compute(pos, quat, fac, light0, device=device)
     canvas = rendercanvas.OffscreenRenderCanvas(size=(128, 128))
     v = Viewer(
         soup,
         occ,
         S,
-        shadows=lambda light: om.shadows(pos, quat, fac, light, device=device),
+        shadows=lambda light: ittyon.shadows(pos, quat, fac, light, device=device),
         canvas=canvas,
         device=device,
     )
@@ -149,12 +149,12 @@ def test_viewer_offscreen_end_to_end(rng, device, monkeypatch):
     send("wheel", x=64, y=64, dx=0, dy=-0.12 / WHEEL_RATE)  # 1 notch
     canvas._process_events()
 
-    light = om.key_light_dir(v.cam.view())
-    occ, S = om.compute(pos, quat, fac, light, device=device)
-    assert (om.shadows(pos, quat, fac, light0, device=device) != S).any()  # the
+    light = ittyon.key_light_dir(v.cam.view())
+    occ, S = ittyon.compute(pos, quat, fac, light, device=device)
+    assert (ittyon.shadows(pos, quat, fac, light0, device=device) != S).any()  # the
     # gesture turned the camera-locked light enough to move shadows
-    soup = om.build_soup(pos, quat, tid, fac, colors)
-    want = om.render_rgba(
+    soup = ittyon.build_soup(pos, quat, tid, fac, colors)
+    want = ittyon.render_rgba(
         soup,
         occ,
         S,
@@ -163,8 +163,8 @@ def test_viewer_offscreen_end_to_end(rng, device, monkeypatch):
         v.cam.view(),
         v.cam.vfov,
         light,
-        om.AO_LIGHT_SCALE,
-        om.AO_SKY,
+        ittyon.AO_LIGHT_SCALE,
+        ittyon.AO_SKY,
         opaque_bg=True,
         device=device,
     )
@@ -191,28 +191,28 @@ def test_viewer_translucent_offscreen(rng, device):
     fac = prism_template(5)
     pos, quat, tid = random_scene(rng, 8, fac)
     colors = [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
-    soup = om.build_soup(pos, quat, tid, fac, colors, [1.0, 0.05])  # ghosts
+    soup = ittyon.build_soup(pos, quat, tid, fac, colors, [1.0, 0.05])  # ghosts
     alpha_b = np.where(tid == 1, 0.05, 1.0)
-    light0 = om.key_light_dir(OrbitCamera(1.0, 1.0, AZ0, EL0).view())
-    occ, S = om.compute(pos, quat, fac, light0, alpha=alpha_b, device=device)
+    light0 = ittyon.key_light_dir(OrbitCamera(1.0, 1.0, AZ0, EL0).view())
+    occ, S = ittyon.compute(pos, quat, fac, light0, alpha=alpha_b, device=device)
     canvas = rendercanvas.OffscreenRenderCanvas(size=(128, 128))
     v = Viewer(soup, occ, S, canvas=canvas, device=device)
     got = canvas.draw()
 
-    soup_op = om.build_soup(pos, quat, tid, fac, colors)  # all opaque
+    soup_op = ittyon.build_soup(pos, quat, tid, fac, colors)  # all opaque
     kw = dict(
         width=128,
         height=128,
         view=v.cam.view(),
         vfov=v.cam.vfov,
-        light=om.key_light_dir(v.cam.view()),
-        light_scale=om.AO_LIGHT_SCALE,
-        sky=om.AO_SKY,
+        light=ittyon.key_light_dir(v.cam.view()),
+        light_scale=ittyon.AO_LIGHT_SCALE,
+        sky=ittyon.AO_SKY,
         opaque_bg=True,
         device=device,
     )
-    want = om.render_rgba(soup, occ, S, **kw)
-    plain = om.render_rgba(soup_op, occ, S, **kw)
+    want = ittyon.render_rgba(soup, occ, S, **kw)
+    plain = ittyon.render_rgba(soup_op, occ, S, **kw)
     ghosts = (want != plain).any(-1)  # pixels the ghost pile changes
     assert ghosts.mean() > 0.05
     assert np.abs(got.astype(int) - want.astype(int)).max() <= 1
@@ -236,16 +236,16 @@ def test_live_shadows_mode_offscreen(rng, device):
     fac = prism_template(5)
     pos, quat, tid = random_scene(rng, 8, fac)
     colors = [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
-    soup = om.build_soup(pos, quat, tid, fac, colors)
-    light0 = om.key_light_dir(OrbitCamera(1.0, 1.0, AZ0, EL0).view())
-    occ, S0 = om.compute(pos, quat, fac, light0, device=device)
+    soup = ittyon.build_soup(pos, quat, tid, fac, colors)
+    light0 = ittyon.key_light_dir(OrbitCamera(1.0, 1.0, AZ0, EL0).view())
+    occ, S0 = ittyon.compute(pos, quat, fac, light0, device=device)
     assert (S0 == 0).any()  # shadows active in this scene
     canvas = rendercanvas.OffscreenRenderCanvas(size=(256, 256))
     v = Viewer(
         soup,
         occ,
         S0,
-        shadows=lambda light: om.shadows(pos, quat, fac, light, device=device),
+        shadows=lambda light: ittyon.shadows(pos, quat, fac, light, device=device),
         canvas=canvas,
         device=device,
     )
@@ -271,21 +271,21 @@ def test_live_shadows_mode_offscreen(rng, device):
         }
     )
     canvas._process_events()
-    light = om.key_light_dir(v.cam.view())
+    light = ittyon.key_light_dir(v.cam.view())
     assert (light != light0).any()  # the light actually turned
 
     # reference: the exact pass AT THE DRAGGED CAMERA with fresh shadows
-    want = om.render_rgba(
+    want = ittyon.render_rgba(
         soup,
         occ,
-        om.shadows(pos, quat, fac, light, device=device),
+        ittyon.shadows(pos, quat, fac, light, device=device),
         256,
         256,
         v.cam.view(),
         v.cam.vfov,
         light,
-        om.AO_LIGHT_SCALE,
-        om.AO_SKY,
+        ittyon.AO_LIGHT_SCALE,
+        ittyon.AO_SKY,
         opaque_bg=True,
         device=device,
     )

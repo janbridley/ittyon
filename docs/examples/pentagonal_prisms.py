@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Render the pentagonal-prism scene `268.gsd` with ovmini.
+"""Render the pentagonal-prism scene `268.gsd` with ittyon.
 
 The GSD frame holds 13 824 rigid bodies of two types (A and B) whose
 `particles/type_shapes` chunk defines both as the SAME shape: a regular
 pentagonal prism of unit volume (circumradius 0.709907, half-height
-0.417273).  ovmini shades one convex template per scene and picks the
+0.417273).  ittyon shades one convex template per scene and picks the
 color by type id, which is exactly this file's situation.
 
 Type 0 (A) is rendered as #71618D (slate purple), type 1 (B) as #FF9B7D
@@ -15,7 +15,7 @@ are divided by 255 and fed straight into the shader: OVITO's Tachyon path
 applies no gamma (README, "quantization"), so the byte in is the float the
 renderer multiplies.
 
-Camera: ORTHOGRAPHIC (the only camera ovmini has; OVITO's orthogonal
+Camera: ORTHOGRAPHIC (the only camera ittyon has; OVITO's orthogonal
 viewport type, where `Viewport.fov` is the vertical half-extent in world
 units).  The field of view is set directly from the scene box's view-space
 extents by Viewport::zoomToBox's orthogonal rule (fov = 0.55 x the fitted
@@ -24,7 +24,7 @@ framing; the eye merely fixes the image plane, one box-diagonal in front of
 the scene.  The vantage is 35 deg past +y in azimuth / 25 deg elevation.
 The light is `key_light_dir(view)` (OVITO's default headlight: latitude
 +10, longitude -10 in view space), and AO + shadows are computed exactly by
-`om.compute`.
+`ittyon.compute`.
 
 Usage:
     python docs/examples/pentagonal_prisms.py            # full frame -> PNG
@@ -34,7 +34,7 @@ Usage:
     python ... --edges                                   # facet ink, default width
     python ... --edges 0.22                              # ~4 px: bold
 
-Note: `om.compute` scans every (body, facet) pair against every body,
+Note: `ittyon.compute` scans every (body, facet) pair against every body,
 O(N^2 * K) work -- auditable and exact; the full 13 824-body frame renders
 in about two seconds on a GPU.
 """
@@ -46,10 +46,10 @@ from pathlib import Path
 import numpy as np
 
 try:  # installed package (uv run) ...
-    import ovmini as om
+    import ittyon
 except ImportError:  # ... or an editable checkout next to docs/
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-    import ovmini as om
+    import ittyon
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # the gui/ package
 
 # per-type colors and opacities, indexed by particle typeid:
@@ -90,7 +90,7 @@ def load_frame(path, rng, subset=None):
                 np.allclose(verts, np.asarray(s["vertices"], np.float64))
                 for s in shapes[1:]
             )
-            if not same:  # ovmini shades ONE template per scene
+            if not same:  # ittyon shades ONE template per scene
                 raise ValueError("the frame mixes several body shapes")
     except (
         ImportError,
@@ -105,7 +105,7 @@ def load_frame(path, rng, subset=None):
     if subset and subset < len(pos):
         pick = rng.choice(len(pos), subset, replace=False)
         pos, quat, tindex = pos[pick], quat[pick], tindex[pick]
-    return pos, quat, tindex, om.extract_facets(verts)
+    return pos, quat, tindex, ittyon.extract_facets(verts)
 
 
 def synthetic_scene(rng, n=256):
@@ -118,7 +118,7 @@ def synthetic_scene(rng, n=256):
     grid = np.stack(np.meshgrid(*[np.arange(side)] * 3, indexing="ij"), -1)
     pos = (grid.reshape(-1, 3)[:n] + rng.uniform(0, 0.15, (n, 3))) * 2.2
     quat = rng.normal(size=(n, 4))
-    return pos, quat, np.arange(n) % 2, om.extract_facets(verts)
+    return pos, quat, np.arange(n) % 2, ittyon.extract_facets(verts)
 
 
 def camera(pos, radius, width, height):
@@ -135,7 +135,7 @@ def camera(pos, radius, width, height):
     center = 0.5 * (lo + hi)
     diag = float(np.linalg.norm(hi - lo))
     eye = center + max(2.0 * diag, 4.0 * radius) * VIEW_DIR
-    view = om.look_at(eye, center, (0.0, 0.0, 1.0))
+    view = ittyon.look_at(eye, center, (0.0, 0.0, 1.0))
     corners = np.array(
         [
             [x, y, z]
@@ -145,7 +145,7 @@ def camera(pos, radius, width, height):
         ]
     )
     view_corners = corners @ view[:3, :3].T + view[:3, 3]
-    vfov = om.fit_vfov(
+    vfov = ittyon.fit_vfov(
         float(np.ptp(view_corners[:, 0])),
         float(np.ptp(view_corners[:, 1])),
         height / width,  # OVITO's aspectRatio (height over width)
@@ -258,19 +258,19 @@ def main(argv=None):
         )
         return 0
 
-    soup = om.build_soup(pos, quat, tindex, facets, colors, alphas)
+    soup = ittyon.build_soup(pos, quat, tindex, facets, colors, alphas)
 
     view, vfov = camera(pos, facets.r_b, args.width, args.height)
     if ink:  # report the world width in the frame's own pixels
         px = args.edges * args.height / (2.0 * vfov)
         print(f"facet ink {args.edges:g} scene units (~{px:.1f} px in the frame)")
-    light = om.key_light_dir(view)  # OVITO's camera-locked headlight
+    light = ittyon.key_light_dir(view)  # OVITO's camera-locked headlight
     print(f"computing exact AO + shadows ({len(pos)} x {len(pos)} pairs) ...")
-    occ, S = om.compute(
-        pos, quat, facets, light, d_cut_diam=om.AO_CUTOFF_DIAM, alpha=alpha_bodies
+    occ, S = ittyon.compute(
+        pos, quat, facets, light, d_cut_diam=ittyon.AO_CUTOFF_DIAM, alpha=alpha_bodies
     )
 
-    img = om.render_rgba(
+    img = ittyon.render_rgba(
         soup,
         occ,
         S,
@@ -279,8 +279,8 @@ def main(argv=None):
         view,
         vfov,  # -> (H, W, 4) uint8, straight alpha
         light,
-        light_scale=om.AO_LIGHT_SCALE,
-        sky=om.AO_SKY,
+        light_scale=ittyon.AO_LIGHT_SCALE,
+        sky=ittyon.AO_SKY,
         opaque_bg=args.opaque,
         edges=facets if ink else None,
         edge_width=args.edges or 0.11,

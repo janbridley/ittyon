@@ -1,9 +1,9 @@
-"""The gui layer: rendercanvas windows over ovmini's buffers.
+"""The gui layer: rendercanvas windows over ittyon's buffers.
 
-This package sits OUTSIDE the `ovmini` distribution on purpose: the
+This package sits OUTSIDE the `ittyon` distribution on purpose: the
 renderer never imports the gui, and the gui consumes only the public
 renderer API -- buffers in (soup, occ, S), camera controls back out (view
-matrix, fov, light) into om.Raster.draw / om.shadows / om.key_light_dir.
+matrix, fov, light) into ittyon.Raster.draw / ittyon.shadows / ittyon.key_light_dir.
 """
 
 from .camera import AZ0, EL0, WHEEL_RATE, OrbitCamera

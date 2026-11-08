@@ -13,7 +13,7 @@ import sys
 
 import numpy as np
 
-from ovmini import look_at
+from ittyon import look_at
 
 DRAG_RATE = 5.0  # OrbitMode: radians per drag of one full window height,
 # counted in DEVICE pixels like Viewport::windowSize() (the drag deltas

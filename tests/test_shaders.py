@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-import ovmini as om
-from ovmini import ao_gpu, render
+import ittyon
+from ittyon import ao_gpu, render
 
 SHADERS = [("ao.wgsl", ao_gpu), ("raster.wgsl", render)]
 
@@ -19,7 +19,7 @@ def test_shader_file_lints_and_matches_constant(device, name, module):
     # them; this keeps each file non-empty, valid standalone WGSL (wgpu
     # parses and type-checks it -- the "lint"), and identical to the module
     # constant that loads it.
-    path = Path(om.__file__).parent / name
+    path = Path(ittyon.__file__).parent / name
     text = path.read_text(encoding="utf-8")
     assert text, f"{name} is empty"
     device.create_shader_module(code=text)  # raises GPUValidationError

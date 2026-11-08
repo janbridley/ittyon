@@ -5,7 +5,7 @@ import numpy as np
 import rowan
 import pytest
 
-import ovmini as om
+import ittyon
 from conftest import (
     cube_template,
     mc_union,
@@ -39,7 +39,7 @@ def test_matches_numpy_reference(rng, device, tmpl):
     the binary shadow decisions."""
     fac = tmpl(rng)
     pos, quat, _ = random_scene(rng, 10, fac)
-    occ_g, S_g = om.compute(pos, quat, fac, LIGHT, 2.5, device=device)
+    occ_g, S_g = ittyon.compute(pos, quat, fac, LIGHT, 2.5, device=device)
     occ_n, S_n = ref_scene(pos, quat, fac, LIGHT, 2.5)
     acc = np.abs((1 - np.clip(occ_g, 0, 1)) - (1 - np.clip(occ_n, 0, 1))).max()
     assert acc < 1e-4
@@ -50,7 +50,7 @@ def test_matches_numpy_reference(rng, device, tmpl):
 def test_lone_body_has_no_self_occlusion(device):
     """A lone body neither occludes nor shadows itself (the strict front test
     and the j != i skip)."""
-    occ, S = om.compute(
+    occ, S = ittyon.compute(
         np.zeros((1, 3)),
         np.array([[1.0, 0, 0, 0]]),
         cube_template(),
@@ -67,7 +67,7 @@ def test_shadow_geometry_hand_case(device):
     the closed body's boundary face counts as blocked)."""
     fac = cube_template()
     pos = np.array([[0.0, 0, 0], [0.3, 0.3, 2.0]])
-    _, S = om.compute(
+    _, S = ittyon.compute(
         pos,
         np.array([[1.0, 0, 0, 0]] * 2),
         fac,
@@ -89,8 +89,8 @@ def test_larger_cutoff_never_darkens_less(rng, device):
     """occ is monotone in d_cut: more occluders can only occlude more."""
     fac = prism_template(5)
     pos, quat, _ = random_scene(rng, 8, fac)
-    occ2, _ = om.compute(pos, quat, fac, LIGHT, 1.0, device=device)
-    occ8, _ = om.compute(pos, quat, fac, LIGHT, 8.0, device=device)
+    occ2, _ = ittyon.compute(pos, quat, fac, LIGHT, 1.0, device=device)
+    occ8, _ = ittyon.compute(pos, quat, fac, LIGHT, 8.0, device=device)
     assert (occ8 >= occ2 - 1e-6).all()
 
 
@@ -101,7 +101,7 @@ def test_union_bounds_and_over_occlusion(rng, device):
     r = np.random.default_rng(42)  # deterministic dense-cluster scene
     fac = random_template(r, 8)
     pos, quat, _ = random_scene(r, 6, fac)
-    occ_g, _ = om.compute(pos, quat, fac, LIGHT, 6.0, device=device)
+    occ_g, _ = ittyon.compute(pos, quat, fac, LIGHT, 6.0, device=device)
     R = rowan.to_matrix(rowan.normalize(quat))
     terms = ref_pair_terms(pos, quat, fac, 6.0)
     all_pts = np.array(
@@ -130,7 +130,7 @@ def test_sparse_scene_matches_union_mc(rng, device):
     quat = np.array([[1.0, 0, 0, 0], [0.9, 0.1, 0.1, 0.1]])
     quat /= np.linalg.norm(quat, axis=1, keepdims=True)
     pos = np.array([[0.0, 0, 0], [2.6, 0, 0.3]])
-    occ_g, _ = om.compute(pos, quat, fac, LIGHT, 6.0, device=device)
+    occ_g, _ = ittyon.compute(pos, quat, fac, LIGHT, 6.0, device=device)
     R = rowan.to_matrix(rowan.normalize(quat))
     pts = np.array([pos[0] + R[0] @ fac.centroid[k] for k in range(fac.K)])
     nrm = np.array([R[0] @ fac.normal[k] for k in range(fac.K)])
