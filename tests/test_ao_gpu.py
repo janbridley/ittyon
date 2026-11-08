@@ -61,6 +61,51 @@ def test_lone_body_has_no_self_occlusion(device):
     assert (S == 1.0).all()
 
 
+@pytest.mark.parametrize(
+    "tmpl",
+    [
+        lambda r: prism_template(5),
+        lambda r: random_template(r, 9),
+        lambda r: random_template(r, 12),
+    ],
+)
+@pytest.mark.parametrize(
+    "light",
+    [
+        np.array([0.3, -0.2, 0.927]),
+        np.array([0.0, 0.0, 1.0]),  # light || z: degenerate for naive x/y binning
+        np.array([0.0, 1.0, 0.0]),
+    ],
+)
+def test_grid_neighbors_match_brute_loop(rng, device, tmpl, light):
+    """The default grid cell lists are supersets of the pairs the kernel's
+    own culls keep, and every skipped pair multiplies by exactly 1.0, so
+    the shadows are bit-identical to the O(N^2) reference scan and occ
+    carries only the float reorder of the occlusion product (grid
+    candidates arrive in cell order, not ascending j; measured max 1.1e-6
+    on the 13 824-body GSD frame -- 100x inside the 1e-4 validation bar).
+    The j != i self-skip must hold in both candidate loops."""
+    fac = tmpl(rng)
+    pos, quat, tid = random_scene(rng, 12, fac)
+    alpha = np.where(tid == 1, 0.05, 1.0)  # translucent occluders exercise
+    occ_b, S_b = ittyon.compute(  # the alpha-weighted products too
+        pos, quat, fac, light, 2.5, alpha, device=device, neighbors="brute"
+    )
+    occ_g, S_g = ittyon.compute(
+        pos, quat, fac, light, 2.5, alpha, device=device, neighbors="grid"
+    )
+    assert (S_g == S_b).all()
+    assert np.abs(occ_g - occ_b).max() < 1e-5
+    assert (
+        ittyon.shadows(
+            pos, quat, fac, light, 2.5, alpha, device=device, neighbors="grid"
+        )
+        == S_b
+    ).all()
+    with pytest.raises(ValueError):
+        ittyon.compute(pos, quat, fac, light, neighbors="kd-tree")
+
+
 def test_shadow_geometry_hand_case(device):
     """Cube A at the origin, cube B up and to the side, light along +z:
     exactly the facets whose shadow ray hits B are blocked (a ray grazing

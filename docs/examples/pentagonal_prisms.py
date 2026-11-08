@@ -33,6 +33,8 @@ Usage:
     python ... --alpha-b 0.2                             # ghost opacity
     python ... --edges                                   # facet ink, default width
     python ... --edges 0.22                              # ~4 px: bold
+    python ... --view                                    # interactive window
+    python ... --view --no-sidebar                       # ... without the sidebar
 
 Note: `ittyon.compute` scans every (body, facet) pair against every body,
 O(N^2 * K) work -- auditable and exact; the full 13 824-body frame renders
@@ -154,27 +156,8 @@ def camera(pos, radius, width, height):
 
 
 def write_png(path, img):
-    """(H, W, 4) uint8, straight alpha -> PNG (stdlib only, filter 0)."""
-    import struct
-    import zlib
-
-    h, w = img.shape[:2]
-    raw = b"".join(b"\x00" + img[y].tobytes() for y in range(h))
-
-    def chunk(tag, data):
-        return (
-            struct.pack(">I", len(data))
-            + tag
-            + data
-            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-        )
-
-    Path(path).write_bytes(
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
-        + chunk(b"IDAT", zlib.compress(raw, 9))
-        + chunk(b"IEND", b"")
-    )
+    """ittyon's PNG writer: (H, W, 4) uint8, straight alpha (stdlib)."""
+    return ittyon.write_png(path, img)
 
 
 def main(argv=None):
@@ -210,7 +193,12 @@ def main(argv=None):
         "resolution); centered on each boundary, so a silhouette shows W/2",
     )
     p.add_argument(
-        "--view", action="store_true", help="open an interactive window instead"
+        "--view", action="store_true", help="open the interactive window instead"
+    )
+    p.add_argument(
+        "--no-sidebar",
+        action="store_true",
+        help="with --view: the plain view-only window, no tile sidebar",
     )
     args = p.parse_args(argv)
     if not 0.0 < args.alpha_b <= 1.0:
@@ -245,6 +233,16 @@ def main(argv=None):
     if args.view:  # interactive: drag to orbit, scroll to zoom (OVITO)
         from gui import view as gui_view
 
+        print(
+            "interactive window: drag to orbit, scroll to zoom"
+            + (
+                " -- plain window, no sidebar"
+                if args.no_sidebar
+                else "; sidebar: Render types a size and saves a PNG (OS save"
+                " dialog), Opacity slides per particle type (the display"
+                " blends while you drag; exact AO + shadows return on release)"
+            )
+        )
         gui_view(
             pos,
             quat,
@@ -255,6 +253,7 @@ def main(argv=None):
             edges=ink,
             edge_width=args.edges or 0.11,
             title=str(args.data.name),
+            tiles=False if args.no_sidebar else None,
         )
         return 0
 

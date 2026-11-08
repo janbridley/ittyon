@@ -250,19 +250,9 @@ class Raster:
         self._n_verts = len(soup)
         self.n_slots = len(occ)
         self._light_scale, self._sky = light_scale, sky
-        tri_alpha = (
-            np.asarray(soup["a"], np.float64).reshape(-1, 3)[:, 0]
-            if self._n_verts
-            else np.zeros(0)
-        )
-        self._trans = bool((tri_alpha < 1.0 - OPAQUE_EPS).any())
-        self._n_opaque = 3 * int((tri_alpha >= 1.0 - OPAQUE_EPS).sum())
         self._vbuf = _buf(device, soup.tobytes(), wgpu.BufferUsage.VERTEX)
         self._ibuf = None
-        if self._trans:  # stable argsort: every opaque triangle first
-            order = np.argsort(tri_alpha < 1.0 - OPAQUE_EPS, kind="stable")
-            idx = (3 * order[:, None] + np.arange(3)).ravel().astype(np.uint32)
-            self._ibuf = _buf(device, idx.tobytes(), wgpu.BufferUsage.INDEX)
+        self._apply_alphas(soup)  # opacity routing (translucent index buffer)
         self._fbuf = _buf(
             device,
             np.concatenate(
@@ -355,7 +345,53 @@ class Raster:
             self._fbuf, self.n_slots * 4, np.asarray(S, np.float32).tobytes()
         )
 
+    def set_occ(self, occ: ArrayLike) -> None:
+        """Rewrite the occ half of the facet buffer (the alphas changed:
+        occluders weight the occlusion product, so compute had to re-run)."""
+        self.device.queue.write_buffer(
+            self._fbuf, 0, np.asarray(occ, np.float32).tobytes()
+        )
+
+    def set_soup(self, soup: np.ndarray) -> None:
+        """Swap the vertex buffer's contents for `soup` -- same vertex
+        count, e.g. the same scene at new per-type opacities.  Pipelines,
+        attachments and the facet/edge buffers stay; the per-vertex alphas
+        are re-read and the opaque/translucent routing redone, so a body
+        crossing the opaque boundary moves its triangles between the two
+        passes.  The interactive opacity controls' path: no recompile, one
+        buffer rewrite."""
+        if len(soup) != self._n_verts:
+            raise ValueError(
+                f"set_soup needs the raster's own vertex count "
+                f"({self._n_verts}), got {len(soup)}"
+            )
+        self._p = soup["p"]
+        self.device.queue.write_buffer(self._vbuf, 0, soup.tobytes())
+        self._apply_alphas(soup)
+
     # ------------------------------------------------------------- internals
+    def _apply_alphas(self, soup):
+        """(Re)derive the opacity routing from the soup's per-vertex
+        alphas: the opaque/translucent split (a triangle takes its alpha
+        from any vertex -- they are per body) and, when any translucent
+        triangle exists, the stable opaque-first index buffer."""
+        tri_alpha = (
+            np.asarray(soup["a"], np.float64).reshape(-1, 3)[:, 0]
+            if len(soup)
+            else np.zeros(0)
+        )
+        translucent = tri_alpha < 1.0 - OPAQUE_EPS
+        self._trans = bool(translucent.any())
+        self._n_opaque = 3 * int((~translucent).sum())
+        if not self._trans:
+            return
+        order = np.argsort(translucent, kind="stable")  # opaque triangles first
+        idx = (3 * order[:, None] + np.arange(3)).ravel().astype(np.uint32)
+        if self._ibuf is None:  # the first translucent triangle this Raster sees
+            self._ibuf = _buf(self.device, idx.tobytes(), wgpu.BufferUsage.INDEX)
+        else:  # same triangle count as before: rewrite the indices in place
+            self.device.queue.write_buffer(self._ibuf, 0, idx.tobytes())
+
     def _pipe(self, kind, fmt):
         key = (kind, fmt)
         if key not in self._pipes:

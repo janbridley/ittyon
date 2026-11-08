@@ -1,0 +1,170 @@
+"""The gui's scene binding: one scene, every ittyon call the window makes.
+
+`Scene` binds a scene's arrays -- positions, orientations, type indices,
+the template, per-type colors and opacities -- to the calls the
+interactive window and its sidebar tiles make: soup builds (cheap when
+only the per-type opacities change), the AO + shadow dispatches (with the
+one-alpha physics), and offscreen renders.  Tiles never touch raw arrays;
+they call Scene methods and hand the results to the Viewer, which keeps
+them swappable: a tile that only knows callables has no scene baked in.
+
+The opaque geometry soup is built once and cached; `soup()` rewrites only
+the per-vertex alpha column, which is exactly `ittyon.build_soup`'s own
+last step, so the arrays are byte-for-byte the same either way.
+"""
+
+import numpy as np
+
+from ittyon import (
+    AO_CUTOFF_DIAM,
+    AO_LIGHT_SCALE,
+    AO_SKY,
+    build_soup,
+    compute,
+    key_light_dir,
+    render_rgba,
+    shadows,
+)
+
+
+class Scene:
+    """One ittyon scene bound for the interactive window: buffers out
+    (`soup`, `compute`, `shadows`), renders out (`render`), per-type
+    opacity state in (`alphas`, `set_alphas`)."""
+
+    def __init__(
+        self,
+        pos,
+        quat,
+        tindex,
+        facets,
+        colors,
+        alphas=None,
+        *,
+        d_cut_diam=AO_CUTOFF_DIAM,
+        edges=False,
+        edge_width=0.05,
+        device=None,
+    ):
+        """Same scene arguments as `ittyon.build_soup` (`alphas` per type
+        like `colors`; None = all opaque), plus the AO cutoff in template
+        diameters, the facet-ink toggle/width and a wgpu device to reuse
+        (None = the process-wide one, on first use)."""
+        self.pos = np.asarray(pos, np.float64)
+        self.quat = np.asarray(quat, np.float64)
+        self.tindex = np.asarray(tindex, np.int64)
+        self.facets = facets
+        self.colors = list(colors)
+        self.device = device
+        self._d_cut, self._ink = float(d_cut_diam), bool(edges)
+        self.edge_width = float(edge_width)
+        self._opaque = build_soup(
+            self.pos, self.quat, self.tindex, facets, self.colors
+        )  # cached geometry: only the alpha column ever changes
+        self._per_body = len(self._opaque) // len(self.pos)  # 3 * T vertices
+        self.occ = None  # cached occlusion for the current alphas
+        self.set_alphas([1.0] * len(self.colors) if alphas is None else alphas)
+
+    # ------------------------------------------------------------- state out
+    @property
+    def n_types(self) -> int:
+        """Number of particle types (one color, one opacity, each)."""
+        return len(self.colors)
+
+    @property
+    def alphas(self) -> np.ndarray:
+        """Per-type opacities in [0, 1] (indexed like `colors`)."""
+        return self._alphas.copy()
+
+    @property
+    def edge_template(self):
+        """The ink's template argument for `ittyon.Raster`/`render_rgba`:
+        the scene's Facets when the ink is on, None when off."""
+        return self.facets if self._ink else None
+
+    def set_alphas(self, alphas) -> None:
+        """Set the per-type opacities (one entry per type, each in
+        [0, 1]); invalidates the cached occlusion, whose occluder
+        weighting the alphas change (the one-alpha principle)."""
+        alphas = np.asarray(alphas, np.float64)
+        if len(alphas) != self.n_types:
+            raise ValueError(
+                f"alphas needs one entry per type ({self.n_types}), "
+                f"got {len(alphas)}"
+            )
+        if ((alphas < 0.0) | (alphas > 1.0)).any():
+            raise ValueError("alphas must lie in [0, 1]")
+        self._alphas = alphas.astype(np.float64)
+        self.occ = None  # stale until the next compute()
+
+    def _alpha_bodies(self):
+        """Per-body opacities for the dispatches (compute's `alpha`)."""
+        return self._alphas[self.tindex]
+
+    # ------------------------------------------------------- buffers and AO
+    def soup(self) -> np.ndarray:
+        """The flat-shaded soup at the CURRENT per-type alphas: the cached
+        opaque geometry with the alpha column rewritten (build_soup's own
+        last step, value for value)."""
+        soup = self._opaque.copy()
+        soup["a"] = np.repeat(self._alphas[self.tindex], self._per_body)
+        return soup
+
+    def compute(self, light):
+        """(occ, S) for every facet centroid at the current alphas
+        (ittyon.compute: exact AO + shadows, one-alpha physics), caching
+        the light-independent occ for `render`."""
+        self.occ, S = compute(
+            self.pos,
+            self.quat,
+            self.facets,
+            light,
+            self._d_cut,
+            self._alpha_bodies(),
+            self.device,
+        )
+        return self.occ, S
+
+    def shadows(self, light):
+        """Shadow transmittance only, at the current alphas
+        (ittyon.shadows -- the Viewer's shadow-refresh callback)."""
+        return shadows(
+            self.pos,
+            self.quat,
+            self.facets,
+            light,
+            self._d_cut,
+            self._alpha_bodies(),
+            self.device,
+        )
+
+    # -------------------------------------------------------------- renders
+    def render(self, view, vfov, width, height, opaque_bg=True) -> np.ndarray:
+        """Offscreen (H, W, 4) uint8 at the CURRENT alphas, straight alpha
+        -- `ittyon.render_rgba`'s exact path, at the camera (view, vfov)
+        given (the render tile passes the Viewer's).  `vfov` stays the
+        vertical half-extent, so a size with a different aspect shows
+        more or less of the scene sideways, exactly as OVITO renders.
+
+        Shadows are dispatched fresh for `view`'s camera-locked key light
+        (the exact values the settled window shows), and occ comes from
+        the cache (computed with the buffers, or on demand here).  A fresh
+        Raster runs the draw: no pipeline sharing with the live window."""
+        light = key_light_dir(view)
+        occ = self.occ if self.occ is not None else self.compute(light)[0]
+        return render_rgba(
+            self.soup(),
+            occ,
+            self.shadows(light),
+            int(width),
+            int(height),
+            view,
+            vfov,
+            light,
+            light_scale=AO_LIGHT_SCALE,
+            sky=AO_SKY,
+            opaque_bg=opaque_bg,
+            edges=self.edge_template,
+            edge_width=self.edge_width,
+            device=self.device,
+        )

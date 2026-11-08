@@ -7,11 +7,17 @@ ittyon.Raster.draw, and when the camera-locked key light turns it hands the
 new light to the `shadows(light) -> S` callback (bind ittyon.shadows to your
 scene) for a shadow-buffer refresh.  No scene descriptors live here;
 nothing in the renderer imports this package.
+
+`MainWindow` composes the front end: the canvas (a rendercanvas
+RenderWidget) on the left, the tile sidebar (gui.sidebar.Sidebar) on the
+right, one wx frame around both.  `view()` is the one-liner that binds a
+scene (gui.scene.Scene) and opens it.
 """
 
 import time
 
 import numpy as np
+import wx
 
 from ittyon import (
     AO_CUTOFF_DIAM,
@@ -19,22 +25,42 @@ from ittyon import (
     AO_SKY,
     BG,
     Raster,
-    build_soup,
-    compute,
     fit_vfov,
     get_device,
     key_light_dir,
-    shadows,
 )
 
 from .camera import AZ0, EL0, OrbitCamera
+from .scene import Scene
+from .sidebar import Sidebar
+from .tiles import OpacityTile, RenderTile
 
 SETTLE = 0.15  # s without navigation before shadows are refreshed
+
+# The process-wide wx application.  wxPhoenix does NOT keep the Python
+# App object alive: dropping the last reference garbage-collects it (the
+# C++ wxTheApp with it), and the next wx.Timer or guarded call raises
+# "The wx.App object must be created first!" -- rendercanvas' own WxLoop
+# stores its app for the same reason.  MainWindow creates the app through
+# this helper so the reference survives the window.
+_APP = None
+
+
+def ensure_app():
+    """The process-wide wx.App, created on first use (None never returned)."""
+    global _APP
+    if _APP is None and wx.App.GetInstance() is None:
+        _APP = wx.App()
+        wx.App.SetInstance(_APP)
+    elif _APP is None:  # someone else's app (an embedding host): use it
+        _APP = wx.App.GetInstance()
+    return _APP
 # What happens to the shadows while the camera moves (the AO never changes:
 # it does not depend on the light, so it is computed once and always exact;
 # the camera-locked key light is what turns).
 #   "live":   re-run the shadows-only dispatch in every moving frame
-#             (~40 ms at 13 824 bodies, a few ms for typical scenes) --
+#             (~9 ms at 13 824 bodies with the grid cell lists, a few ms
+#             for typical scenes) --
 #             every frame is byte-identical to render_rgba, nothing pops.
 #   "freeze": rasterize the settled shadows while moving, pop the refresh
 #             in once navigation settles (196 fps at 13 824 bodies).
@@ -102,7 +128,7 @@ class Viewer:
         # frame with the canvas' ACTUAL size (the backend may clamp the
         # requested one to the screen)
         cw, ch = canvas.get_logical_size()
-        self.cam.vfov = self._frame(corners, cw / ch)
+        self.cam.vfov = self._frame(corners, cw / ch if ch else 1.0)
         canvas.add_event_handler(
             self._handle, "pointer_down", "pointer_move", "pointer_up", "wheel"
         )
@@ -144,6 +170,26 @@ class Viewer:
             edge_width=self._edges[1],
         )
 
+    @property
+    def light(self):
+        """The camera-locked key light at the current camera (what _draw
+        shades with; OVITO's headlight turns with the view)."""
+        return key_light_dir(self.cam.view())
+
+    def set_buffers(self, soup=None, occ=None, S=None):
+        """Swap scene buffers in place: no new Raster, no pipeline or
+        attachment churn -- the sidebar tiles' live-update path.  `soup`
+        must hold the same vertex count (per-type opacity edits do),
+        `occ`/`S` the matching shading arrays; any argument may be None to
+        keep the current one.  The next frame draws the new buffers."""
+        if soup is not None:
+            self.raster.set_soup(soup)
+        if occ is not None:
+            self.raster.set_occ(occ)
+        if S is not None:
+            self.raster.set_shadows(S)
+        self.canvas.request_draw()
+
     def _handle(self, ev):
         kind = ev["event_type"]
         if kind == "pointer_down" and ev["button"] == 1:
@@ -169,35 +215,164 @@ class Viewer:
         self.canvas.request_draw()
 
 
-def view(pos, quat, tindex, facets, colors, alphas=None, edges=None, **kwargs):
+class MainWindow(wx.Frame):
+    """The full interactive window: the render canvas on the left, the
+    tile sidebar on the right -- two separate windows in one frame, so
+    the canvas keeps its own event surface (orbit/zoom) and the sidebar
+    its own widgets, and neither sees the other's input.
+
+    `scene` (gui.scene.Scene) supplies the buffers and dispatches;
+    `tiles` picks the sidebar's content: None installs the standard set
+    (RenderTile + OpacityTile, wired to the scene), a list of Tile
+    objects is mounted as given, an empty list leaves the sidebar empty.
+    Extra keyword arguments go to the Viewer (az, el, max_fps, sky, ...).
+    Public and ready for custom tiles: `viewer`, `scene`, `sidebar`,
+    `canvas`."""
+
+    def __init__(
+        self,
+        scene,
+        tiles=None,
+        *,
+        title="ittyon",
+        size=(1180, 720),
+        sidebar_width=280,
+        **viewer_kwargs,
+    ):
+        ensure_app()  # a frame needs an application that STAYS referenced
+        super().__init__(None, title=title, size=size)
+        self.scene = scene
+        self.sidebar = Sidebar(self, width=sidebar_width)
+        from rendercanvas.wx import RenderWidget  # the embeddable canvas
+
+        self.canvas = RenderWidget(
+            self,
+            size=(size[0] - sidebar_width, size[1]),
+            max_fps=viewer_kwargs.get("max_fps", 60.0),
+        )
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(self.canvas, 1, wx.EXPAND)
+        row.Add(self.sidebar, 0, wx.EXPAND)
+        self.SetSizer(row)
+        self.Show()  # real widget sizes before the Viewer frames the scene
+        az, el = viewer_kwargs.get("az", AZ0), viewer_kwargs.get("el", EL0)
+        occ, S = scene.compute(key_light_dir(OrbitCamera(1.0, 1.0, az, el).view()))
+        # the scene's ink defaults, overridable like any Viewer keyword
+        viewer_kwargs.setdefault("edges", scene.edge_template)
+        viewer_kwargs.setdefault("edge_width", scene.edge_width)
+        self.viewer = Viewer(
+            scene.soup(),
+            occ,
+            S,
+            shadows=scene.shadows,
+            canvas=self.canvas,
+            **viewer_kwargs,
+        )
+        self._install(tiles)
+        self.Bind(wx.EVT_CLOSE, self._on_close)
+
+    def run(self):
+        """Run the event loop until the window is closed."""
+        from rendercanvas.wx import loop
+
+        loop.run()
+
+    # ------------------------------------------------------------- the tiles
+    def _install(self, tiles):
+        """Mount the requested tile set (None -> the standard set)."""
+        if tiles is None:
+            tiles = self.default_tiles()
+        for tile in tiles:
+            self.sidebar.add(tile)
+
+    def default_tiles(self):
+        """The standard sidebar, wired to this window's scene and viewer:
+        the render controls on top, the per-type opacity sliders below."""
+        return [
+            RenderTile(
+                lambda w, h: self.scene.render(
+                    self.viewer.cam.view(), self.viewer.cam.vfov, w, h
+                ),
+                title="Render",
+            ),
+            OpacityTile(
+                self.scene.alphas,
+                on_change=self._set_alphas,
+                colors=self.scene.colors,
+                title="Opacity",
+            ),
+        ]
+
+    def _set_alphas(self, alphas, settled):
+        """The OpacityTile's callback.  Transient ticks rewrite only the
+        soup's display alphas (one buffer upload); a settled gesture
+        re-runs the dispatch so the one-alpha physics -- translucent
+        occluders weighting the AO product, translucent blockers
+        transmitting 1-alpha of the shadow light -- matches the display
+        again.  The transient is the same deal as the window's frozen
+        shadows while orbiting: exact at settle."""
+        self.scene.set_alphas(alphas)
+        if not settled:
+            self.viewer.set_buffers(soup=self.scene.soup())
+        else:
+            occ, S = self.scene.compute(self.viewer.light)
+            self.viewer.set_buffers(self.scene.soup(), occ, S)
+
+    def _on_close(self, event):
+        try:  # stop the canvas' draws before the frame goes
+            self.canvas.close()
+        except RuntimeError:  # the widget is already gone
+            pass
+        event.Skip()
+
+
+def view(
+    pos,
+    quat,
+    tindex,
+    facets,
+    colors,
+    alphas=None,
+    edges=None,
+    tiles=None,
+    **kwargs,
+):
     """Open the interactive orthographic window (rendercanvas "wx" backend)
     and run its loop until the window is closed.
 
-    Same scene arguments as ittyon.build_soup (plus Viewer keyword arguments);
-    `edges=True` turns on the facet-boundary ink for this template at
-    `edge_width` scene units: builds the buffers, computes the AO once,
-    wires ittyon.shadows as the shadow-refresh callback for this scene
-    (per-body alphas feed the one-alpha physics), opens the window."""
+    Same scene arguments as ittyon.build_soup (plus Viewer keyword
+    arguments).  The window is the render canvas with the tile sidebar on
+    its right (gui.Sidebar): `tiles=None` (default) installs the standard
+    set -- RenderTile (resolution boxes + a render-to-PNG button with an
+    OS save dialog) and OpacityTile (one opacity slider per particle
+    type) -- a list of gui.Tile objects is mounted as given (tiles that
+    need the viewer want their own MainWindow), and `tiles=False` opens
+    the plain view-only window, no sidebar.  `edges=True` turns on the
+    facet-boundary ink for this template at `edge_width` scene units."""
     from rendercanvas.wx import loop
 
-    az = kwargs.pop("az", AZ0)
-    el = kwargs.pop("el", EL0)
     device = kwargs.pop("device", None)
     d_cut_diam = kwargs.pop("d_cut_diam", AO_CUTOFF_DIAM)
-    alpha_b = None if alphas is None else np.asarray(alphas, float)[tindex]
-    soup = build_soup(pos, quat, tindex, facets, colors, alphas)
-    cam = OrbitCamera(1.0, 1.0, az, el)  # orientation only: for the light
-    occ, S = compute(
-        pos, quat, facets, key_light_dir(cam.view()), d_cut_diam, alpha_b, device
+    scene = Scene(
+        pos,
+        quat,
+        tindex,
+        facets,
+        colors,
+        alphas,
+        d_cut_diam=d_cut_diam,
+        edges=bool(edges),
+        edge_width=kwargs.get("edge_width", 0.05),
+        device=device,
     )
-    Viewer(
-        soup,
-        occ,
-        S,
-        shadows=lambda light: shadows(
-            pos, quat, facets, light, d_cut_diam, alpha_b, device
-        ),
-        edges=facets if edges else None,
-        **kwargs,
-    )
+    if tiles is False:  # the plain view-only window
+        cam = OrbitCamera(
+            1.0, 1.0, kwargs.get("az", AZ0), kwargs.get("el", EL0)
+        )  # orientation only: for the light
+        occ, S = scene.compute(key_light_dir(cam.view()))
+        kwargs.setdefault("edges", scene.edge_template)  # the ink defaults,
+        kwargs.setdefault("edge_width", scene.edge_width)  # overridable
+        Viewer(scene.soup(), occ, S, shadows=scene.shadows, **kwargs)
+    else:
+        MainWindow(scene, tiles=tiles, **kwargs)
     loop.run()

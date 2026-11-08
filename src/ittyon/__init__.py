@@ -9,6 +9,7 @@ from .geometry import (
     facet_corner_uv,
     facet_edge_table,
 )
+from .png import write_png
 from .render import (
     AO_CUTOFF_DIAM,
     AO_LIGHT_SCALE,

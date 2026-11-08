@@ -4,10 +4,20 @@ This package sits OUTSIDE the `ittyon` distribution on purpose: the
 renderer never imports the gui, and the gui consumes only the public
 renderer API -- buffers in (soup, occ, S), camera controls back out (view
 matrix, fov, light) into ittyon.Raster.draw / ittyon.shadows / ittyon.key_light_dir.
+
+`view(...)` opens the full window: the render canvas with the tile
+sidebar on its right.  The pieces under it, for embedding and custom
+sidebars: `Viewer` (buffers in, camera controls out, drives any
+RenderCanvas), `MainWindow` (canvas + `Sidebar` in one wx frame),
+`Scene` (a scene bound to every ittyon call the window makes), and the
+swappable tiles themselves -- subclass `Tile` to add your own panel.
 """
 
 from .camera import AZ0, EL0, WHEEL_RATE, OrbitCamera
-from .window import MODE, SETTLE, Viewer, view
+from .scene import Scene
+from .sidebar import Sidebar
+from .tiles import OpacityTile, RenderTile, TextTile, Tile
+from .window import MODE, SETTLE, MainWindow, Viewer, ensure_app, view
 
 __all__ = [
     "AZ0",
@@ -15,7 +25,15 @@ __all__ = [
     "MODE",
     "SETTLE",
     "WHEEL_RATE",
+    "MainWindow",
+    "OpacityTile",
     "OrbitCamera",
+    "RenderTile",
+    "Scene",
+    "Sidebar",
+    "TextTile",
+    "Tile",
     "Viewer",
+    "ensure_app",
     "view",
 ]

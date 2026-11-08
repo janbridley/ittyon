@@ -83,6 +83,26 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
   body crosses `p + tL` for `t > 0`, decided by the exact slab test against the body's
   facet planes (touching contacts skipped by ε). Self-shadowing never applies to convex
   bodies.
+- **Neighbor scan** (`ao.wgsl` `P.mode`). The candidate pairs come by default from
+  uniform-grid cell lists built in NumPy (`ao_gpu._cell_lists`: one `argsort` +
+  `bincount` per grid — ~3 ms and ~1 MB at 13 824 bodies — uploaded as CSR starts +
+  sorted ids). The AO half bins body centers in 3D (`cell = d_cut/2`, a box-culled 7³
+  block); the shadow half bins them in the plane ⊥ light (`cell = r_b/2`): the light is
+  *directional*, so every ray is a parallel line and the candidate set is the column of
+  bodies over a disk of radius `r_b` — unbounded forward, which the 2D projected grid
+  captures exactly for any light direction. The lists are *supersets* of the pairs the
+  kernel's own culls keep (query radius padded by 0.1 % for f32 cell jitter), and a
+  skipped pair multiplies both products by exactly 1.0, so the grid reproduces the plain
+  `O(N²)` loop (`neighbors="brute"`, kept as the auditable reference) — `S` bit for bit,
+  `occ` within the float reorder of the product (grid candidates arrive in cell order,
+  not ascending `j`; measured max 1.1e-6, 100× inside the validation bar). Measured on
+  the 13 824-body frame (Apple M1 Pro, wgpu 0.33): `compute` 289 → 222 ms, `shadows` 53
+  → 9.2 ms; with `d_cut = 0` (every pair culled) the bare scan is 142 → 6.5 ms, so about
+  half of `compute` is the per-occluder Lambert/slab math of the ~229 occluders inside
+  `d_cut` — work no neighbor structure can remove, making 2× its hard ceiling. Below ~4
+  k bodies both scans sit on the same 1.3–1.5 ms launch/readback floor. CPU-built freud
+  CSR lists (273–909 ms, 20–97 MB at the same N) were benchmarked and rejected: the list
+  build alone exceeds the entire GPU baseline. Reproduce with `bench/ao_neighbors.py`.
 - **Discretization**. One (occ, S) pair per facet centroid: the template hull's
   triangles are merged into coplanar convex facets (the pentagonal prism's 16 hull
   triangles → 7 facets), and every soup vertex carries its facet slot so the raster
@@ -103,6 +123,7 @@ view = ittyon.look_at(center, center + view_dir, (0, 0, 1))  # ortho camera:
 light = ittyon.key_light_dir(view)  # OVITO's default headlight
 occ, S = ittyon.compute(pos, quat, fac, light)  # exact AO + shadows (GPU)
 #                    alpha=per_body_opacity  <- one-alpha physics (optional)
+#                    neighbors="brute"  <- the O(N²) reference scan (grid default)
 
 vfov = ittyon.fit_vfov(box_w, box_h, height / width)  # zoomToBox's ortho rule
 #       (the vertical half-extent that frames view-space box extents, 0.55 margin)
@@ -140,8 +161,8 @@ loaded verbatim at import: `src/ittyon/ao.wgsl` (the AO + shadow compute pass) a
 
 The gui lives in [`gui/`](gui) — a separate package with no role in the `ittyon`
 distribution, consuming only the public renderer API: **buffers in** (`soup`, `occ`,
-`S`), **camera controls back out** (view matrix, fov, light, into `ittyon.Raster.draw` and
-the shadow refresh). The one-liner:
+`S`), **camera controls back out** (view matrix, fov, light, into `ittyon.Raster.draw`
+and the shadow refresh). The one-liner:
 
 ```python
 from gui import view
@@ -157,16 +178,65 @@ rotation units; note macOS "natural scrolling" may flip the zoom direction vs OV
 see `gui/camera.py`). The scene is assumed centered at the origin, so there is no
 panning: zooming changes the orthographic `Viewport.fov` in world units. AO is computed
 once (it does not depend on the light); shadows follow OVITO's camera-locked key light
-and are refreshed by a shadows-only dispatch (`ittyon.shadows`) once a navigation gesture
-settles — ~40 ms on the full 13 824-body frame, while raster frames take ~4 ms. How the
-moving-frame shadows behave is the `MODE` constant at the top of `gui/window.py` (a code
-choice, not a UI control): **"live"** re-runs the shadows-only dispatch in every moving
-frame — each frame is then byte-identical to `render_rgba` and nothing pops at all —
-while **"freeze"** rasterizes the settled shadows during motion (196 fps at 13 824
-bodies) and pops the refresh in at settle. For embedding, `gui.Viewer` takes the buffers
-directly (`soup`, `occ`, `S`, plus a `shadows(light) -> S` callback bound to your scene)
-and drives any RenderCanvas (the tests drive one offscreen); `gui.OrbitCamera` is the
-pure camera math.
+and are refreshed by a shadows-only dispatch (`ittyon.shadows`) once a navigation
+gesture settles — ~9 ms on the full 13 824-body frame (grid cell lists; was ~53 ms with
+the plain O(N²) scan), while raster frames take ~4 ms. How the moving-frame shadows
+behave is the `MODE` constant at the top of `gui/window.py` (a code choice, not a UI
+control): **"live"** re-runs the shadows-only dispatch in every moving frame — each
+frame is then byte-identical to `render_rgba` and nothing pops at all — while
+**"freeze"** rasterizes the settled shadows during motion (196 fps at 13 824 bodies) and
+pops the refresh in at settle. For embedding, `gui.Viewer` takes the buffers directly
+(`soup`, `occ`, `S`, plus a `shadows(light) -> S` callback bound to your scene) and
+drives any RenderCanvas (the tests drive one offscreen); `gui.OrbitCamera` is the pure
+camera math.
+
+### The sidebar: swappable tiles
+
+`view` opens the full window — the render canvas on the left and a tile sidebar on the
+right, two separate windows in one wx frame (`gui.MainWindow`), so the canvas keeps its
+own event surface (orbit/zoom) and the sidebar its own widgets. The sidebar
+(`gui.Sidebar`) is a scrolling stack of *tiles*: one `gui.Tile` subclass per panel,
+swappable at runtime — `add`, `insert`, `remove`, `replace`, `move`, `clear` — where a
+tile can hold widgets, text, or anything else wx can show:
+
+```python
+from gui import MainWindow, OpacityTile, RenderTile, Scene, TextTile, Tile, view
+import wx
+
+view(pos, quat, typeid, fac, colors, tiles=False)  # plain view-only window
+view(pos, quat, typeid, fac, colors)  # canvas + standard sidebar
+
+scene = Scene(pos, quat, typeid, fac, colors, alphas)  # the window's scene binding
+win = MainWindow(scene, tiles=[TextTile("drag orbits; the wheel zooms")])
+win.sidebar.add(OpacityTile(scene.alphas, on_change=my_handler, colors=colors))
+win.run()
+
+
+class HelloTile(Tile):  # the extension point
+    def build(self, parent):  # create widgets, return one
+        self.window = wx.StaticText(parent, label="hello")
+        return self.window
+
+
+win.sidebar.replace(win.sidebar.tiles[0], HelloTile())  # swap in place
+```
+
+The standard set (mounted by default, wired to the window's `scene` and `viewer`):
+
+- **`RenderTile`** — two text boxes for the resolution and a *Render PNG…* button that
+  renders through `scene.render` at the **current camera** (`render_rgba`'s exact path,
+  fresh shadows for the view's key light) and saves it where an OS save dialog says
+  (`ittyon.write_png`, stdlib; a cancelled dialog cancels the render; the outcome is
+  reported inside the tile). `fov` stays the vertical half-extent, so a render whose
+  aspect differs from the window shows more or less sideways, as OVITO renders.
+- **`OpacityTile`** — one slider per particle type (a color swatch each), the per-type
+  `alphas` of `build_soup`/`compute`. While a slider drags, only the soup's display
+  alphas are re-uploaded (`Raster.set_soup`: one buffer write, no pipeline churn); when
+  the gesture settles, the AO + shadow dispatch re-runs so the one-alpha physics —
+  translucent occluders weighting the occlusion product, translucent blockers
+  transmitting `1 − alpha` of the shadow light — matches the display again. The
+  transient is the same deal as the window's frozen shadows while orbiting: exact at
+  settle.
 
 ## Validation (`.venv/bin/python -m pytest`)
 
@@ -174,6 +244,10 @@ pure camera math.
   (below/above/straddling/oblique placements) and the all-faces signed-PSA identity: all
   within 4σ of cosine-weighted sampling, plus the far-field and whole-horizon limits.
 - **Against brute force**: the shadow slab test vs Möller–Trumbore over every hull tri
+- **Against the O(N²) scan**: the default grid cell lists reproduce the plain loop's
+  shadows bit for bit and its occlusion within the float-reorder residue (< 2e-7 on the
+  test scenes, 1.1e-6 on the full GSD frame), across templates, per-type alphas and
+  light directions including light ∥ z (`bench/ao_neighbors.py` re-measures it).
 - **Against an independent NumPy reference**: the float64 port of the same math in
   `tests/conftest.py`; the GPU agrees on accessibility to < 1e-4 (8-bit output resolves
   ~4e-3) and on every shadow decision.
