@@ -150,10 +150,16 @@ see `gui/camera.py`). The scene is assumed centered at the origin, so there is n
 panning: zooming changes the orthographic `Viewport.fov` in world units. AO is computed
 once (it does not depend on the light); shadows follow OVITO's camera-locked key light
 and are refreshed by a shadows-only dispatch (`om.shadows`) once a navigation gesture
-settles — ~40 ms on the full 13 824-body frame, while raster frames take ~4 ms. For
-embedding, `gui.Viewer` takes the buffers directly (`soup`, `occ`, `S`, plus a
-`shadows(light) -> S` callback bound to your scene) and drives any RenderCanvas (the
-tests drive one offscreen); `gui.OrbitCamera` is the pure camera math.
+settles — ~40 ms on the full 13 824-body frame, while raster frames take ~4 ms.
+How the moving-frame shadows behave is the `MODE` constant at the top of
+`gui/window.py` (a code choice, not a UI control): **"live"** re-runs the
+shadows-only dispatch in every moving frame — each frame is then byte-identical to
+`render_rgba` and nothing pops at all — while **"freeze"** rasterizes the settled
+shadows during motion (196 fps at 13 824 bodies) and pops the refresh in at settle.
+For embedding, `gui.Viewer`
+takes the buffers directly (`soup`, `occ`, `S`, plus a `shadows(light) -> S`
+callback bound to your scene) and drives any RenderCanvas (the tests drive one
+offscreen); `gui.OrbitCamera` is the pure camera math.
 
 ## Validation (`.venv/bin/python -m pytest`)
 

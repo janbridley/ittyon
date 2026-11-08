@@ -116,10 +116,12 @@ def test_shadows_only_dispatch(rng, device):
     assert occ.shape == S.shape == (len(pos) * fac.K,)
 
 
-def test_viewer_offscreen_end_to_end(rng, device):
-    """The whole window path on an offscreen canvas: events in, frames out,
-    every interior pixel byte-identical to render_rgba with the same
+def test_viewer_offscreen_end_to_end(rng, device, monkeypatch):
+    """The whole window path on an offscreen canvas, under the "freeze"
+    shadow policy (the "live" policy has its own test): events in, frames
+    out, every interior pixel byte-identical to render_rgba with the same
     camera, and shadows refreshed once navigation settles."""
+    monkeypatch.setattr("gui.window.MODE", "freeze")
     rendercanvas = pytest.importorskip("rendercanvas.offscreen")
     fac = prism_template(5)
     pos, quat, tid = random_scene(rng, 8, fac)
@@ -149,8 +151,7 @@ def test_viewer_offscreen_end_to_end(rng, device):
 
     light = om.key_light_dir(v.cam.view())
     occ, S = om.compute(pos, quat, fac, light, device=device)
-    initial = om.key_light_dir(OrbitCamera(v.cam.vfov, v.cam.dist, AZ0, EL0).view())
-    assert (om.shadows(pos, quat, fac, initial, device=device) != S).any()  # the
+    assert (om.shadows(pos, quat, fac, light0, device=device) != S).any()  # the
     # gesture turned the camera-locked light enough to move shadows
     soup = om.build_soup(pos, quat, tid, fac, colors)
     want = om.render_rgba(
@@ -174,7 +175,7 @@ def test_viewer_offscreen_end_to_end(rng, device):
 
     pre, m = frame()  # navigation just happened: shadows still face the
     assert (pre[m] != want[m]).any()  # old camera-locked light direction
-    v._nav_time = 0.0  # let the next draw refresh shadows
+    v._nav_time = 0.0  # settled: let the next draw refresh shadows
     got, m = frame()
     assert v._stale is False  # the refresh happened during the draw
     assert m.mean() > 0.05
@@ -187,3 +188,74 @@ def test_wx_backend_importable():
     wxrc = pytest.importorskip("rendercanvas.wx")
     assert callable(view)
     assert hasattr(wxrc, "RenderCanvas") and hasattr(wxrc, "loop")
+
+
+def test_live_shadows_mode_offscreen(rng, device):
+    """MODE == "live": exact AO (light-independent, computed once) plus
+    exact shadows refreshed every moving frame -- so a frame taken MID-DRAG
+    is byte-identical to render_rgba at that camera, and nothing pops at
+    settle."""
+    rendercanvas = pytest.importorskip("rendercanvas.offscreen")
+
+    fac = prism_template(5)
+    pos, quat, tid = random_scene(rng, 8, fac)
+    colors = [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
+    soup = om.build_soup(pos, quat, tid, fac, colors)
+    light0 = om.key_light_dir(OrbitCamera(1.0, 1.0, AZ0, EL0).view())
+    occ, S0 = om.compute(pos, quat, fac, light0, device=device)
+    assert (S0 == 0).any()  # shadows active in this scene
+    canvas = rendercanvas.OffscreenRenderCanvas(size=(256, 256))
+    v = Viewer(
+        soup,
+        occ,
+        S0,
+        shadows=lambda light: om.shadows(pos, quat, fac, light, device=device),
+        canvas=canvas,
+        device=device,
+    )
+    # navigate: the drag turns the camera-locked light
+    canvas.submit_event(
+        {
+            "event_type": "pointer_down",
+            "x": 128,
+            "y": 128,
+            "button": 1,
+            "buttons": (1,),
+            "modifiers": (),
+        }
+    )
+    canvas.submit_event(
+        {
+            "event_type": "pointer_move",
+            "x": 150,
+            "y": 146,
+            "button": 1,
+            "buttons": (1,),
+            "modifiers": (),
+        }
+    )
+    canvas._process_events()
+    light = om.key_light_dir(v.cam.view())
+    assert (light != light0).any()  # the light actually turned
+
+    # reference: the exact pass AT THE DRAGGED CAMERA with fresh shadows
+    want = om.render_rgba(
+        soup,
+        occ,
+        om.shadows(pos, quat, fac, light, device=device),
+        256,
+        256,
+        v.cam.view(),
+        v.cam.vfov,
+        light,
+        om.AO_LIGHT_SCALE,
+        om.AO_SKY,
+        opaque_bg=True,
+        device=device,
+    )
+    mid_drag = canvas.draw()  # shadows refresh inside this frame
+    assert (mid_drag == want).all()  # exact, mid-motion: no approximation
+
+    v._nav_time = 0.0  # settled
+    settled = canvas.draw()  # nothing left to pop
+    assert (settled == want).all()

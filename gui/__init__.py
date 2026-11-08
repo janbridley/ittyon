@@ -7,6 +7,15 @@ matrix, fov, light) into om.Raster.draw / om.shadows / om.key_light_dir.
 """
 
 from .camera import AZ0, EL0, WHEEL_RATE, OrbitCamera
-from .window import SETTLE, Viewer, view
+from .window import MODE, SETTLE, Viewer, view
 
-__all__ = ["AZ0", "EL0", "SETTLE", "WHEEL_RATE", "OrbitCamera", "Viewer", "view"]
+__all__ = [
+    "AZ0",
+    "EL0",
+    "MODE",
+    "SETTLE",
+    "WHEEL_RATE",
+    "OrbitCamera",
+    "Viewer",
+    "view",
+]

@@ -3,10 +3,10 @@
 `Viewer` takes the scene's buffers -- `soup` (om.build_soup), `occ`/`S`
 (flat om.compute arrays) -- and passes the UI controls back into the
 renderer's calls: every frame hands the current (view, vfov, light) to
-om.Raster.draw, and once navigation settles it hands the turned light to
-the `shadows(light) -> S` callback (bind om.shadows to your scene) for a
-shadow-buffer refresh.  No scene descriptors live here; nothing in the
-renderer imports this package.
+om.Raster.draw, and when the camera-locked key light turns it hands the
+new light to the `shadows(light) -> S` callback (bind om.shadows to your
+scene) for a shadow-buffer refresh.  No scene descriptors live here;
+nothing in the renderer imports this package.
 """
 
 import time
@@ -29,6 +29,15 @@ from ovmini import (
 from .camera import AZ0, EL0, OrbitCamera
 
 SETTLE = 0.15  # s without navigation before shadows are refreshed
+# What happens to the shadows while the camera moves (the AO never changes:
+# it does not depend on the light, so it is computed once and always exact;
+# the camera-locked key light is what turns).
+#   "live":   re-run the shadows-only dispatch in every moving frame
+#             (~40 ms at 13 824 bodies, a few ms for typical scenes) --
+#             every frame is byte-identical to render_rgba, nothing pops.
+#   "freeze": rasterize the settled shadows while moving, pop the refresh
+#             in once navigation settles (196 fps at 13 824 bodies).
+MODE = "live"
 
 
 class Viewer:
@@ -47,7 +56,6 @@ class Viewer:
         title="ovmini",
         size=(900, 700),
         max_fps=60.0,
-        format=None,
         az=AZ0,
         el=EL0,
         light_scale=AO_LIGHT_SCALE,
@@ -85,7 +93,7 @@ class Viewer:
         # tachyon quantizes display values directly (no gamma), so never
         # let an srgb surface format re-encode the shader's output
         preferred = self._ctx.get_preferred_format(device.adapter)
-        self._fmt = format or preferred.removesuffix("-srgb")
+        self._fmt = preferred.removesuffix("-srgb")
         self._ctx.configure(device=device, format=self._fmt)
         # frame with the canvas' ACTUAL size (the backend may clamp the
         # requested one to the screen)
@@ -107,12 +115,15 @@ class Viewer:
         return (w * (1.0 / aspect) if 1.0 / aspect > h / w else h) * 0.55
 
     def _draw(self):
-        if self._stale:  # refresh shadows once navigation settles
-            if time.perf_counter() - self._nav_time > SETTLE:
-                self.raster.set_shadows(self._shadows(key_light_dir(self.cam.view())))
-                self._stale = False
-            else:
-                self.canvas.request_draw()  # poll again next frame
+        moving = time.perf_counter() - self._nav_time <= SETTLE
+        light = key_light_dir(self.cam.view())
+        if self._shadows is not None and (
+            (MODE == "live" and moving) or (self._stale and not moving)
+        ):
+            self.raster.set_shadows(self._shadows(light))
+            self._stale = False
+        elif self._stale:  # "freeze", still moving: poll again next frame
+            self.canvas.request_draw()
         w, h = self.canvas.get_physical_size()
         tex = self._ctx.get_current_texture()
         self.raster.draw(
@@ -121,7 +132,7 @@ class Viewer:
             h,
             self.cam.view(),
             self.cam.vfov,
-            key_light_dir(self.cam.view()),
+            light,
             format=self._fmt,
             clear=(*BG, 1.0),
         )
@@ -144,10 +155,10 @@ class Viewer:
             self._navigated()
 
     def _navigated(self):
-        if self._shadows is None:  # static shadows: nothing to refresh
-            return
-        self._stale = True
+        # static shadows (shadows=None) never need a refresh, but the view
+        # itself always does
         self._nav_time = time.perf_counter()
+        self._stale = self._shadows is not None
         self.canvas.request_draw()
 
 
