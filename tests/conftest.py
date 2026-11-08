@@ -5,6 +5,7 @@ engine.  Everything here is test-only; production code never imports it."""
 import math
 
 import numpy as np
+import rowan
 import pytest
 
 import ovmini as om
@@ -83,7 +84,7 @@ def mc_union(pos, quat, fac, points, normals, rays, rng, owner=None):
     (flat facet index per point) excludes the shaded body itself: a convex
     body never self-occludes, and the slab test from a point ON its own
     facet plane misclassifies ulp-grazing rays as entering."""
-    R = om.quat_to_matrix(quat)
+    R = rowan.to_matrix(rowan.normalize(quat))
     out = np.zeros(len(points))
     for q, (p, n) in enumerate(zip(points, normals)):
         d = cosine_hemisphere(n, rays, rng)
@@ -157,7 +158,7 @@ def body_occ(p_loc, n_loc, fac):
 
 def ref_pair_terms(pos, quat, fac, d_cut_diam=3.0):
     """Per-facet lists of per-occluder occ_j at facet centroids."""
-    R = om.quat_to_matrix(quat)
+    R = rowan.to_matrix(rowan.normalize(quat))
     d_cut = d_cut_diam * 2.0 * fac.r_b
     terms = []
     for i in range(len(pos)):
@@ -177,12 +178,12 @@ def ref_pair_terms(pos, quat, fac, d_cut_diam=3.0):
 def ref_scene(pos, quat, fac, light, d_cut_diam=3.0, alpha=None):
     """NumPy reference for ao_gpu.compute: product rule + exact slab shadows.
 
-    With per-body `alpha` (the one-alpha principle, TRANSPARENCY.md): each
+    With per-body `alpha` (the one-alpha principle): each
     occluder j weights its occlusion by alpha_j (alpha <= 1e-6 occludes
     nothing) and its shadow by its transparency 1 - alpha_j, while any
     blocker with alpha >= 1-1e-6 forces S = 0 (Tachyon's shadowfilter).
     alpha=None is the all-opaque reference, value for value."""
-    R = om.quat_to_matrix(quat)
+    R = rowan.to_matrix(rowan.normalize(quat))
     light = np.asarray(light, np.float64)
     light /= np.linalg.norm(light)
     N = len(pos)

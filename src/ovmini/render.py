@@ -12,7 +12,7 @@ double-sided, AA is 4x MSAA (sources in the README).  The ortho projection
 (OVITO's Viewport.fov = vertical half-extent in world units, depth bracket
 from the image plane to the scene) is composed at draw time.
 
-Translucency (TRANSPARENCY.md): any body with soup alpha < 1 renders through
+Translucency: any body with soup alpha < 1 renders through
 weighted blended OIT -- two raster passes plus a composite -- so no geometry
 is ever sorted and draw-order bugs are unrepresentable.  All-opaque scenes
 take the single-pass quantizing path, unchanged, bit for bit."""
@@ -300,7 +300,7 @@ class Raster:
         target (the byte-exact single-pass path); translucent soups resolve
         into offscreen attachments and a fullscreen pass composites the
         target from them.  `edges=True` turns on the facet-boundary ink
-        (TRANSPARENCY.md): an `edge_width` SCENE-UNIT wide line centered on
+        : an `edge_width` SCENE-UNIT wide line centered on
         every facet boundary of the opaque bodies -- half the strip on each
         side, so shared facet junctions ink once, not twice; resolution
         independent, like fresnel's `outline_width`; color only.  The
@@ -549,7 +549,7 @@ class Raster:
         the resolved opaque color q, the accumulation buffer, the two
         revealage products and their multisampled sources.  q resolves
         rgba8unorm (tachyon quantization); everything else rgba16float --
-        WebGPU rejects multisampled 32-bit float targets (TRANSPARENCY.md)."""
+        WebGPU rejects multisampled 32-bit float targets."""
         bundle = self._targets(width, height, format)
         if "q_res" in bundle:  # idempotent: reused by draw and render_rgba
             return bundle
@@ -628,7 +628,7 @@ def _read_pixels(device, texture, width, height, dtype):
 
 
 def _composite(q_img, accum, rtl, rcov, opaque_bg):
-    """The WBOIT composite (TRANSPARENCY.md) on the CPU, in float64:
+    """The WBOIT composite on the CPU, in float64:
 
         chat = accum.rgb / accum.a      alpha-weighted average layer color
         a    = 1 - Rcov                 exact total opacity, per sample

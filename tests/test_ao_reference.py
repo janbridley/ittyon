@@ -3,6 +3,7 @@ Monte-Carlo ground truth: polygon PSA, whole-hull occlusion, the closed-
 surface PSA identity, and the shadow slab test."""
 
 import numpy as np
+import rowan
 import pytest
 
 import ovmini as om
@@ -81,7 +82,7 @@ def test_body_occ_vs_monte_carlo(rng, name, along, lateral):
     fac = random_template(rng, 9)
     n, u, v = basis([np.sin(0.3), 0.1, np.cos(0.3)])
     c = fac.r_b * (along * n + lateral * (0.6 * u + 0.8 * v))
-    Rz = om.quat_to_matrix([[np.cos(0.25), 0, 0, np.sin(0.25)]])[0]
+    Rz = rowan.to_matrix([[np.cos(0.25), 0, 0, np.sin(0.25)]])[0]
     p = np.zeros(3)
     occ = body_occ(Rz.T @ (p - c), Rz.T @ n, fac)
     d = cosine_hemisphere(n, RAYS // 2, rng)

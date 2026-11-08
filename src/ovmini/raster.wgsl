@@ -100,8 +100,7 @@ fn fs_opaque(in : VSOut, @builtin(front_facing) front : bool) -> OpaqueOut {
 // the opaque pass.  accum += w(z, alpha)*(alpha*c, alpha) additively;
 // Rtl and Rcov (the loaded coverage revealage) both multiply by (1 - alpha).
 // The ink (opt-in) scales the accumulated COLOR only -- w, alpha and both
-// revealage products are the untouched compositing quantities of
-// TRANSPARENCY.md, so the composite's alpha stays exact.
+// revealage products stay untouched, so the composite's alpha stays exact.
 struct TransOut {
     @location(0) accum : vec4<f32>,   // (w*alpha*c, w*alpha)
     @location(1) rtl   : vec4<f32>,   // src.a = alpha: dst *= (1 - alpha)

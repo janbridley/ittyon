@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import rowan
-from numpy.typing import ArrayLike
 from coxeter.shapes import ConvexPolyhedron
+from numpy.typing import ArrayLike
 from scipy.spatial import ConvexHull
 
 
@@ -39,12 +39,6 @@ class Facets:
 
     def __post_init__(self):
         self.K, self.E = self.verts.shape[:2]
-
-
-def quat_to_matrix(quat: ArrayLike) -> np.ndarray:
-    """Unit-quaternion (w, x, y, z) rotation matrices R, v_world = R @ v_body
-    (rowan's conversion; input is normalized first)."""
-    return rowan.to_matrix(rowan.normalize(np.asarray(quat, np.float64)))
 
 
 def extract_facets(tmpl_v: ArrayLike) -> Facets:
@@ -86,7 +80,7 @@ def extract_facets(tmpl_v: ArrayLike) -> Facets:
 
 
 # interleaved vertex layout, 52 B: position, flat normal, color, facet slot,
-# opacity (1 = opaque; < 1 enables the TRANSPARENCY.md translucent path) and
+# opacity (1 = opaque; < 1 enables the translucent path) and
 # the corner's facet-plane (u, v) (body-local, rigid under the body transform)
 SOUP_DTYPE = np.dtype(
     [
@@ -155,12 +149,13 @@ def build_soup(
     shades); every vertex carries its facet SLOT (body * K + facet), the
     index the raster uses to look up its AO/shadow result, and its body's
     opacity alpha in [0, 1] (1 = opaque; `alphas` is per-type like `colors`,
-    None = all opaque).  The one-alpha principle (TRANSPARENCY.md): the soup
+    None = all opaque).  The one-alpha principle: the soup
     alpha drives both the display blend and, as `compute`'s per-body alpha,
     the AO/shadow physics."""
     pos = np.asarray(pos, np.float64)
     tindex = np.asarray(tindex, np.int64)
-    R = quat_to_matrix(quat)
+    # unit quaternions (w, x, y, z), body -> world: R @ v_body
+    R = rowan.to_matrix(rowan.normalize(np.asarray(quat, np.float64)))
     corners = (
         np.einsum("nij,fkj->nfki", R, facets.v[facets.faces]) + pos[:, None, None, :]
     ).reshape(-1, 3)

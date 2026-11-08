@@ -199,11 +199,11 @@ Per-type opacity (`build_soup(..., alphas=...)`), the matching per-body physics
 (`compute(..., alpha=...)`: translucent occluders weight the AO product and transmit
 `1-alpha` of the shadow light, Tachyon's `shadowfilter` rule) and rendering through
 weighted blended OIT — two MSAA passes plus a composite, no geometry sorting, exact
-alpha per sample, byte-identical to the plain renderer when every alpha is 1. The
-design, its error bounds and the validation numbers live in
-[TRANSPARENCY.md](TRANSPARENCY.md). Passing the soup's `Facets` template as `edges=`
-draws an `edge_width` (scene units) black facet-boundary line on the opaque bodies: an
-analytic facet-plane distance with exact pixel-area coverage, color only.
+alpha per sample, byte-identical to the plain renderer when every alpha is 1. The design
+and its error bounds live in `render.py`'s docstrings; the validation numbers live in
+`tests/test_transparency.py`. Passing the soup's `Facets` template as `edges=` draws an
+`edge_width` (scene units) black facet-boundary line on the opaque bodies: an analytic
+facet-plane distance with exact pixel-area coverage, color only.
 
 ## Scope (deliberately minimal)
 

@@ -2,6 +2,7 @@
 math, soup wiring and the end-to-end pipeline."""
 
 import numpy as np
+import rowan
 import pytest
 
 import ovmini as om
@@ -292,7 +293,7 @@ def test_build_soup_wiring(rng):
     tid = np.array([0, 1, 0])
     soup = om.build_soup(pos, q, tid, fac, [(0.1, 0.2, 0.3), (0.4, 0.5, 0.6)])
     assert soup.dtype == SOUP_DTYPE and len(soup) == 3 * 3 * len(fac.faces)
-    R = om.quat_to_matrix(q)
+    R = rowan.to_matrix(rowan.normalize(q))
     corner = 0
     for b in range(3):  # corners are body-major, then tri
         for t in range(len(fac.faces)):

@@ -8,7 +8,6 @@ from .geometry import (
     extract_facets,
     facet_corner_uv,
     facet_edge_table,
-    quat_to_matrix,
 )
 from .render import (
     AO_CUTOFF_DIAM,

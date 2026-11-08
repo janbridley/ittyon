@@ -2,6 +2,7 @@
 exact invariants (monotonicity in d_cut, no self-occlusion, union bounds)."""
 
 import numpy as np
+import rowan
 import pytest
 
 import ovmini as om
@@ -101,7 +102,7 @@ def test_union_bounds_and_over_occlusion(rng, device):
     fac = random_template(r, 8)
     pos, quat, _ = random_scene(r, 6, fac)
     occ_g, _ = om.compute(pos, quat, fac, LIGHT, 6.0, device=device)
-    R = om.quat_to_matrix(quat)
+    R = rowan.to_matrix(rowan.normalize(quat))
     terms = ref_pair_terms(pos, quat, fac, 6.0)
     all_pts = np.array(
         [pos[i] + R[i] @ fac.centroid[k] for i in range(len(pos)) for k in range(fac.K)]
@@ -130,7 +131,7 @@ def test_sparse_scene_matches_union_mc(rng, device):
     quat /= np.linalg.norm(quat, axis=1, keepdims=True)
     pos = np.array([[0.0, 0, 0], [2.6, 0, 0.3]])
     occ_g, _ = om.compute(pos, quat, fac, LIGHT, 6.0, device=device)
-    R = om.quat_to_matrix(quat)
+    R = rowan.to_matrix(rowan.normalize(quat))
     pts = np.array([pos[0] + R[0] @ fac.centroid[k] for k in range(fac.K)])
     nrm = np.array([R[0] @ fac.normal[k] for k in range(fac.K)])
     union = mc_union(

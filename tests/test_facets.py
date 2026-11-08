@@ -59,15 +59,3 @@ def test_known_shapes():
     assert pent.K == 7  # 2 pentagons + 5 rectangles
     assert sorted(pent.count.tolist()) == [4] * 5 + [5] * 2
 
-
-def test_quat_to_matrix():
-    half = np.cos(np.pi / 4)
-    qz = np.array([half, 0, 0, np.sin(np.pi / 4)])  # +90 deg about z
-    R = om.quat_to_matrix(qz)
-    assert np.allclose(R @ np.array([1.0, 0, 0]), [0, 1, 0], atol=1e-12)
-    assert np.allclose(R @ np.array([0, 1.0, 0]), [-1, 0, 0], atol=1e-12)
-    q = np.random.default_rng(3).normal(size=(8, 4))
-    R = om.quat_to_matrix(q)
-    assert np.allclose(np.einsum("nij,nkj->nik", R, R), np.eye(3), atol=1e-12)
-    assert np.allclose(np.linalg.det(R), 1.0)
-    assert np.allclose(om.quat_to_matrix(-q), R)  # q and -q: same rotation

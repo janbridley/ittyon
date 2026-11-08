@@ -15,9 +15,10 @@ the light; S does, through OVITO's camera-locked key light).
 from pathlib import Path
 
 import numpy as np
+import rowan
 from numpy.typing import ArrayLike
 
-from .geometry import Facets, quat_to_matrix
+from .geometry import Facets
 from .render import _bind, _buf, get_device
 
 WGSL = (Path(__file__).with_name("ao.wgsl")).read_text(encoding="utf-8")
@@ -35,7 +36,7 @@ def compute(
     """AO + shadow transmittance for every (body, facet) centroid: pos (N, 3),
     quat (N, 4) (w, x, y, z), the scene's ONE template, light = unit vector
     toward the light, d_cut = d_cut_diam * 2 r_b, alpha = per-body opacities
-    in [0, 1] (None = all opaque; the one-alpha principle, TRANSPARENCY.md:
+    in [0, 1] (None = all opaque; the one-alpha principle:
     occluder j weights the occlusion product by alpha_j and shadows by its
     transparency 1 - alpha_j, an alpha >= 1-1e-6 blocker fully blocks).
     Returns (occ, S), flat float64 arrays of length N*K in body-major
@@ -73,7 +74,7 @@ def _dispatch(pos, quat, facets, light, d_cut_diam, alpha, ao, device):
         alpha = np.clip(alpha, 0.0, 1.0)
     fac = facets
     E, NF = int(fac.count.max()), N * fac.K
-    R = quat_to_matrix(quat)
+    R = rowan.to_matrix(rowan.normalize(np.asarray(quat, np.float64)))
     bodies = np.concatenate([pos.ravel(), R.ravel(), alpha]).astype(np.float32)
     tmpl = np.concatenate(
         [

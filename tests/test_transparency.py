@@ -1,6 +1,6 @@
 """Translucency and facet-edge ink: the one-alpha physics against the NumPy
 reference, and the weighted-blended-OIT render against hand-computed
-exact cases (the bounds, invariants and regression cases of TRANSPARENCY.md)."""
+exact cases (the bounds and invariants of render.py's translucent path)."""
 
 import numpy as np
 import pytest
@@ -319,8 +319,7 @@ def painter_rgba(
     """The exact sorted composite (painter's algorithm) in float64: every
     triangle rasterized at sub x sub subsamples per pixel, translucent
     layers combined far-to-near with the over operator over the quantized
-    opaque color -- the reference the WBOIT path is measured against (the
-    predecessor engine's exact path, TRANSPARENCY.md)."""
+    opaque color -- the reference the WBOIT path is measured against."""
     light = np.asarray(light, float)
     tri = soup["p"].reshape(-1, 3, 3)
     v4 = np.concatenate([tri, np.ones((*tri.shape[:2], 1))], -1) @ np.asarray(view).T
