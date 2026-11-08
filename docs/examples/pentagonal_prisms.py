@@ -10,9 +10,10 @@ color by type id, which is exactly this file's situation.
 Type 0 (A) is rendered as #71618D (slate purple), type 1 (B) as #FF9B7D
 (salmon) at opacity 0.05 -- a 95%-transparent ghost pile you see the
 opaque A pile through weighted blended OIT (no sorting; the B bodies also
-occlude and shadow at 0.05 strength, the one-alpha principle).  Hex bytes are divided by 255 and fed straight into the
-shader: OVITO's Tachyon path applies no gamma (README, "quantization"),
-so the byte in is the float the renderer multiplies.
+occlude and shadow at 0.05 strength, the one-alpha principle).  Hex bytes
+are divided by 255 and fed straight into the shader: OVITO's Tachyon path
+applies no gamma (README, "quantization"), so the byte in is the float the
+renderer multiplies.
 
 Camera: ORTHOGRAPHIC (the only camera ovmini has; OVITO's orthogonal
 viewport type, where `Viewport.fov` is the vertical half-extent in world
