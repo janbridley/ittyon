@@ -27,7 +27,7 @@ Usage:
 
 Note: `om.compute` scans every (body, facet) pair against every body,
 O(N^2 * K) work -- auditable and exact; the full 13 824-body frame renders
-in about two seconds on a discrete GPU.
+in about two seconds on a GPU.
 """
 
 import argparse
@@ -58,7 +58,6 @@ def hex_rgb(code):
 def load_frame(path, rng, subset=None):
     """(pos, quat, typeid, facets) of the last frame; falls back to a small
     jittered lattice of the same prism when gsd or the file is missing."""
-    pos = quat = tindex = verts = None
     try:
         import gsd.hoomd
 
@@ -75,7 +74,14 @@ def load_frame(path, rng, subset=None):
             )
             if not same:  # ovmini shades ONE template per scene
                 raise ValueError("the frame mixes several body shapes")
-    except (ImportError, KeyError, OSError, ValueError, IndexError) as e:
+    except (
+        ImportError,
+        KeyError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        IndexError,
+    ) as e:
         print(f"[fall back to a synthetic scene: {e}]")
         return None
     if subset and subset < len(pos):
@@ -196,7 +202,7 @@ def main(argv=None):
     eye, target, view_proj = camera(pos, facets.r_b, args.width, args.height)
     light = om.key_light_dir(eye, target, (0.0, 0.0, 1.0))
     print(f"computing exact AO + shadows ({len(pos)} x {len(pos)} pairs) ...")
-    occ, S = om.compute(pos, quat, facets, light)
+    occ, S = om.compute(pos, quat, facets, light, d_cut_diam=om.AO_CUTOFF_DIAM)
 
     img = om.render_rgba(
         soup,
