@@ -45,7 +45,7 @@ except ImportError:  # ... or an editable checkout next to docs/
 # per-type colors, indexed by particle typeid: A = slate purple, B = salmon
 COLORS = {0: "#71618D", 1: "#FF9B7D"}
 FOV_DEG = 35.0  # OVITO's default perspective fov (vertical)
-AZIMUTH, ELEVATION = np.radians(35.0), np.radians(25.0)
+AZIMUTH, ELEVATION = np.radians(90 + 35.0), np.radians(25.0)
 DATA = Path(__file__).resolve().parents[2] / "268.gsd"
 
 
