@@ -77,33 +77,34 @@ def test_lone_body_has_no_self_occlusion(device):
         np.array([0.0, 1.0, 0.0]),
     ],
 )
-def test_grid_neighbors_match_brute_loop(rng, device, tmpl, light):
-    """The default grid cell lists are supersets of the pairs the kernel's
-    own culls keep, and every skipped pair multiplies by exactly 1.0, so
-    the shadows are bit-identical to the O(N^2) reference scan and occ
-    carries only the float reorder of the occlusion product (grid
-    candidates arrive in cell order, not ascending j; measured max 1.1e-6
-    on the 13 824-body GSD frame -- 100x inside the 1e-4 validation bar).
-    The j != i self-skip must hold in both candidate loops."""
+def test_grid_candidates_cover_the_cull_balls(rng, device, tmpl, light):
+    """The cell lists are supersets of the pairs the kernel's own culls
+    keep, and a skipped candidate multiplies the products by exactly 1.0:
+    the dispatch agrees with the float64 reference on every shadow
+    decision (all-opaque; with alpha, S carries only the f32 ulp of the
+    alpha upload) and on accessibility far below the 8-bit bar, for light
+    directions including the ones that degenerate a naive x/y shadow
+    grid.  The j != i self-skip holds in both candidate scans."""
     fac = tmpl(rng)
     pos, quat, tid = random_scene(rng, 12, fac)
     alpha = np.where(tid == 1, 0.05, 1.0)  # translucent occluders exercise
-    occ_b, S_b = ittyon.compute(  # the alpha-weighted products too
-        pos, quat, fac, light, 2.5, alpha, device=device, neighbors="brute"
-    )
-    occ_g, S_g = ittyon.compute(
-        pos, quat, fac, light, 2.5, alpha, device=device, neighbors="grid"
-    )
-    assert (S_g == S_b).all()
-    assert np.abs(occ_g - occ_b).max() < 1e-5
-    assert (
-        ittyon.shadows(
-            pos, quat, fac, light, 2.5, alpha, device=device, neighbors="grid"
+    for a in (None, alpha):  # both alpha regimes (opaque: S exact)
+        occ_g, S_g = ittyon.compute(pos, quat, fac, light, 2.5, a, device=device)
+        occ_n, S_n = ref_scene(pos, quat, fac, light, 2.5, a)
+        acc = np.abs(
+            (1 - np.clip(occ_g, 0, 1)) - (1 - np.clip(occ_n, 0, 1))
+        ).max()
+        assert acc < 1e-4
+        if a is None:
+            assert (S_g == S_n).all()
+        else:
+            assert np.abs(S_g - S_n).max() < 1e-6
+        assert (  # the shadows-only dispatch is the same computation
+            np.abs(
+                ittyon.shadows(pos, quat, fac, light, 2.5, a, device=device) - S_g
+            ).max()
+            == 0
         )
-        == S_b
-    ).all()
-    with pytest.raises(ValueError):
-        ittyon.compute(pos, quat, fac, light, neighbors="kd-tree")
 
 
 def test_shadow_geometry_hand_case(device):

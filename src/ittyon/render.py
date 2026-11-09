@@ -18,6 +18,7 @@ is ever sorted and draw-order bugs are unrepresentable.  All-opaque scenes
 take the single-pass quantizing path, unchanged, bit for bit."""
 
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -37,7 +38,26 @@ BG, MSAA = (1.0, 1.0, 1.0), 4  # render_image default bg; 2x MSAA fails on Metal
 OPAQUE_EPS = 1e-6  # alpha at/above 1 - OPAQUE_EPS is opaque (kernel + routing)
 WBOIT_FMT = wgpu.TextureFormat.rgba16float  # f16: 32F cannot be multisampled
 
-WGSL = (Path(__file__).with_name("raster.wgsl")).read_text(encoding="utf-8")
+def load_wgsl(name: str, dir: Path | None = None, seen: tuple = ()) -> str:
+    """One kernel file's text, `// #include "x.wgsl"` lines expanded
+    recursively (verbatim concatenation, so every byte a shader runs is a
+    byte of some standalone .wgsl file).  `dir` defaults to the package,
+    `seen` guards cycles."""
+    if name in seen:
+        raise ValueError(f"wgsl include cycle: {' -> '.join((*seen, name))}")
+    base = Path(dir) if dir is not None else Path(__file__).parent
+    text = (base / name).read_text(encoding="utf-8")
+    out = []
+    for line in text.splitlines(keepends=True):
+        m = re.match(r'\s*//\s*#include\s+"([^"]+)"\s*$', line)
+        if m:
+            out.append(load_wgsl(m.group(1), dir, (*seen, name)))
+        else:
+            out.append(line)
+    return "".join(out)
+
+
+WGSL = load_wgsl("raster.wgsl")
 
 _DEVICE = None  # the process-wide device (shader compile is ~50 ms)
 

@@ -5,6 +5,15 @@ rowan) copies of ONE convex template.  Occlusion and shadows are evaluated
 per FACET (flat shading): the hull's triangles are merged into coplanar
 convex polygons (a pentagonal prism's 16 triangles become 7 facets), each
 with an outward normal, plane offset and centroid -- the shaded point.
+A triangulated sphere simply has no coplanar neighbours and stays K = T
+facets of E = 3 corners.
+
+Multi-template scenes (planned, see the README's Scope) will hang off this
+type: the kernel's slot indexing assumes one K (slot = body * K + facet),
+and per-template tables would carry their own K_t / E_t strides and
+r_b / d_cut -- the AO cost grows roughly quadratically in the occluder
+facet count, which is why facets (not triangles) shade: a triangle-based
+template measured 2.8x the dispatch cost.
 """
 
 from dataclasses import dataclass, field

@@ -10,34 +10,30 @@ product rule and its [max term, clamped sum] bracket are Kontkanen & Laine
 `shadows` runs the same dispatch with the occlusion half skipped (occ does
 not depend on the light; S does, through OVITO's camera-locked key light).
 
-Neighbor scan: by default the candidate pairs come from uniform-grid cell
-lists built in NumPy (one argsort + bincount per grid, ~3 ms and ~1 MB at
-13 824 bodies) and uploaded as CSR arrays; the shader walks only the cells
-covering its cull ball and keeps its own cull, so a list pair the kernel
-would drop still multiplies by exactly 1.0 — S comes out bit-identical to
-the plain O(N^2) loop (`neighbors="brute"`, kept as the auditable
-reference), occ within the float reorder of the product (measured max
-1.1e-6, 100x inside the validation bar).  The light is directional, so the
-shadow candidates live in a 2D grid over the plane perpendicular to the
-light — the column of bodies over a disk of radius r_b, unbounded forward.
-Measured on the 13 824-body GSD frame (Apple M1 Pro, wgpu 0.33): compute
-289 -> 222 ms, shadows 53 -> 9.2 ms wall; roughly half of compute is the
-per-occluder Lambert/slab math no neighbor structure can remove, so 2x is
-its hard ceiling.  Below ~4k bodies both scans sit on the same 1.3-1.5 ms
-launch/readback floor.  The full measurement set is reproducible with
+Neighbor scan: the candidate pairs come from uniform-grid cell lists
+(ao.wgsl includes neighbors.wgsl, the query; this module builds the grids)
+— one argsort + bincount per grid, ~3 ms and ~1 MB at 13 824 bodies,
+supersets of the pairs the kernel's own culls keep, so a skipped candidate
+multiplies the products by exactly 1.0 and changes no result.  Correctness
+is anchored the way the rest of the engine is: against the float64 NumPy
+reference and Monte-Carlo unions (tests/conftest.py), to < 1e-4 on
+accessibility (8-bit output resolves ~4e-3) and exactly on every shadow
+decision.  Measured on the 13 824-body GSD frame (Apple M1 Pro, wgpu
+0.33): compute 222 ms, shadows 9.2 ms (the plain O(N^2) scan they replaced
+took 289 / 53); roughly half of compute is the per-occluder Lambert/slab
+math no neighbor structure can remove.  Below ~4k bodies the dispatch sits
+on a 1.3-1.5 ms launch/readback floor regardless.  Reproduce with
 `bench/ao_neighbors.py`.
 """
-
-from pathlib import Path
 
 import numpy as np
 import rowan
 from numpy.typing import ArrayLike
 
 from .geometry import Facets, _basis
-from .render import _bind, _buf, get_device
+from .render import _bind, _buf, get_device, load_wgsl
 
-WGSL = (Path(__file__).with_name("ao.wgsl")).read_text(encoding="utf-8")
+WGSL = load_wgsl("ao.wgsl")
 
 # grid geometry (measured insensitive within d_cut/1.5..d_cut/3 for AO):
 # half the cull radius per AO cell, half a body radius per shadow cell.
@@ -45,28 +41,39 @@ AO_CELL_D_CUT = 0.5
 SH_CELL_RB = 0.5
 CELL_SLACK = 1e-3  # 0.1% on the block half-width, for f32 cell-index jitter
 
-# the WGSL Params struct as a packed dtype (u32/f32 scalars, vec3s at
-# 16-byte alignment; offsets mirror the comments in ao.wgsl)
+# the two WGSL uniform structs as packed dtypes (u32/f32 scalars, vec3s at
+# 16-byte alignment; offsets mirror the comments in ao.wgsl/neighbors.wgsl,
+# and the asserts pin the WGSL round-struct-size rule)
 _F, _U, _V3, _W3 = np.float32, np.uint32, (np.float32, (3,)), (np.uint32, (3,))
-_FIELDS = [
+
+
+def _packed(fields, itemsize):
+    return np.dtype({
+        "names": [f[0] for f in fields],
+        "formats": [f[1] for f in fields],
+        "offsets": [f[2] for f in fields],
+        "itemsize": itemsize,
+    })
+
+
+PARAMS = _packed([
     ("n_bodies", _U, 0), ("n_facets", _U, 4), ("n_tfacs", _U, 8),
     ("max_verts", _U, 12), ("rb", _F, 16), ("d_cut", _F, 20),
-    ("ao", _U, 24), ("mode", _U, 28), ("light", _V3, 32), ("ao_m", _U, 44),
-    ("ao_lo", _V3, 48), ("ao_c", _F, 60), ("ao_n", _W3, 64),
-    ("sh_e1", _V3, 80), ("sh_c", _F, 92), ("sh_e2", _V3, 96),
-    ("sh_nx", _U, 108), ("sh_ny", _U, 112), ("sh_m", _U, 116),
-    ("sh_lou", _F, 120), ("sh_lov", _F, 124),
-]
-PARAMS = np.dtype({
-    "names": [f[0] for f in _FIELDS],
-    "formats": [f[1] for f in _FIELDS],
-    "offsets": [f[2] for f in _FIELDS],
-    "itemsize": 128,
-})
+    ("ao", _U, 24), ("light", _V3, 32),
+], 48)
+GRIDS = _packed([
+    ("ao_m", _U, 0), ("ao_lo", _V3, 16), ("ao_c", _F, 28), ("ao_n", _W3, 32),
+    ("sh_e1", _V3, 48), ("sh_c", _F, 60), ("sh_e2", _V3, 64),
+    ("sh_nx", _U, 76), ("sh_ny", _U, 80), ("sh_m", _U, 84),
+    ("sh_lou", _F, 88), ("sh_lov", _F, 92),
+], 96)
+assert PARAMS.itemsize == 48 and GRIDS.itemsize == 96, (
+    PARAMS.itemsize, GRIDS.itemsize
+)
 
-_PIPES = {}  # device -> (shader module, compute pipeline): the auto layout
-# never changes and a fresh compile costs tens of ms (Metal then caches by
-# source hash, so re-creating per call is merely wasteful, not slow)
+_PIPES = {}  # device -> compute pipeline: the auto layout never changes
+# and a fresh compile costs tens of ms (Metal then caches by source hash,
+# so re-creating per call is merely wasteful, not slow)
 
 
 def _pipeline(device):
@@ -109,7 +116,6 @@ def compute(
     d_cut_diam: float = 3.0,
     alpha: ArrayLike | None = None,
     device=None,
-    neighbors: str = "grid",
 ) -> tuple[np.ndarray, np.ndarray]:
     """AO + shadow transmittance for every (body, facet) centroid: pos (N, 3),
     quat (N, 4) (w, x, y, z), the scene's ONE template, light = unit vector
@@ -117,13 +123,9 @@ def compute(
     in [0, 1] (None = all opaque; the one-alpha principle:
     occluder j weights the occlusion product by alpha_j and shadows by its
     transparency 1 - alpha_j, an alpha >= 1-1e-6 blocker fully blocks).
-    `neighbors` picks the candidate scan: "grid" (default; cell lists,
-    exact per the module docstring) or "brute" (the O(N^2) reference).
     Returns (occ, S), flat float64 arrays of length N*K in body-major
     facet-slot order (the slots render_rgba looks up per vertex)."""
-    return _dispatch(
-        pos, quat, facets, light, d_cut_diam, alpha, True, device, neighbors
-    )
+    return _dispatch(pos, quat, facets, light, d_cut_diam, alpha, True, device)
 
 
 def shadows(
@@ -134,22 +136,17 @@ def shadows(
     d_cut_diam: float = 3.0,
     alpha: ArrayLike | None = None,
     device=None,
-    neighbors: str = "grid",
 ) -> np.ndarray:
     """Shadow transmittance only (S, in compute's order and sense): occ is
     light-independent, so an interactive view computes it once and refreshes
     only S as the camera-locked key light turns (the dispatch skips the
-    occlusion half).  `alpha` and `neighbors` as in compute."""
-    return _dispatch(
-        pos, quat, facets, light, d_cut_diam, alpha, False, device, neighbors
-    )[1]
+    occlusion half).  `alpha` as in compute."""
+    return _dispatch(pos, quat, facets, light, d_cut_diam, alpha, False, device)[1]
 
 
-def _dispatch(pos, quat, facets, light, d_cut_diam, alpha, ao, device, neighbors):
+def _dispatch(pos, quat, facets, light, d_cut_diam, alpha, ao, device):
     import wgpu
 
-    if neighbors not in ("grid", "brute"):
-        raise ValueError(f"neighbors must be 'grid' or 'brute', got {neighbors!r}")
     pos = np.asarray(pos, np.float64)
     N = len(pos)
     if alpha is None:
@@ -174,51 +171,49 @@ def _dispatch(pos, quat, facets, light, d_cut_diam, alpha, ao, device, neighbors
     ).astype(np.float32)
     light = np.asarray(light, np.float64)
     light /= np.linalg.norm(light)
-
-    b = np.zeros(1, PARAMS)  # the WGSL Params struct, 128 bytes
-    b["n_bodies"], b["n_facets"], b["n_tfacs"], b["max_verts"] = N, NF, facets.K, E
-    b["rb"], b["d_cut"] = r_b, d_cut
-    b["ao"], b["light"] = 1 if ao else 0, light
-    b["mode"] = 0 if neighbors == "brute" else 1
     e1, e2 = _basis(light)  # the light plane's orthonormal basis
-    b["sh_e1"], b["sh_e2"] = e1, e2
+
+    p = np.zeros(1, PARAMS)  # the physics uniform (ao.wgsl)
+    p["n_bodies"], p["n_facets"], p["n_tfacs"], p["max_verts"] = N, NF, facets.K, E
+    p["rb"], p["d_cut"], p["ao"], p["light"] = r_b, d_cut, 1 if ao else 0, light
     dummy = np.zeros(1, np.uint32)  # _buf pads size-0 arrays to 4 bytes
-    if neighbors == "grid" and N:
-        # AO: 3D world-space grid of body centers; the query points (facet
-        # centroids) sit within r_b of them, hence the pad.
+    g = np.zeros(1, GRIDS)  # the query uniform (neighbors.wgsl)
+    if N:
+        # AO grid: 3D world-space cells over body centers; the query points
+        # (facet centroids) sit within r_b of them, hence the pad.
         ao_cell = AO_CELL_D_CUT * d_cut
         ao_lo, ao_n, ao_start, ao_body = _cell_lists(pos, ao_cell, r_b)
-        b["ao_lo"], b["ao_c"], b["ao_n"] = ao_lo, ao_cell, ao_n
-        b["ao_m"] = int(np.floor(d_cut * (1.0 + CELL_SLACK) / ao_cell)) + 1
-        # shadows: 2D grid of body centers projected on the light plane
+        g["ao_lo"], g["ao_c"], g["ao_n"] = ao_lo, ao_cell, ao_n
+        g["ao_m"] = int(np.floor(d_cut * (1.0 + CELL_SLACK) / ao_cell)) + 1
+        # shadow grid: 2D cells of body centers projected on the light plane
         sh_cell = SH_CELL_RB * r_b
         sh_pts = np.stack([pos @ e1, pos @ e2], 1)
         sh_lo, sh_n, sh_start, sh_body = _cell_lists(sh_pts, sh_cell, r_b)
-        b["sh_c"], b["sh_nx"], b["sh_ny"] = sh_cell, sh_n[0], sh_n[1]
-        b["sh_lou"], b["sh_lov"] = sh_lo[0], sh_lo[1]
-        b["sh_m"] = int(np.floor(r_b * (1.0 + CELL_SLACK) / sh_cell)) + 1
-    else:
-        b["ao_m"] = b["sh_m"] = b["sh_nx"] = b["sh_ny"] = 0
-        b["ao_c"] = b["sh_c"] = 1.0
+        g["sh_e1"], g["sh_e2"], g["sh_c"] = e1, e2, sh_cell
+        g["sh_nx"], g["sh_ny"] = sh_n[0], sh_n[1]
+        g["sh_lou"], g["sh_lov"] = sh_lo[0], sh_lo[1]
+        g["sh_m"] = int(np.floor(r_b * (1.0 + CELL_SLACK) / sh_cell)) + 1
+    else:  # empty scene: NF = 0 threads, the scans never run
         ao_start = ao_body = sh_start = sh_body = dummy
     device = device or get_device()
-    bufs = [
+    bufs = [  # one entry per binding number (see ao.wgsl / neighbors.wgsl)
         _buf(device, d.tobytes(), u)
         for d, u in [
-            (b, wgpu.BufferUsage.UNIFORM),
-            (bodies, wgpu.BufferUsage.STORAGE),
-            (tmpl, wgpu.BufferUsage.STORAGE),
-            (ao_start, wgpu.BufferUsage.STORAGE),
+            (p, wgpu.BufferUsage.UNIFORM),  # 0: Params (physics)
+            (bodies, wgpu.BufferUsage.STORAGE),  # 1: centers/rotations/alphas
+            (tmpl, wgpu.BufferUsage.STORAGE),  # 2: the template's facets
+            (ao_start, wgpu.BufferUsage.STORAGE),  # 4: AO grid CSR
             (ao_body, wgpu.BufferUsage.STORAGE),
-            (sh_start, wgpu.BufferUsage.STORAGE),
+            (sh_start, wgpu.BufferUsage.STORAGE),  # 6: shadow grid CSR
             (sh_body, wgpu.BufferUsage.STORAGE),
+            (g, wgpu.BufferUsage.UNIFORM),  # 8: Grids (the query)
         ]
     ]
-    rbuf = device.create_buffer(
+    rbuf = device.create_buffer(  # 3: the results, between the two groups
         size=2 * NF * 4, usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_SRC
     )
     pipe = _pipeline(device)
-    bind = _bind(device, pipe.get_bind_group_layout(0), [*bufs, rbuf])
+    bind = _bind(device, pipe.get_bind_group_layout(0), [*bufs[:3], rbuf, *bufs[3:]])
     enc = device.create_command_encoder()
     cp = enc.begin_compute_pass()
     cp.set_pipeline(pipe)

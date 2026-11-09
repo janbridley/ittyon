@@ -24,6 +24,7 @@ from .render import (
     fit_vfov,
     get_device,
     key_light_dir,
+    load_wgsl,
     look_at,
     render_rgba,
 )
