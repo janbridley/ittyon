@@ -1,13 +1,18 @@
 """ittyon: a minimal Tachyon-style renderer with exact analytic ambient
-occlusion for scenes of congruent convex bodies (see README.md)."""
+occlusion for scenes of congruent convex bodies and analytic spheres (see
+README.md and SPHERES.md)."""
 
-from .ao_gpu import compute, shadows
+from .ao_gpu import PixelScene, compute, shadows
 from .geometry import (
     Facets,
+    Sphere,
     build_soup,
+    build_sprites,
     extract_facets,
     facet_corner_uv,
     facet_edge_table,
+    scene_templates,
+    sphere,
 )
 from .png import write_png
 from .render import (

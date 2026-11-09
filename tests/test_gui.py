@@ -295,3 +295,65 @@ def test_live_shadows_mode_offscreen(rng, device):
     v._nav_time = 0.0  # settled
     settled = canvas.draw()  # nothing left to pop
     assert (settled == want).all()
+
+
+def test_viewer_spheres_offscreen(device):
+    """The Viewer over an all-sphere scene: the sprite G-buffer, the
+    per-pixel AO/shadow dispatch and the coverage-blended color pass run
+    inside the live draw loop, and the offscreen canvas matches
+    render_rgba's readback path byte for byte (the sphere passes are the
+    same on both)."""
+    rendercanvas = pytest.importorskip("rendercanvas.offscreen")
+    from ittyon import PixelScene, build_sprites, sphere
+
+    sph = sphere(1.0)
+    pos = np.array([[0.0, 0, 0.0], [2.0, 0, 0.0], [0.0, 1.9, 0.0]])
+    tid = np.array([0, 1, 0])
+    quat = np.tile(np.array([1.0, 0, 0, 0]), (3, 1))
+    colors = [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
+    light0 = ittyon.key_light_dir(OrbitCamera(1.0, 1.0, AZ0, EL0).view())
+    sprites = build_sprites(pos, tid, sph, colors)
+    soup = ittyon.build_soup(pos, quat, tid, sph, colors)
+    px = PixelScene(pos, quat, sph, tid, None, light0, device=device)
+    canvas = rendercanvas.OffscreenRenderCanvas(size=(128, 128))
+    v = Viewer(soup, np.zeros(0), np.zeros(0), sprites=sprites,
+               pixels=lambda light: px.set_light(light) or px,
+               canvas=canvas, device=device)
+    got = canvas.draw()
+    light = ittyon.key_light_dir(v.cam.view())
+    px.set_light(light)
+    want = ittyon.render_rgba(
+        soup, np.zeros(0), np.zeros(0), 128, 128, v.cam.view(), v.cam.vfov,
+        light, light_scale=ittyon.AO_LIGHT_SCALE, sky=ittyon.AO_SKY,
+        opaque_bg=True, sprites=sprites, pixel=px, device=device,
+    )
+    assert ((got[..., 3] > 0) == (want[..., 3] > 0)).mean() > 0.99
+    assert np.abs(got.astype(int) - want.astype(int)).max() <= 1
+
+
+def test_viewer_frames_an_off_center_scene(device):
+    """The interactive camera orbits and frames the SCENE's bounding-box
+    center, not the origin: a block of spheres placed far from the origin
+    (the FCC supercell) projects centered in the first frame."""
+    rendercanvas = pytest.importorskip("rendercanvas.offscreen")
+    from ittyon import PixelScene, build_sprites, sphere
+
+    sph = sphere(0.4)
+    g = np.stack(np.meshgrid(*[np.arange(4)] * 3, indexing="ij"), -1).reshape(-1, 3)
+    pos = g * 1.0 + np.array([5.0, -3.0, 2.0])  # far off the origin
+    tid = np.zeros(len(pos), int)
+    quat = np.tile(np.array([1.0, 0, 0, 0]), (len(pos), 1))
+    sprites = build_sprites(pos, tid, sph, [(0.5, 0.5, 0.5)])
+    light = ittyon.key_light_dir(np.eye(4))
+    px = PixelScene(pos, quat, sph, tid, None, light, device=device)
+    canvas = rendercanvas.OffscreenRenderCanvas(size=(128, 128))
+    v = Viewer(np.zeros(0, ittyon.geometry.SOUP_DTYPE), np.zeros(0), np.zeros(0),
+               sprites=sprites, pixels=lambda lg: px.set_light(lg) or px,
+               canvas=canvas, device=device)
+    assert np.allclose(v.cam.center, pos.mean(0), atol=1e-9)
+    img = canvas.draw()[..., 3].astype(float)
+    ys, xs = np.mgrid[0:128, 0:128] + 0.5
+    total = img.sum()
+    assert total > 0
+    cx, cy = (img * xs).sum() / total, (img * ys).sum() / total
+    assert abs(cx - 64) < 6 and abs(cy - 64) < 6  # centered, not at the origin

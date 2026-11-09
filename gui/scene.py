@@ -19,7 +19,9 @@ from ittyon import (
     AO_CUTOFF_DIAM,
     AO_LIGHT_SCALE,
     AO_SKY,
+    PixelScene,
     build_soup,
+    build_sprites,
     compute,
     key_light_dir,
     render_rgba,
@@ -46,10 +48,13 @@ class Scene:
         edge_width=0.05,
         device=None,
     ):
-        """Same scene arguments as `ittyon.build_soup` (`alphas` per type
-        like `colors`; None = all opaque), plus the AO cutoff in template
-        diameters, the facet-ink toggle/width and a wgpu device to reuse
-        (None = the process-wide one, on first use)."""
+        """Same scene arguments as `ittyon.build_soup` (`facets` one
+        template or one per type; `alphas` per type like `colors`;
+        None = all opaque), plus the AO cutoff in template diameters, the
+        facet-ink toggle/width and a wgpu device to reuse (None = the
+        process-wide one, on first use).  Sphere templates render and
+        shade analytically: the Scene carries their sprites and the
+        per-pixel PixelScene alongside the triangle soup."""
         self.pos = np.asarray(pos, np.float64)
         self.quat = np.asarray(quat, np.float64)
         self.tindex = np.asarray(tindex, np.int64)
@@ -58,10 +63,14 @@ class Scene:
         self.device = device
         self._d_cut, self._ink = float(d_cut_diam), bool(edges)
         self.edge_width = float(edge_width)
-        self._opaque = build_soup(
+        self._opaque_soup = build_soup(
             self.pos, self.quat, self.tindex, facets, self.colors
         )  # cached geometry: only the alpha column ever changes
-        self._per_body = len(self._opaque) // len(self.pos)  # 3 * T vertices
+        self._opaque_sprites = build_sprites(
+            self.pos, self.tindex, facets, self.colors
+        )
+        self._per_body = len(self._opaque_soup) // max(len(self.pos), 1)
+        self._pixel = None  # the cached PixelScene (refreshed per light)
         self.occ = None  # cached occlusion for the current alphas
         self.set_alphas([1.0] * len(self.colors) if alphas is None else alphas)
 
@@ -103,18 +112,48 @@ class Scene:
 
     # ------------------------------------------------------- buffers and AO
     def soup(self) -> np.ndarray:
-        """The flat-shaded soup at the CURRENT per-type alphas: the cached
-        opaque geometry with the alpha column rewritten (build_soup's own
-        last step, value for value)."""
-        soup = self._opaque.copy()
-        soup["a"] = np.repeat(self._alphas[self.tindex], self._per_body)
+        """The flat-shaded TRIANGLE soup at the CURRENT per-type alphas:
+        the cached opaque geometry with the alpha column rewritten
+        (build_soup's own last step, value for value)."""
+        soup = self._opaque_soup.copy()
+        if len(soup):
+            soup["a"] = np.repeat(self._alphas[self.tindex], self._per_body)
         return soup
 
+    def sprites(self) -> np.ndarray:
+        """The scene's analytic sphere sprites at the CURRENT per-type
+        alphas (empty when the scene has none): the raster's sphere path."""
+        sprites = self._opaque_sprites.copy()
+        if len(sprites):
+            sprites["a"] = self._alphas[self.tindex][sprites["id"]]
+        return sprites
+
+    def pixel(self, light):
+        """The scene's PixelScene at `light` (cached: only the
+        light-dependent tables are rewritten when the camera-locked key
+        light turns) -- the per-pixel AO/shadow dispatch that shades the
+        spheres, at the CURRENT per-body alphas (the one-alpha physics)."""
+        if self._pixel is None:
+            self._pixel = PixelScene(
+                self.pos,
+                self.quat,
+                self.facets,
+                self.tindex,
+                self._alpha_bodies(),
+                light,
+                self._d_cut,
+                self.device,
+            )
+        else:
+            self._pixel.set_light(light)
+        return self._pixel
+
     def compute(self, light):
-        """(occ, S) for every shading slot at the current alphas -- one
-        shade per facet, sampled at its centroid and replicated across its
-        fan (ittyon.compute: exact AO + shadows, one-alpha physics) --
-        caching the light-independent occ for `render`."""
+        """(occ, S) for every POLYHEDRON shading slot at the current
+        alphas -- one shade per facet, sampled at its centroid and
+        replicated across its fan (ittyon.compute: exact AO + shadows,
+        one-alpha physics; spheres have no slots) -- caching the
+        light-independent occ for `render`."""
         self.occ, S = compute(
             self.pos,
             self.quat,
@@ -122,13 +161,15 @@ class Scene:
             light,
             self._d_cut,
             self._alpha_bodies(),
+            self.tindex,
             self.device,
         )
         return self.occ, S
 
     def shadows(self, light):
         """Shadow transmittance only, at the current alphas
-        (ittyon.shadows -- the Viewer's shadow-refresh callback)."""
+        (ittyon.shadows -- the Viewer's shadow-refresh callback; spheres
+        shadow per pixel, through `pixel`)."""
         return shadows(
             self.pos,
             self.quat,
@@ -136,6 +177,7 @@ class Scene:
             light,
             self._d_cut,
             self._alpha_bodies(),
+            self.tindex,
             self.device,
         )
 
@@ -153,6 +195,7 @@ class Scene:
         Raster runs the draw: no pipeline sharing with the live window."""
         light = key_light_dir(view)
         occ = self.occ if self.occ is not None else self.compute(light)[0]
+        sprites = self.sprites()
         return render_rgba(
             self.soup(),
             occ,
@@ -168,4 +211,6 @@ class Scene:
             edges=self.edge_template,
             edge_width=self.edge_width,
             device=self.device,
+            sprites=sprites if len(sprites) else None,
+            pixel=self.pixel(light) if len(sprites) else None,
         )

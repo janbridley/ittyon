@@ -25,7 +25,7 @@ import numpy as np
 import wgpu
 from numpy.typing import ArrayLike
 
-from .geometry import SOUP_DTYPE, Facets, facet_edge_table
+from .geometry import SOUP_DTYPE, SPRITE_DTYPE, Facets, facet_edge_table
 
 # pinned OVITO/Tachyon constants (sources in the README)
 KEY_LIGHT_LAT, KEY_LIGHT_LON = math.radians(10.0), math.radians(-10.0)
@@ -145,10 +145,30 @@ _MUL = {
         "operation": "add",
     },
 }
+# the sphere color pass writes PER SAMPLE (alpha-to-coverage masks): the
+# covered samples take the sphere's color outright (REPLACE), the
+# uncovered ones keep the opaque layer's -- exactly an MSAA triangle --
+# and the alpha channel stays the opaque layer's own coverage
+_REPLACE_RGB = {
+    "color": {"src_factor": "one", "dst_factor": "zero", "operation": "add"},
+    "alpha": {"src_factor": "zero", "dst_factor": "one", "operation": "add"},
+}
+# the sphere-coverage target: 1 per covered sample, 0 elsewhere
+_COVER = {
+    "color": {"src_factor": "one", "dst_factor": "zero", "operation": "add"},
+    "alpha": {"src_factor": "one", "dst_factor": "zero", "operation": "add"},
+}
+# the revealage zeroing where an opaque sphere covered the sample
+_ZERO = {
+    "color": {"src_factor": "zero", "dst_factor": "zero", "operation": "add"},
+    "alpha": {"src_factor": "zero", "dst_factor": "zero", "operation": "add"},
+}
+COV_FMT = wgpu.TextureFormat.rgba8unorm  # the sphere coverage, 0..1 per sample
+# (rgba, not r8: the shared _read_pixels readback path assumes 4 channels)
 
 
 def _pipeline(device, fmt, kind):
-    """One pipeline variant for the SOUP_DTYPE layout (see raster.wgsl).
+    """One pipeline variant for the SOUP_DTYPE / SPRITE_DTYPE layouts.
 
     opaque: 1 color target, depth write -- the all-opaque quantizing path.
     cover:  the opaque pass when translucent triangles exist: the same
@@ -156,7 +176,13 @@ def _pipeline(device, fmt, kind):
             1 - src.a = 0 per covered opaque sample).
     trans:  the translucent pass: accumulation + the two revealage
             products, back-face culled, depth-tested without write.
-    composite: the fullscreen WBOIT composite (on-screen draws)."""
+    composite: the fullscreen WBOIT composite (on-screen draws).
+    scolor:  the spheres' single pass: each fragment solves its exact hit,
+            its own AO/shadow (the shared pair physics), its per-sample
+            depth and color, with the E30 coverage feedaing an
+            alpha-to-coverage mask (never a mesh; SPHERES.md F).
+    scolor_cover: scolor when translucent triangles exist: the same draw
+            into the stored q, also zeroing the coverage revealage."""
     attrs = [
         {"shader_location": i, "format": f, "offset": SOUP_DTYPE.fields[n][1]}
         for i, (n, f) in enumerate(
@@ -171,6 +197,18 @@ def _pipeline(device, fmt, kind):
             ]
         )
     ]
+    sprite_attrs = [
+        {"shader_location": i, "format": f, "offset": SPRITE_DTYPE.fields[n][1]}
+        for i, (n, f) in enumerate(
+            [
+                ("p", "float32x3"),
+                ("r", "float32"),
+                ("c", "float32x3"),
+                ("a", "float32"),
+                ("id", "uint32"),
+            ]
+        )
+    ]
     shader = device.create_shader_module(code=WGSL)
     if kind == "composite":
         return device.create_render_pipeline(
@@ -182,6 +220,57 @@ def _pipeline(device, fmt, kind):
                 "module": shader,
                 "entry_point": "fs_full",
                 "targets": [{"format": fmt}],
+            },
+        )
+    if kind in ("scolor", "scolor_cover"):
+        targets = [{"format": fmt, "blend": _REPLACE_RGB},
+                   {"format": COV_FMT, "blend": _COVER}]
+        if kind == "scolor_cover":
+            targets.append({"format": WBOIT_FMT, "blend": _ZERO})
+        return device.create_render_pipeline(
+            layout="auto",
+            vertex={
+                "module": shader,
+                "entry_point": "vs_sprite",
+                "buffers": [{"array_stride": SPRITE_DTYPE.itemsize, "step_mode": "instance", "attributes": sprite_attrs}],
+            },
+            primitive={"topology": "triangle-list", "cull_mode": "none"},
+            depth_stencil={
+                "format": wgpu.TextureFormat.depth24plus,
+                "depth_write_enabled": True,  # frag_depth needs the write
+                "depth_compare": "less",  # vs OTHER fragments: exact
+            },
+            multisample={"count": MSAA,
+                         "alpha_to_coverage_enabled": True},  # per SAMPLE
+            fragment={
+                "module": shader,
+                "entry_point": "fs_scolor_cover" if kind == "scolor_cover" else "fs_scolor",
+                "targets": targets,
+            },
+        )
+    if kind == "strans":  # a ghost sphere: WBOIT by exact coverage
+        return device.create_render_pipeline(
+            layout="auto",
+            vertex={
+                "module": shader,
+                "entry_point": "vs_sprite",
+                "buffers": [{"array_stride": SPRITE_DTYPE.itemsize, "step_mode": "instance", "attributes": sprite_attrs}],
+            },
+            primitive={"topology": "triangle-list", "cull_mode": "none"},
+            depth_stencil={
+                "format": wgpu.TextureFormat.depth24plus,
+                "depth_write_enabled": False,
+                "depth_compare": "less",  # occlusion by opaque bodies, exact
+            },
+            multisample={"count": MSAA},
+            fragment={
+                "module": shader,
+                "entry_point": "fs_strans",
+                "targets": [
+                    {"format": WBOIT_FMT, "blend": _ADD},  # accum +=
+                    {"format": WBOIT_FMT, "blend": _MUL},  # Rtl *= 1 - a*c
+                    {"format": WBOIT_FMT, "blend": _MUL},  # Rcov *= 1 - a*c
+                ],
             },
         )
     targets = [{"format": fmt, "blend": None}]
@@ -261,19 +350,25 @@ class Raster:
         sky: float = 0.0,
         edges: Facets | None = None,
         device: wgpu.GPUDevice | None = None,
+        sprites: np.ndarray | None = None,
+        pixel=None,
     ) -> None:
         """`edges` is the soup's Facets template: passing it uploads the
         template facets' edge-line table for the facet-outline ink
-        (`draw(edges=True, ...)`; None = outlines unavailable)."""
+        (`draw(edges=True, ...)`; None = outlines unavailable).  `sprites`
+        is build_sprites' array -- the scene's analytic spheres, drawn as
+        exact orthographic disks with per-pixel AO/shadows from `pixel`,
+        the matching ao_gpu.PixelScene (None = no spheres)."""
 
         self.device = device = device or get_device()
-        self._p = soup["p"]  # soup positions, for the per-draw depth bracket
+        self._p_soup = soup["p"] if len(soup) else np.zeros((0, 3))
+        self._p = self._p_soup  # + the sprite centers, for the depth bracket
         self._n_verts = len(soup)
         self.n_slots = len(occ)
         self._light_scale, self._sky = light_scale, sky
         self._vbuf = _buf(device, soup.tobytes(), wgpu.BufferUsage.VERTEX)
         self._ibuf = None
-        self._apply_alphas(soup)  # opacity routing (translucent index buffer)
+        self._soup = soup
         self._fbuf = _buf(
             device,
             np.concatenate(
@@ -281,7 +376,7 @@ class Raster:
             ).tobytes(),
             wgpu.BufferUsage.STORAGE,
         )
-        self._ubuf = _buf(device, b"\0" * 160, wgpu.BufferUsage.UNIFORM)
+        self._ubuf = _buf(device, b"\0" * 208, wgpu.BufferUsage.UNIFORM)
         # the template facets' edge lines (a 16 B all-padding table when the
         # outlines are off: the shader gate returns before any read)
         etab = (
@@ -291,8 +386,60 @@ class Raster:
         )
         self._E = int(edges.E) if edges is not None else 1
         self._ebuf = _buf(device, etab.tobytes(), wgpu.BufferUsage.STORAGE)
+        # the analytic spheres (SPRITE_DTYPE; None/empty = none) and the
+        # PixelScene whose per-pixel AO/shadow dispatch shades them
+        self._sprites = None
+        self._spritbuf = None
+        self._n_sprites = 0
+        self._n_s_opaque = 0
+        self._spr_trans = False
+        self._pixel = None
+        self._r_pad = 0.0  # the sprite radii pad for the depth bracket
+        self._apply_alphas(soup)  # triangle opacity routing
+        if sprites is not None and len(sprites):
+            self.set_sprites(sprites)
+        if pixel is not None:
+            self.set_pixel(pixel)
         self._pipes = {}  # (kind, color format) -> (pipeline, raster bind group)
         self._att = {}  # (width, height, color format) -> attachment bundle
+
+    def set_sprites(self, sprites: np.ndarray) -> None:
+        """Swap the sphere sprites (same body ids; e.g. new colors or
+        opacities): one buffer rewrite, no pipeline churn.  The buffer is
+        reordered opaque-first (stable), so the color pass draws the
+        opaque spheres and the ghost pass the rest, by first_instance."""
+        self._sprites = sprites
+        self._n_sprites = len(sprites)
+        # the depth bracket must cover the spheres too (their deepest
+        # point sits r_max beyond the center): pad both ends
+        self._r_pad = float(sprites["r"].max()) if len(sprites) else 0.0
+        self._rebind_p()
+        opaque = np.asarray(sprites["a"], np.float64) >= 1.0 - OPAQUE_EPS
+        self._n_s_opaque = 6 * int(opaque.sum())
+        self._spr_trans = bool((~opaque).any())
+        up = sprites[np.argsort(~opaque, kind="stable")]
+        if self._spritbuf is None:
+            self._spritbuf = _buf(self.device, up.tobytes(), wgpu.BufferUsage.VERTEX)
+        else:
+            self.device.queue.write_buffer(self._spritbuf, 0, up.tobytes())
+        self._route()
+
+    def _rebind_p(self):
+        """The depth-bracket points: soup vertices plus sprite centers."""
+        sp = (
+            np.asarray(self._sprites["p"], np.float64)
+            if self._sprites is not None and len(self._sprites)
+            else None
+        )
+        self._p = (
+            np.vstack([self._p_soup, sp]) if sp is not None and len(self._p_soup) else (sp if sp is not None else self._p_soup)
+        )
+
+    def set_pixel(self, pixel) -> None:
+        """Bind the ao_gpu.PixelScene that shades the spheres' pixels (its
+        light must match the draw's; the interactive view refreshes it with
+        set_light when the camera-locked key light turns)."""
+        self._pixel = pixel
 
     def draw(
         self,
@@ -361,16 +508,18 @@ class Raster:
 
     def set_shadows(self, S: ArrayLike) -> None:
         """Rewrite the S half of the facet buffer (the key light moved)."""
-        self.device.queue.write_buffer(
-            self._fbuf, self.n_slots * 4, np.asarray(S, np.float32).tobytes()
-        )
+        data = np.asarray(S, np.float32).tobytes()
+        if not data:  # an all-sphere scene has no facet slots to update
+            return
+        self.device.queue.write_buffer(self._fbuf, self.n_slots * 4, data)
 
     def set_occ(self, occ: ArrayLike) -> None:
         """Rewrite the occ half of the facet buffer (the alphas changed:
         occluders weight the occlusion product, so compute had to re-run)."""
-        self.device.queue.write_buffer(
-            self._fbuf, 0, np.asarray(occ, np.float32).tobytes()
-        )
+        data = np.asarray(occ, np.float32).tobytes()
+        if not data:  # an all-sphere scene has no facet slots to update
+            return
+        self.device.queue.write_buffer(self._fbuf, 0, data)
 
     def set_soup(self, soup: np.ndarray) -> None:
         """Swap the vertex buffer's contents for `soup` -- same vertex
@@ -385,45 +534,66 @@ class Raster:
                 f"set_soup needs the raster's own vertex count "
                 f"({self._n_verts}), got {len(soup)}"
             )
-        self._p = soup["p"]
-        self.device.queue.write_buffer(self._vbuf, 0, soup.tobytes())
+        self._soup = soup
+        self._rebind_p()
         self._apply_alphas(soup)
+        if len(soup):  # an all-sphere soup has no vertices to rewrite
+            self.device.queue.write_buffer(self._vbuf, 0, soup.tobytes())
 
     # ------------------------------------------------------------- internals
     def _apply_alphas(self, soup):
-        """(Re)derive the opacity routing from the soup's per-vertex
-        alphas: the opaque/translucent split (a triangle takes its alpha
-        from any vertex -- they are per body) and, when any translucent
-        triangle exists, the stable opaque-first index buffer."""
+        """(Re)derive the TRIANGLE opacity routing from the soup's
+        per-vertex alphas: the opaque/translucent split (a triangle takes
+        its alpha from any vertex -- they are per body) and, when any
+        translucent triangle exists, the stable opaque-first index buffer.
+        The SPHERES route in set_sprites (an instance buffer: the split is
+        first_instance, no indices needed)."""
         tri_alpha = (
             np.asarray(soup["a"], np.float64).reshape(-1, 3)[:, 0]
             if len(soup)
             else np.zeros(0)
         )
         translucent = tri_alpha < 1.0 - OPAQUE_EPS
-        self._trans = bool(translucent.any())
+        self._tri_trans = bool(translucent.any())
         self._n_opaque = 3 * int((~translucent).sum())
-        if not self._trans:
-            return
-        order = np.argsort(translucent, kind="stable")  # opaque triangles first
-        idx = (3 * order[:, None] + np.arange(3)).ravel().astype(np.uint32)
-        if self._ibuf is None:  # the first translucent triangle this Raster sees
-            self._ibuf = _buf(self.device, idx.tobytes(), wgpu.BufferUsage.INDEX)
-        else:  # same triangle count as before: rewrite the indices in place
-            self.device.queue.write_buffer(self._ibuf, 0, idx.tobytes())
+        if self._tri_trans:
+            order = np.argsort(translucent, kind="stable")  # opaque first
+            idx = (3 * order[:, None] + np.arange(3)).ravel().astype(np.uint32)
+            if self._ibuf is None:  # first translucent triangle this Raster sees
+                self._ibuf = _buf(self.device, idx.tobytes(), wgpu.BufferUsage.INDEX)
+            else:  # same triangle count as before: rewrite indices in place
+                self.device.queue.write_buffer(self._ibuf, 0, idx.tobytes())
+        self._route()
+
+    def _route(self):
+        """Anything translucent (triangles or spheres) selects the WBOIT
+        path for the whole draw."""
+        self._trans = bool(getattr(self, "_tri_trans", False) or getattr(self, "_spr_trans", False))
 
     def _pipe(self, kind, fmt):
         key = (kind, fmt)
         if key not in self._pipes:
             pipe = _pipeline(self.device, fmt, kind)
             bind = None
-            if kind != "composite":
+            if kind not in ("composite",):
                 # the translucent pass no longer reads the edge table, so
                 # its auto layout drops that binding (opaque-only ink)
-                bufs = [self._ubuf, self._fbuf]
-                if kind in ("opaque", "cover"):
-                    bufs.append(self._ebuf)
-                bind = _bind(self.device, pipe.get_bind_group_layout(0), bufs)
+                layout = pipe.get_bind_group_layout(0)
+                entries = [{"binding": 0, "resource": {"buffer": self._ubuf, "offset": 0, "size": self._ubuf.size}}]
+                if kind in ("opaque", "cover", "trans"):
+                    # the facet slots (13) and the ink's edge table (14):
+                    # past pairs.wgsl's 1-3 and the query's 5-9
+                    entries += [
+                        {"binding": 13, "resource": {"buffer": self._fbuf, "offset": 0, "size": self._fbuf.size}},
+                    ]
+                    if kind in ("opaque", "cover"):
+                        entries.append({"binding": 14, "resource": {"buffer": self._ebuf, "offset": 0, "size": self._ebuf.size}})
+                else:  # the sphere fragments: the shared pair physics
+                    entries += [
+                        {"binding": i, "resource": {"buffer": b, "offset": 0, "size": b.size}}
+                        for i, b in self._pixel.pass_buffers()
+                    ]
+                bind = self.device.create_bind_group(layout=layout, entries=entries)
             self._pipes[key] = (pipe, bind)
         return self._pipes[key]
 
@@ -441,54 +611,107 @@ class Raster:
         edges,
         edge_width,
     ):
-        """Record the opaque pass (and the translucent pass when the soup
-        has translucent triangles), resolving the quantized opaque color
-        into q_view."""
+        """Record the triangle passes and, when the scene has spheres, the
+        three sphere passes around the per-pixel AO/shadow dispatch: the
+        G-buffer pass (which sphere won each pixel, its coverage and
+        depth), the compute dispatch (the exact pair math at the pixel's
+        shading point) and the color pass (Tachyon shading blended by the
+        exact analytic coverage).  The triangles never resolve the color
+        target while spheres are present -- the sphere color pass blends
+        over them and resolves once."""
         if not vfov > 0:
             raise ValueError(f"vfov (vertical half-extent) must be > 0, got {vfov!r}")
         if edges and self._E == 0:
             raise ValueError(
                 "edges need the template: construct the Raster with edges=<Facets>"
             )
-        u = self._uniforms(view, vfov, width, height, light, clear, edges, edge_width)
+        u, cam = self._uniforms(view, vfov, width, height, light, clear, edges, edge_width)
         self.device.queue.write_buffer(self._ubuf, 0, u.tobytes())
         att = self._targets(width, height, fmt)
+        spheres = self._sprites is not None and self._n_sprites and self._pixel
+        if spheres:
+            if "cov_sph" not in att:
+                ra = wgpu.TextureUsage.RENDER_ATTACHMENT
+                att["cov_sph"] = self.device.create_texture(  # per-sample cover
+                    size=(width, height, 1), format=COV_FMT, usage=ra,
+                    sample_count=MSAA,
+                )
+                att["cov_sph_res"] = self.device.create_texture(
+                    size=(width, height, 1), format=COV_FMT,
+                    usage=ra
+                    | wgpu.TextureUsage.COPY_SRC
+                    | wgpu.TextureUsage.TEXTURE_BINDING,
+                )
         if not self._trans:
-            # the unchanged all-opaque path: one quantizing pass, MSAA
-            # resolve directly into the target, depth discarded
-            pipe, bind = self._pipe("opaque", fmt)
-            rp = enc.begin_render_pass(
-                color_attachments=[
-                    {
-                        "view": att["msaa"].create_view(),
-                        "resolve_target": q_view,
-                        "clear_value": clear,
-                        "load_op": "clear",
-                        "store_op": "discard",
-                    }
-                ],
-                depth_stencil_attachment={
-                    "view": att["depth"].create_view(),
-                    "depth_clear_value": 1.0,
-                    "depth_load_op": "clear",
-                    "depth_store_op": "discard",
-                },
+            if not spheres:
+                # the unchanged all-opaque path: one quantizing pass, MSAA
+                # resolve directly into the target, depth discarded
+                pipe, bind = self._pipe("opaque", fmt)
+                rp = enc.begin_render_pass(
+                    color_attachments=[
+                        {
+                            "view": att["msaa"].create_view(),
+                            "resolve_target": q_view,
+                            "clear_value": clear,
+                            "load_op": "clear",
+                            "store_op": "discard",
+                        }
+                    ],
+                    depth_stencil_attachment={
+                        "view": att["depth"].create_view(),
+                        "depth_clear_value": 1.0,
+                        "depth_load_op": "clear",
+                        "depth_store_op": "discard",
+                    },
+                )
+                rp.set_pipeline(pipe)
+                rp.set_bind_group(0, bind)
+                rp.set_vertex_buffer(0, self._vbuf)
+                rp.draw(self._n_verts, 1, 0, 0)
+                rp.end()
+                return
+            # opaque triangles stored (no resolve), then the sphere passes
+            tri_ran = False
+            if self._n_verts:
+                pipe, bind = self._pipe("opaque", fmt)
+                rp = enc.begin_render_pass(
+                    color_attachments=[
+                        {
+                            "view": att["msaa"].create_view(),
+                            "clear_value": clear,
+                            "load_op": "clear",
+                            "store_op": "store",
+                        }
+                    ],
+                    depth_stencil_attachment={
+                        "view": att["depth"].create_view(),
+                        "depth_clear_value": 1.0,
+                        "depth_load_op": "clear",
+                        "depth_store_op": "store",
+                    },
+                )
+                rp.set_pipeline(pipe)
+                rp.set_bind_group(0, bind)
+                rp.set_vertex_buffer(0, self._vbuf)
+                rp.draw(self._n_verts, 1, 0, 0)
+                rp.end()
+                tri_ran = True
+            self._sphere_passes(
+                enc, fmt, width, height, q_view, clear, cam,
+                depth_load=tri_ran, color_load=tri_ran, resolve_q=True,
             )
-            rp.set_pipeline(pipe)
-            rp.set_bind_group(0, bind)
-            rp.set_vertex_buffer(0, self._vbuf)
-            rp.draw(self._n_verts, 1, 0, 0)
-            rp.end()
             return
+        # translucent geometry present: the cover pass (opaque triangles,
+        # q stored but resolved only after the spheres blend into it)
         pipe, bind = self._pipe("cover", fmt)
         rp = enc.begin_render_pass(
             color_attachments=[
                 {
                     "view": att["msaa"].create_view(),
-                    "resolve_target": q_view,
+                    **({} if spheres else {"resolve_target": q_view}),
                     "clear_value": clear,
                     "load_op": "clear",
-                    "store_op": "discard",
+                    "store_op": "store" if spheres else "discard",
                 },
                 {  # coverage revealage: cleared 1, zeroed per covered sample
                     "view": att["rcov_msaa"].create_view(),
@@ -506,10 +729,27 @@ class Raster:
         )
         rp.set_pipeline(pipe)
         rp.set_bind_group(0, bind)
-        rp.set_vertex_buffer(0, self._vbuf)
-        rp.set_index_buffer(self._ibuf, "uint32")
-        rp.draw_indexed(self._n_opaque, 1, 0, 0, 0)
+        if self._n_opaque:  # an all-sphere scene has no triangle indices
+            rp.set_vertex_buffer(0, self._vbuf)
+            rp.set_index_buffer(self._ibuf, "uint32")
+            rp.draw_indexed(self._n_opaque, 1, 0, 0, 0)
         rp.end()
+        if spheres:
+            self._sphere_passes(
+                enc, fmt, width, height, None, clear, cam,
+                depth_load=True, color_load=True, resolve_q=False, cover=True,
+            )
+            rp = enc.begin_render_pass(  # resolve q after the sphere blend
+                color_attachments=[
+                    {
+                        "view": att["msaa"].create_view(),
+                        "load_op": "load",
+                        "store_op": "discard",
+                        "resolve_target": q_view,
+                    }
+                ]
+            )
+            rp.end()
         pipe, bind = self._pipe("trans", fmt)
         rp = enc.begin_render_pass(
             color_attachments=[
@@ -518,41 +758,136 @@ class Raster:
                     "resolve_target": att["accum_res"].create_view(),
                     "clear_value": (0.0, 0.0, 0.0, 0.0),
                     "load_op": "clear",
-                    "store_op": "discard",
+                    "store_op": "store",  # the ghost pass still loads it
                 },
                 {  # translucent-only transmittance, cleared 1
                     "view": att["rtl_msaa"].create_view(),
                     "resolve_target": att["rtl_res"].create_view(),
                     "clear_value": (1.0, 1.0, 1.0, 1.0),
                     "load_op": "clear",
-                    "store_op": "discard",
+                    "store_op": "store",
                 },
                 {  # the pass-1 coverage revealage, carried on
                     "view": att["rcov_msaa"].create_view(),
                     "resolve_target": att["rcov_res"].create_view(),
                     "load_op": "load",
-                    "store_op": "discard",
+                    "store_op": "store",
                 },
             ],
             depth_stencil_attachment={  # test against opaque depth, no write
                 "view": att["depth"].create_view(),
                 "depth_clear_value": 1.0,
                 "depth_load_op": "load",
-                "depth_store_op": "discard",
+                "depth_store_op": "store",  # the ghost pass may still load it
             },
         )
         rp.set_pipeline(pipe)
         rp.set_bind_group(0, bind)
-        rp.set_vertex_buffer(0, self._vbuf)
-        rp.set_index_buffer(self._ibuf, "uint32")
-        rp.draw_indexed(self._n_verts - self._n_opaque, 1, self._n_opaque, 0, 0)
+        if self._n_verts > self._n_opaque:  # translucent triangles present
+            rp.set_vertex_buffer(0, self._vbuf)
+            rp.set_index_buffer(self._ibuf, "uint32")
+            rp.draw_indexed(
+                self._n_verts - self._n_opaque, 1, self._n_opaque, 0, 0
+            )
+        rp.end()
+        if spheres and self._n_sprites > self._n_s_opaque // 6:
+            pipe, bind = self._pipe("strans", fmt)  # the ghost spheres
+            rp = enc.begin_render_pass(
+                color_attachments=[
+                    {
+                        "view": att["accum_msaa"].create_view(),
+                        "resolve_target": att["accum_res"].create_view(),
+                        "load_op": "load",
+                        "store_op": "discard",
+                    },
+                    {
+                        "view": att["rtl_msaa"].create_view(),
+                        "resolve_target": att["rtl_res"].create_view(),
+                        "load_op": "load",
+                        "store_op": "discard",
+                    },
+                    {
+                        "view": att["rcov_msaa"].create_view(),
+                        "resolve_target": att["rcov_res"].create_view(),
+                        "load_op": "load",
+                        "store_op": "discard",
+                    },
+                ],
+                depth_stencil_attachment={
+                    "view": att["depth"].create_view(),
+                    "depth_clear_value": 1.0,
+                    "depth_load_op": "load",
+                    "depth_store_op": "discard",
+                },
+            )
+            rp.set_pipeline(pipe)
+            rp.set_bind_group(0, bind)
+            rp.set_vertex_buffer(0, self._spritbuf)
+            rp.draw(6, self._n_sprites - self._n_s_opaque // 6, 0,
+                    self._n_s_opaque // 6)  # the ghosts, by first_instance
+            rp.end()
+
+    def _sphere_passes(
+        self, enc, fmt, width, height, q_view, clear, cam,
+        depth_load, color_load, resolve_q, cover=False,
+    ):
+        """The spheres' single pass: each fragment computes its exact
+        orthographic hit point, its own AO and shadow (the pair scan runs
+        right there, per sphere), the E30 coverage that feeds the
+        alpha-to-coverage mask, and its per-sample depth.  Covered samples
+        take the sphere's color outright (REPLACE); uncovered ones keep
+        the opaque layer's -- an MSAA triangle's exact semantics."""
+        att = self._att[(width, height, fmt)]
+        pipe, bind = self._pipe("scolor_cover" if cover else "scolor", fmt)
+        color = {
+            "view": att["msaa"].create_view(),
+            "clear_value": clear,
+            "load_op": "load" if color_load else "clear",
+            # resolving here (the opaque path) or storing for the later
+            # resolve pass (the translucent path) -- never discard the
+            # tile the q resolve still needs
+            "store_op": "discard" if resolve_q else "store",
+        }
+        if resolve_q:
+            color["resolve_target"] = q_view
+        attachments = [
+            color,
+            {  # the per-sample sphere coverage (resolves to cov_sph_res)
+                "view": att["cov_sph"].create_view(),
+                "resolve_target": att["cov_sph_res"].create_view(),
+                "clear_value": (0.0, 0.0, 0.0, 0.0),
+                "load_op": "clear",
+                "store_op": "discard",
+            },
+        ]
+        if cover:  # the revealage is zeroed where the sphere covered a sample
+            attachments.append(
+                {
+                    "view": att["rcov_msaa"].create_view(),
+                    "load_op": "load",
+                    "store_op": "store",
+                }
+            )
+        rp = enc.begin_render_pass(
+            color_attachments=attachments,
+            depth_stencil_attachment={
+                "view": att["depth"].create_view(),
+                "depth_clear_value": 1.0,
+                "depth_load_op": "load" if depth_load else "clear",
+                "depth_store_op": "store",  # the translucent passes load it
+            },
+        )
+        rp.set_pipeline(pipe)
+        rp.set_bind_group(0, bind)
+        rp.set_vertex_buffer(0, self._spritbuf)
+        rp.draw(6, self._n_s_opaque // 6, 0, 0)  # the opaque spheres
         rp.end()
 
     def _uniforms(self, view, vfov, width, height, light, clear, edges, edge_width):
         """The Uniforms struct (raster.wgsl) as flat float32."""
         view = np.asarray(view, np.float64)
-        zs = self._p @ view[2, :3] + view[2, 3]
-        far = -float(zs.min(initial=0.0))
+        zs = self._p @ view[2, :3] + view[2, 3] if len(self._p) else np.zeros(0)
+        far = -float(zs.min(initial=0.0)) + self._r_pad
         pad = 1e-5 * (far + 1.0)  # margin against float32 rounding at both ends
         proj = np.array(
             [
@@ -569,12 +904,14 @@ class Raster:
         # changes no byte of a translucent render either.  zs.max needs no
         # initial: every zs is negative unless geometry sits behind the
         # image plane, which the max(0, .) clamp folds away.
-        d_near = max(0.0, -float(zs.max())) if len(zs) else 0.0
+        d_near = (
+            max(0.0, -float(zs.max()) - self._r_pad) if len(zs) else 0.0
+        )
         extent = max(far - d_near, 1e-30)
         # the outline is HALF edge_width per facet (each facet inks its own
         # half of every shared edge line), centered on the edge lines: an
         # edge_width-wide line in SCENE units, half of it at the silhouettes
-        u = np.zeros(40, np.float32)
+        u = np.zeros(52, np.float32)
         u[:16] = (proj @ view).astype(np.float32).T.ravel()  # column-major
         u[16:20], u[20] = [*np.asarray(light, np.float64), self._light_scale], self._sky
         u[26] = 0.5 * edge_width if edges else -1.0  # view.z; <= 0: outlines off
@@ -585,7 +922,14 @@ class Raster:
             (-pad - d_near) / extent,
         ]
         u[32:36] = [*clear[:3], 1.0 if clear[3] >= 1.0 else 0.0]
-        return u
+        # the ortho camera for the sphere passes: the eye is the image
+        # window's center (look_at's frame), the basis rows the view's
+        eye = -view[:3, :3].T @ view[:3, 3]
+        u[36:40] = [*eye, vfov]
+        u[40:44] = [*view[0, :3], width / height]
+        u[44:48] = [*view[1, :3], width]
+        u[48:52] = [*(-view[2, :3]), height]
+        return u, (u[36:40], u[40:44], u[44:48], u[48:52])
 
     def _targets(self, width, height, format):
         key = (width, height, format)
@@ -601,7 +945,7 @@ class Raster:
                 "depth": self.device.create_texture(
                     size=(width, height, 1),
                     format=wgpu.TextureFormat.depth24plus,
-                    usage=ra,
+                    usage=ra | wgpu.TextureUsage.TEXTURE_BINDING,
                     sample_count=MSAA,
                 ),
             }
@@ -642,6 +986,18 @@ class Raster:
         it reads (a resize drops both together)."""
         bundle = self._att[(width, height, fmt)]
         if "comp_bind" not in bundle:
+            if "cov_sph_res" not in bundle:  # no spheres: a zero coverage
+                bundle["cov_sph_res"] = self.device.create_texture(
+                    size=(1, 1, 1), format=COV_FMT,
+                    usage=wgpu.TextureUsage.TEXTURE_BINDING
+                    | wgpu.TextureUsage.COPY_DST,
+                )
+                self.device.queue.write_texture(
+                    {"texture": bundle["cov_sph_res"]},
+                    bytes(4),
+                    {"bytes_per_row": 4, "rows_per_image": 1},
+                    (1, 1, 1),
+                )
             pipe, _ = self._pipe("composite", fmt)
             bundle["comp_bind"] = self.device.create_bind_group(
                 layout=pipe.get_bind_group_layout(0),
@@ -658,7 +1014,8 @@ class Raster:
                 + [
                     {"binding": i, "resource": bundle[n].create_view()}
                     for i, n in enumerate(
-                        ["q_res", "accum_res", "rtl_res", "rcov_res"], 1
+                        ["q_res", "accum_res", "rtl_res", "rcov_res",
+                         "cov_sph_res"], 1
                     )
                 ],
             )
@@ -690,7 +1047,7 @@ def _read_pixels(device, texture, width, height, dtype):
     return img
 
 
-def _composite(q_img, accum, rtl, rcov, opaque_bg):
+def _composite(q_img, accum, rtl, rcov, opaque_bg, q_cov=None):
     """The WBOIT composite on the CPU, in float64:
 
         chat = accum.rgb / accum.a      alpha-weighted average layer color
@@ -704,7 +1061,11 @@ def _composite(q_img, accum, rtl, rcov, opaque_bg):
     errs by up to 64/255 where an opaque MSAA edge overlaps translucent
     geometry behind it.  Quantization is floor(255 c + 1/2), not tachyon's
     trunc: these pixels have no trunc'd counterpart."""
-    cov = q_img[..., 3:4].astype(np.float64) / 255.0
+    a_tri = q_img[..., 3:4].astype(np.float64) / 255.0
+    if q_cov is None:
+        cov = a_tri
+    else:  # the opaque spheres' per-sample coverage rides on the triangles'
+        cov = q_cov[..., None] + (1.0 - q_cov[..., None]) * a_tri
     q = np.where(
         cov > 0.0,
         q_img[..., :3].astype(np.float64) / 255.0 / np.maximum(cov, 1.0 / 255.0),
@@ -739,6 +1100,8 @@ def render_rgba(
     edges: Facets | None = None,
     edge_width: float = 0.05,
     device: wgpu.GPUDevice | None = None,
+    sprites: np.ndarray | None = None,
+    pixel=None,
 ) -> np.ndarray:
     """Orthographic raster of the soup offscreen -> (H, W, 4) uint8,
     straight alpha.
@@ -769,7 +1132,8 @@ def render_rgba(
 
     """
     clear = (*BG, 1.0) if opaque_bg else (0.0, 0.0, 0.0, 0.0)
-    if not len(soup):  # an empty soup renders pure background
+    n_sprites = 0 if sprites is None else len(sprites)
+    if not len(soup) and not n_sprites:  # nothing at all: pure background
         img = np.zeros((height, width, 4), np.uint8)
         if opaque_bg:
             img[..., :3] = np.round(np.asarray(BG) * 255).astype(np.uint8)
@@ -783,6 +1147,8 @@ def render_rgba(
         sky=sky,
         edges=edges,
         device=device,
+        sprites=sprites if n_sprites else None,
+        pixel=pixel if n_sprites else None,
     )
     device = r.device
     fmt = wgpu.TextureFormat.rgba8unorm
@@ -805,12 +1171,29 @@ def render_rgba(
             edge_width=edge_width,
         )
         img = _read_pixels(device, qtex, width, height, np.uint8)
+        if sprites is not None and len(sprites):
+            # the spheres' per-sample coverage: the opaque layer's total is
+            # cs + (1 - cs) * a_tri (the alpha channel holds a_tri; the
+            # spheres write only colors at their masked samples)
+            cov_tex = r._att[(width, height, fmt)]["cov_sph_res"]
+            cs = (
+                _read_pixels(device, cov_tex, width, height, np.uint8)
+                [..., 0].astype(np.float64)
+                / 255.0
+            )
+            a = cs[..., None] + (1.0 - cs[..., None]) * (
+                img[..., 3:4].astype(np.float64) / 255.0
+            )
+            img[..., 3] = np.clip(np.floor(a[..., 0] * 255.0 + 0.5), 0, 255).astype(
+                np.uint8
+            )
+        else:
+            a = img[..., 3:4].astype(np.float64) / 255.0
         # resolved pixels are premultiplied by MSAA coverage (alpha = k/4);
         # recover straight RGB exactly, as tachyon would have written it
-        a = img[..., 3:4].astype(np.float64)
         img[..., :3] = np.where(
             a > 0,
-            np.rint(img[..., :3].astype(np.float64) * 255.0 / np.maximum(a, 1)),
+            np.rint(img[..., :3].astype(np.float64) / np.maximum(a, 1.0 / 255.0)),
             0,
         ).astype(np.uint8)
         return img
@@ -834,10 +1217,18 @@ def render_rgba(
     accum = _read_pixels(device, att["accum_res"], width, height, np.float16)
     rtl = _read_pixels(device, att["rtl_res"], width, height, np.float16)
     rcov = _read_pixels(device, att["rcov_res"], width, height, np.float16)
+    q_cov = None
+    if sprites is not None and len(sprites):
+        q_cov = (
+            _read_pixels(device, att["cov_sph_res"], width, height, np.uint8)
+            [..., 0].astype(np.float64)
+            / 255.0
+        )
     return _composite(
         q_img,
         accum.astype(np.float64),
         rtl.astype(np.float64),
         rcov.astype(np.float64),
         opaque_bg,
+        q_cov,
     )

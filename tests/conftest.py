@@ -105,6 +105,47 @@ def mc_union(pos, quat, fac, points, normals, rays, rng, owner=None):
 
 
 # ------------------------------------------ exact analytic math (float64) ----
+def occ_sphere(rel, r, n):
+    """EXACT horizon-clipped occlusion by one sphere (SPHERES.md E4/E13/
+    E14/E18, the kernel formula in float64): rel = c - p, n the shaded
+    normal.  Validated against cosine-weighted MC in test_spheres."""
+    d = np.linalg.norm(rel)
+    if d <= r:
+        return 1.0  # E14: the point is enclosed
+    u = rel / d
+    mu = float(np.dot(n, u))
+    st = r / d
+    if mu >= st:
+        return st * st * mu  # E4: cap fully above the horizon
+    if mu <= -st:
+        return 0.0  # fully below
+    ct = math.sqrt(max((d - r) * (d + r), 0.0)) / d  # cos, stable
+    sg = math.sqrt(max(1.0 - mu * mu, 0.0))
+    lam_s = math.acos(max(-1.0, min(1.0, -(ct * mu) / (sg * st))))
+    un = math.acos(max(-1.0, min(1.0, ct / sg)))  # lambda_n*
+    A = sg * ct  # E18's cancellation-free assembly
+    one_A = (st * st + mu * mu * ct * ct) / (1.0 + A)
+    ums = un - math.sin(un)
+    if un < 1e-2:
+        ums = un**3 / 6.0 * (1.0 - un * un / 20.0)
+    return (st * st * mu * lam_s + un * one_A + A * ums) / math.pi
+
+
+def sphere_blocked(rel, r, light, eps=1e-7):
+    """EXACT half-line sphere shadow test (SPHERES.md E25), the kernel's
+    HIT_EPS semantics: does the ray p + tL, t > 0 cross the sphere?
+    rel = c - p."""
+    b = -float(np.dot(rel, light))
+    per2 = float(rel @ rel) - b * b
+    if per2 >= (r + 1e-9) ** 2:
+        return False
+    disc = r * r - per2
+    if disc <= 0.0:
+        return False
+    sq = math.sqrt(disc)
+    return (-b + sq) >= max(-b - sq, 0.0) + eps
+
+
 def lambert_psa(verts, count, p, n):
     """Signed projected solid angle of padded planar polygons; front-facing
     polygons wound CCW from outside evaluate NEGATIVE (Lambert 1760)."""
@@ -227,6 +268,86 @@ def ref_scene(pos, quat, fac, light, d_cut_diam=3.0, alpha=None):
     return occ.reshape(N, fac.K)[:, fac.tri_facet].ravel(), S.reshape(N, fac.K)[
         :, fac.tri_facet
     ].ravel()
+
+
+def ref_scene_multi(pos, quat, tindex, templates, light, d_cut_diam=3.0, alpha=None):
+    """The float64 MIXED reference for ao_gpu.compute (one template or a
+    list with one per type, exactly as the engine takes them): polyhedron
+    facets sampled at their centroids (the polygon occluder math -- an
+    independent formulation equal to the kernel's triangle fans), sphere
+    occluders the exact clipped cap (occ_sphere), shadows the exact
+    predicates; the fan replication and slot layout match build_soup's
+    (spheres contribute no slots).  alpha=None = all opaque."""
+    from ittyon.geometry import Facets, Sphere, scene_templates
+
+    R = rowan.to_matrix(rowan.normalize(quat))
+    light = np.asarray(light, np.float64)
+    light /= np.linalg.norm(light)
+    N = len(pos)
+    tindex = np.zeros(N, np.int64) if tindex is None else np.asarray(tindex, np.int64)
+    uniq, type_tmpl = scene_templates(templates, tindex, None)
+    body_tmpl = type_tmpl[tindex]
+    alpha = np.ones(N) if alpha is None else np.asarray(alpha, np.float64)
+    kind = ["s" if isinstance(t, Sphere) else "p" for t in uniq]
+    rb = np.array([t.r_b for t in uniq])
+    occ, S = [], []
+    for i in range(N):
+        ti = body_tmpl[i]
+        if kind[ti] == "s":
+            continue  # spheres shade per pixel: no slots in the reference
+        fac = uniq[ti]
+        d_cut_i = d_cut_diam * 2.0 * rb[ti]
+        for k in range(fac.K):
+            p = pos[i] + R[i] @ fac.centroid[k]
+            n = R[i] @ fac.normal[k]
+            rem = 1.0
+            s = 1.0
+            for j in range(N):
+                if j == i:
+                    continue
+                tj = body_tmpl[j]
+                rel = pos[j] - p
+                if np.linalg.norm(rel) <= d_cut_diam * 2.0 * rb[tj]:
+                    if kind[tj] == "s":
+                        t_occ = occ_sphere(rel, uniq[tj].r, n)
+                    else:
+                        t_occ = body_occ(R[j].T @ (p - pos[j]), R[j].T @ n, uniq[tj])
+                    if alpha[j] > 1e-6:
+                        rem *= 1.0 - min(alpha[j] * t_occ, 1.0)
+                if s > 0.0:
+                    hit = (
+                        sphere_blocked(rel, uniq[tj].r, light)
+                        if kind[tj] == "s"
+                        else (
+                            (rb[tj] + 1e-9) ** 2
+                            > rel @ rel - (rel @ light) ** 2
+                            and ray_blocked_convex(
+                                (uniq[tj].offset - uniq[tj].normal @ R[j].T @ (p - pos[j]))[None],
+                                (uniq[tj].normal @ (R[j].T @ light))[None],
+                            )[0]
+                        )
+                    )
+                    if hit:
+                        if alpha[j] >= 1.0 - 1e-6:
+                            s = 0.0
+                        else:
+                            s *= 1.0 - alpha[j]
+            occ.append(1.0 - rem)
+            S.append(s)
+    # the fan replication, per body, in the soup's slot order
+    t_slots = [t.T if isinstance(t, Facets) else 0 for t in uniq]
+    occ_out, S_out = [], []
+    q = 0
+    for i in range(N):
+        ti = body_tmpl[i]
+        if kind[ti] == "s":
+            continue
+        fac = uniq[ti]
+        for t in range(fac.T):
+            occ_out.append(occ[q + fac.tri_facet[t]])
+            S_out.append(S[q + fac.tri_facet[t]])
+        q += fac.K
+    return np.array(occ_out), np.array(S_out)
 
 
 # --------------------------------------------------------------- templates ---

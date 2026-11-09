@@ -68,9 +68,9 @@ MODE = "live"
 
 
 class Viewer:
-    """An interactive window over one scene: left-drag orbits the origin,
-    the wheel zooms, and every frame rasterizes through the same Raster
-    path as render_rgba."""
+    """An interactive window over one scene: left-drag orbits the scene's
+    bounding-box center, the wheel zooms, and every frame rasterizes
+    through the same Raster path as render_rgba."""
 
     def __init__(
         self,
@@ -79,6 +79,8 @@ class Viewer:
         S,
         *,
         shadows=None,
+        sprites=None,
+        pixels=None,
         canvas=None,
         title="ittyon",
         size=(900, 700),
@@ -92,12 +94,19 @@ class Viewer:
         device=None,
     ):
         self.device = device = device or get_device()
-        if not len(soup):
+        n_sprites = 0 if sprites is None else len(sprites)
+        if not len(soup) and not n_sprites:
             raise ValueError("empty scene: no bodies to view")
-        # the camera orbits the origin (the scene is centered there): park
-        # the image plane in front of the whole soup -- the soup vertices
-        # already carry the bodies' extent
-        lo, hi = soup["p"].min(0), soup["p"].max(0)
+        # the camera orbits the SCENE's bounding-box center (off-center
+        # scenes, e.g. the FCC block in [0, 7]^3, frame centered): park the
+        # image plane in front of the whole scene -- the soup vertices and
+        # the sprite centers (grown by their radii) carry the extent
+        pts = [soup["p"]] if len(soup) else []
+        if n_sprites:
+            pts.append(np.asarray(sprites["p"], np.float64))
+        allp = np.vstack(pts) if pts else np.zeros((1, 3))
+        pad = float(sprites["r"].max()) if n_sprites else 0.0
+        lo, hi = allp.min(0) - pad, allp.max(0) + pad
         corners = np.array(
             [
                 [x, y, z]
@@ -107,12 +116,19 @@ class Viewer:
             ]
         )
         self.cam = OrbitCamera(
-            vfov=1.0, dist=2.0 * float(np.linalg.norm(hi - lo)), az=az, el=el
+            vfov=1.0,
+            dist=2.0 * float(np.linalg.norm(hi - lo)),
+            az=az,
+            el=el,
+            center=0.5 * (lo + hi),  # orbit and frame the SCENE, not the origin
         )
         self._shadows = shadows
+        self._pixels = pixels  # -> PixelScene at the light (sphere scenes)
         self._edges = (edges is not None, edge_width)
         self.raster = Raster(
-            soup, occ, S, light_scale=light_scale, sky=sky, edges=edges, device=device
+            soup, occ, S, light_scale=light_scale, sky=sky, edges=edges,
+            device=device, sprites=sprites if n_sprites else None,
+            pixel=pixels(light_key := key_light_dir(self.cam.view())) if pixels else None,
         )
         if canvas is None:  # the frontend default: rendercanvas' wx backend
             from rendercanvas.wx import RenderCanvas
@@ -148,10 +164,14 @@ class Viewer:
     def _draw(self):
         moving = time.perf_counter() - self._nav_time <= SETTLE
         light = key_light_dir(self.cam.view())
-        if self._shadows is not None and (
-            (MODE == "live" and moving) or (self._stale and not moving)
-        ):
+        refresh = (MODE == "live" and moving) or (self._stale and not moving)
+        if refresh and self._shadows is not None:
             self.raster.set_shadows(self._shadows(light))
+        if refresh and self._pixels is not None:
+            # the spheres shade per pixel under the turning key light: the
+            # PixelScene's light-dependent tables follow the camera
+            self.raster.set_pixel(self._pixels(light))
+        if refresh:
             self._stale = False
         elif self._stale:  # "freeze", still moving: poll again next frame
             self.canvas.request_draw()
@@ -176,18 +196,21 @@ class Viewer:
         shades with; OVITO's headlight turns with the view)."""
         return key_light_dir(self.cam.view())
 
-    def set_buffers(self, soup=None, occ=None, S=None):
+    def set_buffers(self, soup=None, occ=None, S=None, sprites=None):
         """Swap scene buffers in place: no new Raster, no pipeline or
         attachment churn -- the sidebar tiles' live-update path.  `soup`
         must hold the same vertex count (per-type opacity edits do),
-        `occ`/`S` the matching shading arrays; any argument may be None to
-        keep the current one.  The next frame draws the new buffers."""
+        `occ`/`S` the matching shading arrays, `sprites` the sphere
+        sprites; any argument may be None to keep the current one.  The
+        next frame draws the new buffers."""
         if soup is not None:
             self.raster.set_soup(soup)
         if occ is not None:
             self.raster.set_occ(occ)
         if S is not None:
             self.raster.set_shadows(S)
+        if sprites is not None:
+            self.raster.set_sprites(sprites)
         self.canvas.request_draw()
 
     def _handle(self, ev):
@@ -263,11 +286,14 @@ class MainWindow(wx.Frame):
         # the scene's ink defaults, overridable like any Viewer keyword
         viewer_kwargs.setdefault("edges", scene.edge_template)
         viewer_kwargs.setdefault("edge_width", scene.edge_width)
+        sprites = scene.sprites()
         self.viewer = Viewer(
             scene.soup(),
             occ,
             S,
             shadows=scene.shadows,
+            pixels=scene.pixel,
+            sprites=sprites if len(sprites) else None,
             canvas=self.canvas,
             **viewer_kwargs,
         )
@@ -282,9 +308,22 @@ class MainWindow(wx.Frame):
 
     # ------------------------------------------------------------- the tiles
     def _install(self, tiles):
-        """Mount the requested tile set (None -> the standard set)."""
+        """Mount the requested tile set: None -> the standard set, False ->
+        none (the plain view-only window, as gui.view documents), a list ->
+        as given.  Reject anything else with a clear message: a bool other
+        than False here used to half-build the frame and crash wx at
+        teardown."""
         if tiles is None:
             tiles = self.default_tiles()
+        elif tiles is False:
+            tiles = []
+        try:
+            tiles = list(tiles)
+        except TypeError as e:
+            raise TypeError(
+                f"tiles must be None (the standard set), False (none) or a "
+                f"list of Tile objects, got {tiles!r}"
+            ) from e
         for tile in tiles:
             self.sidebar.add(tile)
 
@@ -315,11 +354,17 @@ class MainWindow(wx.Frame):
         again.  The transient is the same deal as the window's frozen
         shadows while orbiting: exact at settle."""
         self.scene.set_alphas(alphas)
+        sprites = self.scene.sprites()
         if not settled:
-            self.viewer.set_buffers(soup=self.scene.soup())
+            self.viewer.set_buffers(soup=self.scene.soup(),
+                                    sprites=sprites if len(sprites) else None)
         else:
+            # the PixelScene's per-body alphas went stale with the soup's:
+            # rebuild it at the next refresh (the light has not moved)
+            self.scene._pixel = None
             occ, S = self.scene.compute(self.viewer.light)
-            self.viewer.set_buffers(self.scene.soup(), occ, S)
+            self.viewer.set_buffers(self.scene.soup(), occ, S,
+                                    sprites=sprites if len(sprites) else None)
 
     def _on_close(self, event):
         try:  # stop the canvas' draws before the frame goes
@@ -376,7 +421,9 @@ def view(
         occ, S = scene.compute(key_light_dir(cam.view()))
         kwargs.setdefault("edges", scene.edge_template)  # the ink defaults,
         kwargs.setdefault("edge_width", scene.edge_width)  # overridable
-        Viewer(scene.soup(), occ, S, shadows=scene.shadows, **kwargs)
+        sprites = scene.sprites()
+        Viewer(scene.soup(), occ, S, shadows=scene.shadows, pixels=scene.pixel,
+               sprites=sprites if len(sprites) else None, **kwargs)
     else:
         MainWindow(scene, tiles=tiles, **kwargs)
     loop.run()

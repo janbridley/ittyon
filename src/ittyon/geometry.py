@@ -21,6 +21,7 @@ Spheres (also planned) never enter here at all: they shade analytically
 and are never meshed.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -79,6 +80,82 @@ class Facets:
                 "facet order (the fans' concatenation order)"
             )
         self.tri_base = base
+
+
+@dataclass
+class Sphere:
+    """An ANALYTIC sphere template of radius r -- never meshed, for any
+    pass: occlusion is the exact horizon-clipped cap closed form and the
+    shadow the exact quadratic (SPHERES.md E13/E14/E25), the raster draws
+    the exact orthographic disk with analytic coverage (E27-E30), and the
+    AO/shadows are evaluated per pixel (a sphere has no flat-shaded
+    facets: T = 0 shading slots -- every surface point has its own shade).
+    A sphere's orientation is physically irrelevant; `r_b = r`."""
+
+    r: float
+
+    def __post_init__(self):
+        if not float(self.r) > 0.0:
+            raise ValueError(f"the sphere radius must be > 0, got {self.r!r}")
+
+    @property
+    def r_b(self) -> float:
+        return float(self.r)
+
+    @property
+    def K(self) -> int:  # no facets, no fans -- nothing to flat-shade
+        return 0
+
+    @property
+    def T(self) -> int:  # no shading slots -- spheres shade per pixel
+        return 0
+
+
+Template = (Facets, Sphere)
+
+
+def sphere(r: float) -> Sphere:
+    """An analytic sphere template of radius r (SPHERES.md: never meshed --
+    exact clipped-cap occlusion, exact quadratic shadows, exact
+    rasterization; orientation-independent, T = 0 shading slots)."""
+    return Sphere(r)
+
+
+def scene_templates(templates, tindex=None, n_types=None):
+    """Normalize a scene's template argument: (uniq, type_tmpl).
+
+    `templates` is ONE Facets/Sphere (every body uses it -- the classic
+    single-template scene) or a sequence with ONE ENTRY PER TYPE (body b
+    uses templates[tindex[b]]; several types may share one object -- it is
+    uploaded once).  Returns the unique templates in first-use order and
+    each type's index into them; the caller maps bodies through
+    type_tmpl[tindex]."""
+    if isinstance(templates, Template):
+        n_types = n_types or (1 if tindex is None or not len(tindex) else int(np.max(tindex)) + 1)
+        uniq, type_tmpl = [templates], np.zeros(n_types, np.int64)
+    else:
+        seq = list(templates)
+        if not seq:
+            raise ValueError("the scene needs at least one template")
+        if n_types is None:  # a list IS the per-type mapping
+            n_types = len(seq)
+        if len(seq) != n_types:
+            raise ValueError(
+                f"one template per type ({n_types}), got {len(seq)}"
+            )
+        if tindex is not None and len(tindex) and int(np.max(tindex)) >= n_types:
+            raise ValueError(
+                f"tindex {int(np.max(tindex))} exceeds the {n_types} templates"
+            )
+        uniq, type_tmpl = [], np.empty(len(seq), np.int64)
+        for i, t in enumerate(seq):
+            if not isinstance(t, Template):
+                raise TypeError(f"templates[{i}] is no Facets or Sphere: {t!r}")
+            at = next((j for j, u in enumerate(uniq) if u is t), None)
+            type_tmpl[i] = len(uniq) if at is None else at  # alias dedup
+            if at is None:
+                uniq.append(t)
+    return uniq, type_tmpl
 
 
 def extract_facets(tmpl_v: ArrayLike) -> Facets:
@@ -183,49 +260,113 @@ def build_soup(
     pos: ArrayLike,
     quat: ArrayLike,
     tindex: ArrayLike,
-    facets: Facets,
+    facets: Facets | Sphere | Sequence,
     colors: ArrayLike,
     alphas: ArrayLike | None = None,
 ) -> np.ndarray:
-    """Flat-shaded triangle soup; tindex picks each body's color and opacity.
-    Vertex normals are the triangle normals (the planes the AO kernel
-    shades); every vertex carries its triangle SLOT (body * T + triangle),
-    the index the raster uses to look up its AO/shadow result, its body's
-    opacity alpha in [0, 1] (1 = opaque; `alphas` is per-type like `colors`,
-    None = all opaque), and its facet's template id for the ink pass.  The
+    """Flat-shaded triangle soup of the scene's POLYHEDRON bodies (sphere
+    bodies contribute no triangles -- they render analytically, see
+    build_sprites); tindex picks each body's color, opacity and (when
+    `facets` is a sequence) its template.  Vertex normals are the triangle
+    normals (the planes the AO kernel shades); every vertex carries its
+    triangle SLOT (the index the raster looks up its AO/shadow result
+    through -- slot bases run over the polyhedron bodies in body order),
+    and its facet's GLOBAL template-facet id for the ink pass.  The
     one-alpha principle: the soup alpha drives both the display blend and,
     as `compute`'s per-body alpha, the AO/shadow physics."""
     pos = np.asarray(pos, np.float64)
     tindex = np.asarray(tindex, np.int64)
+    colors = np.asarray(colors, np.float64).reshape(-1, 3)
+    uniq, type_tmpl = scene_templates(facets, tindex, len(colors))
+    body_tmpl = type_tmpl[tindex]
+    poly = [(t, u) for u, t in enumerate(uniq) if isinstance(t, Facets)]
+    if not poly:
+        return np.zeros(0, SOUP_DTYPE)  # all spheres: no triangles at all
     # unit quaternions (w, x, y, z), body -> world: R @ v_body
     R = rowan.to_matrix(rowan.normalize(np.asarray(quat, np.float64)))
-    corners = (
-        np.einsum("nij,fkj->nfki", R, facets.v[facets.faces]) + pos[:, None, None, :]
-    ).reshape(-1, 3)
-    soup = np.zeros(len(corners), SOUP_DTYPE)
-    soup["p"] = corners
-    soup["n"] = np.repeat(
-        np.einsum("nij,fj->nfi", R, facets.tri_normal).reshape(-1, 3),
-        3,
-        axis=0,
-    )
-    soup["c"] = np.repeat(
-        np.asarray(colors, np.float64).reshape(-1, 3)[tindex],
-        3 * facets.T,
-        axis=0,
-    )
-    soup["slot"] = np.repeat(
-        (np.arange(len(pos))[:, None] * facets.T + np.arange(facets.T)[None, :]).ravel(), 3
-    )
+    # per-body corner blocks: 3 * T_t corners for each polyhedron body, in
+    # body order (spheres leave no gap -- the soup holds only polyhedra)
+    t_slots = np.array([t.T if isinstance(t, Facets) else 0 for t in uniq], np.int64)
+    sizes = 3 * t_slots[body_tmpl]
+    starts = np.concatenate(([0], np.cumsum(sizes)))[:-1]
+    slot_base = np.concatenate(([0], np.cumsum(t_slots[body_tmpl])))[:-1]
+    soup = np.zeros(int(sizes.sum()), SOUP_DTYPE)
     alphas = np.ones(len(colors)) if alphas is None else np.asarray(alphas, np.float64)
     if len(alphas) != len(colors):
         raise ValueError(
             f"alphas needs one entry per color/type ({len(colors)}), got {len(alphas)}"
         )
-    soup["a"] = np.repeat(np.clip(alphas[tindex], 0.0, 1.0), 3 * facets.T)
-    # per-corner facet coords: identical for every body (uv/facet are
-    # body-local), tiled along the body axis to match the body-major corner
-    # order above
-    soup["uv"] = np.tile(facet_corner_uv(facets), (len(pos), 1))
-    soup["facet"] = np.tile(np.repeat(facets.tri_facet, 3), len(pos))
+    facet_base = 0  # the ink's global facet ids: polyhedron facets, uniq order
+    for fac, u in poly:
+        sel = np.flatnonzero(body_tmpl == u)  # bodies of this template
+        n_tri = fac.T
+        idx = (starts[sel][:, None] + np.arange(3 * n_tri)).ravel()
+        corners = (
+            np.einsum("nij,fkj->nfki", R[sel], fac.v[fac.faces]) + pos[sel][:, None, None, :]
+        ).reshape(-1, 3)
+        soup["p"][idx] = corners
+        soup["n"][idx] = np.einsum("nij,tj->nti", R[sel], fac.tri_normal).repeat(
+            3, axis=1
+        ).reshape(-1, 3)
+        soup["c"][idx] = np.repeat(colors[tindex[sel]], 3 * n_tri, axis=0)
+        soup["slot"][idx] = np.repeat(
+            slot_base[sel][:, None] + np.arange(n_tri), 3
+        ).ravel()
+        soup["a"][idx] = np.repeat(np.clip(alphas[tindex[sel]], 0.0, 1.0), 3 * n_tri)
+        soup["uv"][idx] = np.tile(facet_corner_uv(fac), (len(sel), 1))
+        soup["facet"][idx] = np.tile(
+            np.repeat(fac.tri_facet + facet_base, 3), len(sel)
+        )
+        facet_base += fac.K
     return soup
+
+
+# interleaved sprite layout, 40 B: the sphere's world center, radius,
+# color, opacity and BODY index (the per-pixel AO/shadow pass needs the
+# body it shades, for the j == i self-skip and its alpha)
+SPRITE_DTYPE = np.dtype(
+    [
+        ("p", "<f4", (3,)),
+        ("r", "<f4"),
+        ("c", "<f4", (3,)),
+        ("a", "<f4"),
+        ("id", "<u4"),
+    ]
+)
+
+
+def build_sprites(
+    pos: ArrayLike,
+    tindex: ArrayLike,
+    templates: Facets | Sphere | Sequence,
+    colors: ArrayLike,
+    alphas: ArrayLike | None = None,
+) -> np.ndarray:
+    """The scene's SPHERE bodies as analytic sprites (SPRITE_DTYPE, in body
+    order; empty when the scene has none): the raster draws each as the
+    exact orthographic disk (never a mesh) and shades it per pixel with
+    the exact pair equations (SPHERES.md F).  `tindex`/`colors`/`alphas`
+    exactly as build_soup takes them."""
+    pos = np.asarray(pos, np.float64)
+    tindex = np.asarray(tindex, np.int64)
+    colors = np.asarray(colors, np.float64).reshape(-1, 3)
+    uniq, type_tmpl = scene_templates(templates, tindex, len(colors))
+    body_tmpl = type_tmpl[tindex]
+    alphas = np.ones(len(colors)) if alphas is None else np.asarray(alphas, np.float64)
+    if len(alphas) != len(colors):
+        raise ValueError(
+            f"alphas needs one entry per color/type ({len(colors)}), got {len(alphas)}"
+        )
+    sprites = np.zeros(0, SPRITE_DTYPE)
+    for ui, tmpl in enumerate(uniq):
+        if not isinstance(tmpl, Sphere):
+            continue
+        sel = np.flatnonzero(body_tmpl == ui)
+        s = np.zeros(len(sel), SPRITE_DTYPE)
+        s["p"] = pos[sel]
+        s["r"] = tmpl.r
+        s["c"] = colors[tindex[sel]]
+        s["a"] = np.clip(alphas[tindex[sel]], 0.0, 1.0)
+        s["id"] = sel  # the BODY index (not the within-template index)
+        sprites = np.concatenate([sprites, s]) if len(sprites) else s
+    return sprites

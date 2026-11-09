@@ -35,15 +35,19 @@ def test_every_wgsl_file_is_used_verbatim():
     concatenation, nothing else."""
     texts = {name: (Path(ittyon.__file__).parent / name).read_text("utf-8")
              for name in WGSL_FILES}
-    assert set(texts) == {"ao.wgsl", "neighbors.wgsl", "raster.wgsl"}
+    assert set(texts) == {"ao.wgsl", "pairs.wgsl", "neighbors.wgsl", "raster.wgsl"}
     for name, text in texts.items():
         assert text, f"{name} is empty"
-    assert render.WGSL == texts["raster.wgsl"]  # no includes: verbatim
-    composed = texts["ao.wgsl"].replace(
-        '// #include "neighbors.wgsl"\n', texts["neighbors.wgsl"]
-    )
-    assert ao_gpu.WGSL == composed
+
+    def compose(name):
+        return texts[name].replace(
+            '// #include "pairs.wgsl"\n', texts["pairs.wgsl"]
+        ).replace('// #include "neighbors.wgsl"\n', texts["neighbors.wgsl"])
+
+    assert render.WGSL == compose("raster.wgsl")
+    assert ao_gpu.WGSL == compose("ao.wgsl")
     assert texts["neighbors.wgsl"] in ao_gpu.WGSL  # the fragment, whole
+    assert texts["pairs.wgsl"] in render.WGSL  # the shared pair physics
 
 
 def test_uniform_offsets_match_the_wgsl_struct_comments():

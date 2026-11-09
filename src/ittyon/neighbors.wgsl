@@ -9,9 +9,10 @@
 // culls keep every result exact.
 //
 // Composition: ao.wgsl includes this file (a // #include line expanded by
-// ittyon.load_wgsl) AFTER declaring Params and the per-pair steps, so the
-// scans below may call ao_step/sh_step and take the cull radii as
-// parameters.  Everything else here is self-declared: the cell-list
+// ittyon.load_wgsl) AFTER pairs.wgsl declared Params and the per-pair
+// steps, so the scans below may call ao_step/sh_step and take the cull
+// radii as parameters.  Binding numbers: 5-9, past pairs.wgsl's 1-3 and
+// the raster's own uniform at 0 (raster.wgsl includes both files too).  Everything else here is self-declared: the cell-list
 // bindings and the Grids uniform.
 //
 // Two grids (ao_gpu builds both from the same body centers):
@@ -41,11 +42,11 @@ struct Grids {
     sh_lou : f32,         // 88   shadow grid origin (u)
     sh_lov : f32,         // 92   shadow grid origin (v)
 };
-@group(0) @binding(4) var<storage, read> ao_start : array<u32>;  // CSR starts
-@group(0) @binding(5) var<storage, read> ao_body : array<u32>;   // ids sorted by cell
-@group(0) @binding(6) var<storage, read> sh_start : array<u32>;
-@group(0) @binding(7) var<storage, read> sh_body : array<u32>;
-@group(0) @binding(8) var<uniform> G : Grids;
+@group(0) @binding(5) var<storage, read> ao_start : array<u32>;  // CSR starts
+@group(0) @binding(6) var<storage, read> ao_body : array<u32>;   // ids sorted by cell
+@group(0) @binding(7) var<storage, read> sh_start : array<u32>;
+@group(0) @binding(8) var<storage, read> sh_body : array<u32>;
+@group(0) @binding(9) var<uniform> G : Grids;
 
 // rem' = prod over the candidates of rem * (1 - min(alpha*occ, 1)): every
 // body whose center cell block can reach p's d_cut ball, in cell order.
