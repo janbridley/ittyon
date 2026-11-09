@@ -197,7 +197,14 @@ right, two separate windows in one wx frame (`gui.MainWindow`), so the canvas ke
 own event surface (orbit/zoom) and the sidebar its own widgets. The sidebar
 (`gui.Sidebar`) is a scrolling stack of *tiles*: one `gui.Tile` subclass per panel,
 swappable at runtime — `add`, `insert`, `remove`, `replace`, `move`, `clear` — where a
-tile can hold widgets, text, or anything else wx can show:
+tile can hold widgets, text, or anything else wx can show. Each tile rides in a
+`TileFrame` — a thin, drawn rounded rectangle (1 px stroke, ~⅓-row corners) — sized to
+the sidebar's width *exactly*: the column reports a zero horizontal scroll rate and its
+content wraps or shrinks, so a horizontal scrollbar cannot appear. All measures are
+typographic (`gui.Units`, the system monospace font): widths in characters, heights in
+text rows — `TextTile(..., rows=4)` is a four-line tile, the boxes are six characters
+wide, the sidebar itself defaults to `WIDTH_CHARS` = 30 characters — so the layout
+scales with the font and the display.
 
 ```python
 from gui import MainWindow, OpacityTile, RenderTile, Scene, TextTile, Tile, view

@@ -26,18 +26,23 @@ class Tile:
     """One swappable sidebar panel (abstract base).
 
     Subclasses override `build(parent) -> wx.Window`, creating their
-    widgets under `parent` and returning the outermost window; the Sidebar
-    mounts that inside a titled box and manages everything around it.
-    `holder`/`sizer`/`sidebar`/`window` are the Sidebar's bookkeeping --
-    treat them as read-only.  A tile lives in at most one sidebar at a
-    time; removing it there lets it be added elsewhere (its widgets are
+    widgets under `parent` (the rounded TileFrame the Sidebar drew) and
+    returning the outermost window.  At build time `self.sidebar` is
+    already set, so `build` may size its widgets with
+    `self.sidebar.units` (gui.sidebar.Units: character widths and text
+    rows).  `rows`, when not None, asks the Sidebar to fix the content's
+    HEIGHT at that many text rows -- a 4-row tile is four lines tall.
+    `holder`/`sidebar`/`window` are the Sidebar's bookkeeping -- treat
+    them as read-only.  A tile lives in at most one sidebar at a time;
+    removing it there lets it be added elsewhere (its widgets are
     rebuilt, so keep tile state on `self`, not in the widgets)."""
+
+    rows = None  # content height in text rows (None: the widgets' natural)
 
     def __init__(self, title=None):
         self.title = title or type(self).__name__  # the panel heading
         self.sidebar = None  # the Sidebar hosting this tile (or None)
-        self.holder = None  # the titled wx.StaticBox the Sidebar built
-        self.sizer = None  # ... and its StaticBoxSizer
+        self.holder = None  # the rounded TileFrame the Sidebar drew
         self.window = None  # the content window build() returned
 
     def build(self, parent) -> wx.Window:
@@ -61,11 +66,14 @@ class Tile:
 
 
 class TextTile(Tile):
-    """A static-text tile: the plainest content a tile can carry."""
+    """A static-text tile: the plainest content a tile can carry.  The
+    text wraps to the sidebar's width; `rows` (e.g. 4) fixes its height
+    at that many text rows instead of the text's natural length."""
 
-    def __init__(self, text, title="Notes"):
+    def __init__(self, text, title="Notes", rows=None):
         super().__init__(title)
         self.text = text
+        self.rows = rows
 
     def build(self, parent):
         self.window = wx.StaticText(parent, label=self.text)
@@ -111,6 +119,7 @@ class RenderTile(Tile):
         return w, h
 
     def build(self, parent):
+        u = self.sidebar.units  # sizes in characters/rows (gui.sidebar)
         box = wx.Panel(parent)
         s = wx.BoxSizer(wx.VERTICAL)
         row = wx.BoxSizer(wx.HORIZONTAL)
@@ -118,22 +127,24 @@ class RenderTile(Tile):
             wx.StaticText(box, label="Width"),
             0,
             wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
-            4,
+            u.cw(0.5),
         )
-        self._w = wx.TextCtrl(box, value=str(self._size[0]), size=(64, -1))
-        row.Add(self._w, 1, wx.RIGHT, 8)
+        self._w = wx.TextCtrl(box, value=str(self._size[0]), size=(u.cw(6), -1))
+        self._w.SetMinSize((1, -1))  # shrink with the column (never push it)
+        row.Add(self._w, 1, wx.RIGHT, u.cw(1))
         row.Add(
             wx.StaticText(box, label="Height"),
             0,
             wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
-            4,
+            u.cw(0.5),
         )
-        self._h = wx.TextCtrl(box, value=str(self._size[1]), size=(64, -1))
+        self._h = wx.TextCtrl(box, value=str(self._size[1]), size=(u.cw(6), -1))
+        self._h.SetMinSize((1, -1))  # shrink with the column (never push it)
         row.Add(self._h, 1)
-        s.Add(row, 0, wx.EXPAND | wx.BOTTOM, 6)
+        s.Add(row, 0, wx.EXPAND | wx.BOTTOM, u.rh(0.35))
         self._button = wx.Button(box, label="Render PNG...")
         self._button.Bind(wx.EVT_BUTTON, self._on_button)
-        s.Add(self._button, 0, wx.EXPAND | wx.BOTTOM, 6)
+        s.Add(self._button, 0, wx.EXPAND | wx.BOTTOM, u.rh(0.35))
         self._note = wx.StaticText(box, label="")
         s.Add(self._note, 0, wx.EXPAND)
         box.SetSizer(s)
@@ -229,11 +240,12 @@ class OpacityTile(Tile):
         return max(0, min(int(value), OpacityTile.STEPS)) / OpacityTile.STEPS
 
     def build(self, parent):
+        u = self.sidebar.units
         box = wx.Panel(parent)
         s = wx.BoxSizer(wx.VERTICAL)
         self._sliders, self._values = [], []
         for t, alpha in enumerate(self.alphas):
-            s.Add(self._row(box, t, alpha), 0, wx.EXPAND | wx.BOTTOM, 4)
+            s.Add(self._row(box, t, alpha), 0, wx.EXPAND | wx.BOTTOM, u.rh(0.35))
         box.SetSizer(s)
         self.window = box
         self._settled = list(self.alphas)
@@ -246,19 +258,21 @@ class OpacityTile(Tile):
         self._sliders, self._values = [], []
 
     def _row(self, box, t, alpha):
-        """One type's slider row: [color swatch] label, slider, value."""
+        """One type's slider row, one text row tall: [color swatch] label,
+        the slider (it shrinks with the sidebar), the value."""
+        u = self.sidebar.units
         row = wx.BoxSizer(wx.HORIZONTAL)
         if self._colors is not None:
-            swatch = wx.Panel(box, size=(12, 12))
+            swatch = wx.Panel(box, size=(u.rh(0.7), u.rh(0.7)))
             r, g, b = (int(round(255 * c)) for c in self._colors[t][:3])
             swatch.SetBackgroundColour(wx.Colour(r, g, b))
-            row.Add(swatch, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+            row.Add(swatch, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, u.cw(0.5))
         label = self._labels[t] if self._labels else f"Type {t}"
         row.Add(
             wx.StaticText(box, label=str(label)),
             0,
             wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
-            6,
+            u.cw(0.5),
         )
         slider = wx.Slider(
             box,
@@ -269,8 +283,9 @@ class OpacityTile(Tile):
         )
         slider.Bind(wx.EVT_SLIDER, self._on_slider)
         slider.Bind(wx.EVT_SCROLL_THUMBRELEASE, self._release)
-        row.Add(slider, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-        value = wx.StaticText(box, label=f"{alpha:.2f}", size=(40, -1))
+        slider.SetMinSize((1, -1))  # the row's flexible member: it shrinks,
+        row.Add(slider, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, u.cw(0.5))  # not wide
+        value = wx.StaticText(box, label=f"{alpha:.2f}", size=(u.cw(4), -1))
         row.Add(value, 0, wx.ALIGN_CENTER_VERTICAL)
         self._sliders.append(slider)
         self._values.append(value)

@@ -14,7 +14,14 @@ import pytest
 
 wx = pytest.importorskip("wx")
 
-from gui import OpacityTile, RenderTile, Sidebar, TextTile, Tile  # noqa: E402
+from gui import (  # noqa: E402
+    OpacityTile,
+    RenderTile,
+    Sidebar,
+    TextTile,
+    Tile,
+    TileFrame,
+)
 
 
 @pytest.fixture(scope="module")
@@ -29,7 +36,7 @@ def app():
 @pytest.fixture
 def sidebar(app):
     frame = wx.Frame(None, title="t")
-    bar = Sidebar(frame, width=280)
+    bar = Sidebar(frame)  # the font-derived default width
     frame.Show()
     yield bar
     frame.Destroy()
@@ -81,6 +88,65 @@ def test_opacity_tile_without_callback_stays_silent():
 
 
 # ---------------------------------------------------------- widget-level wx
+def test_sidebar_measures_and_never_scrolls_sideways(sidebar):
+    """The typographic ruler is real (char and row in device pixels) and
+    the column reports a ZERO horizontal scroll rate: tiles are laid out
+    to the width they get, so no horizontal scrollbar can appear."""
+    u = sidebar.units
+    assert 3 < u.char < 40 and 8 < u.row < 60 and u.rh(4) == 4 * u.rh(1)
+    assert 20 * u.char < sidebar.GetMinSize().width < 45 * u.char
+    px, _ = sidebar.GetScrollPixelsPerUnit()
+    assert px == 0
+
+
+def test_nothing_overhangs_the_right_edge(sidebar):
+    """The regression the drawn frames exposed: a sizer never lays out
+    below its items' minimum widths, so with min-width text boxes and
+    sliders the stack came out wider than the column and clipped at the
+    right edge.  The virtual width is pinned to the client width and the
+    flexible widgets carry min width 1 -- after a relayout with a wall
+    of tiles, nothing is wider than the client area."""
+    sidebar.add(TextTile("x" * 120))
+    sidebar.add(RenderTile(lambda w, h: None))
+    sidebar.add(OpacityTile([1.0, 0.05, 0.5, 0.9]))
+    sidebar._relayout()
+    assert sidebar.GetVirtualSize().width <= sidebar.GetClientSize().width + 1
+    for tile in sidebar.tiles:
+        assert tile.holder.GetSize().width <= sidebar.GetClientSize().width + 1
+
+
+def test_tiles_span_the_sidebar_exactly(sidebar):
+    """A mounted tile's frame is exactly the sidebar's content width, and
+    its content sits inside the drawn (rounded) frame."""
+    sidebar.add(TextTile("hello", rows=4))
+    sidebar.add(TextTile("world"))
+    sidebar._relayout()
+    gap = sidebar._gap
+    for tile in sidebar.tiles:
+        frame_w = tile.holder.GetSize().width
+        want = sidebar.GetClientSize().width - 2 * gap
+        assert abs(frame_w - want) <= 1, (frame_w, want)
+
+
+def test_tile_rides_in_a_rounded_frame(sidebar):
+    tile = TextTile("hi")
+    sidebar.add(tile)
+    assert isinstance(tile.holder, TileFrame)
+    assert tile.holder.GetChildren()[0].GetLabel() == "hi"  # content
+
+
+def test_rows_fix_a_tiles_height_in_text_lines(sidebar):
+    """TextTile(rows=4) is four text rows tall (the Units' row), not the
+    text's natural height; rows=None keeps the natural height."""
+    tall = TextTile("short", rows=4)
+    auto = TextTile("short")
+    sidebar.add(tall)
+    sidebar.add(auto)
+    sidebar._relayout()
+    assert tall.window.GetMinSize().y == sidebar.units.rh(4)
+    assert auto.rows is None and auto.window.GetMinSize().y != sidebar.units.rh(4)
+
+
 def test_sidebar_stacks_swaps_and_clears(sidebar):
     a, b, c = TextTile("aaa", "A"), TextTile("bbb", "B"), TextTile("ccc", "C")
     sidebar.add(a)

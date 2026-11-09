@@ -225,7 +225,9 @@ class MainWindow(wx.Frame):
     `tiles` picks the sidebar's content: None installs the standard set
     (RenderTile + OpacityTile, wired to the scene), a list of Tile
     objects is mounted as given, an empty list leaves the sidebar empty.
-    Extra keyword arguments go to the Viewer (az, el, max_fps, sky, ...).
+    `sidebar_width` is pixels, or None (default) for the font-derived
+    width (30 monospace characters, gui.sidebar.WIDTH_CHARS).  Extra
+    keyword arguments go to the Viewer (az, el, max_fps, sky, ...).
     Public and ready for custom tiles: `viewer`, `scene`, `sidebar`,
     `canvas`."""
 
@@ -236,7 +238,7 @@ class MainWindow(wx.Frame):
         *,
         title="ittyon",
         size=(1180, 720),
-        sidebar_width=280,
+        sidebar_width=None,
         **viewer_kwargs,
     ):
         ensure_app()  # a frame needs an application that STAYS referenced
@@ -245,9 +247,10 @@ class MainWindow(wx.Frame):
         self.sidebar = Sidebar(self, width=sidebar_width)
         from rendercanvas.wx import RenderWidget  # the embeddable canvas
 
-        self.canvas = RenderWidget(
+        sw = self.sidebar.GetMinSize().width  # the font-derived default or
+        self.canvas = RenderWidget(  # the caller's pixels
             self,
-            size=(size[0] - sidebar_width, size[1]),
+            size=(size[0] - sw, size[1]),
             max_fps=viewer_kwargs.get("max_fps", 60.0),
         )
         row = wx.BoxSizer(wx.HORIZONTAL)
