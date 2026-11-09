@@ -4,28 +4,32 @@ struct Uniforms {
     ao        : vec4<f32>,    // x: sky brightness (0 = AO off)
     view      : vec4<f32>,    // z: HALF outline width in SCENE units
                               //     (<= 0: outlines off); x,y,w unused
-    geom      : vec4<f32>,    // x: template facets K; y: max corners E;
-                              // z,w: clip.z -> scene-depth map (scale, offset)
+    geom      : vec4<f32>,    // x: edge-table stride E (max polygon corners);
+                              // y unused; z,w: clip.z -> scene-depth map
     bg        : vec4<f32>,    // xyz: background color; w: 1 = opaque background
 };
 @group(0) @binding(0) var<uniform> u : Uniforms;
-// per facet slot, written by ao_gpu: [occ NF][S NF]
+// per shading slot (body * T + triangle), written by ao_gpu: [occ NS][S NS]
+// with NS = N * T slots
 @group(0) @binding(1) var<storage, read> facet : array<f32>;
 // per TEMPLATE facet: E rows of (nx, ny, support, -), the unit INWARD
 // in-plane normal and support of each polygon edge line (geometry's
-// facet_edge_table; padding rows carry support = -1e30)
+// facet_edge_table; padding rows carry support = -1e30).  Keyed by the
+// ORIGINAL hull polygons, so a facet's fan subdivision draws no ink.
 @group(0) @binding(2) var<storage, read> edge_tab : array<f32>;
 struct VSIn {
     @location(0) position : vec3<f32>, @location(1) normal : vec3<f32>,
-    @location(2) color : vec3<f32>,    @location(3) fslot : u32,
+    @location(2) color : vec3<f32>,    @location(3) slot : u32,
     @location(4) alpha : f32,          @location(5) uv : vec2<f32>,
+    @location(6) facet_id : u32,
 };
 struct VSOut {
     @builtin(position) clip : vec4<f32>,
     @location(0) normal : vec3<f32>, @location(1) color : vec3<f32>,
     @location(2) ao : f32,            @location(3) shadow : f32,
-    @location(4) alpha : f32,         @location(5) @interpolate(flat) fslot : u32,
-    @location(6) uv : vec2<f32>,
+    @location(4) alpha : f32,         @location(5) uv : vec2<f32>,
+    @location(6) @interpolate(flat) slot : u32,
+    @location(7) @interpolate(flat) facet_id : u32,
 };
 @vertex
 fn vs(in : VSIn) -> VSOut {
@@ -33,11 +37,12 @@ fn vs(in : VSIn) -> VSOut {
     out.clip = u.view_proj * vec4<f32>(in.position, 1.0);
     out.normal = in.normal;
     out.color = in.color;
-    out.ao = 1.0 - clamp(facet[in.fslot], 0.0, 1.0);    // accessibility a(p)
-    out.shadow = facet[arrayLength(&facet) / 2u + in.fslot];  // S(p)
+    out.ao = 1.0 - clamp(facet[in.slot], 0.0, 1.0);    // accessibility a(p)
+    out.shadow = facet[arrayLength(&facet) / 2u + in.slot];  // S(p)
     out.alpha = in.alpha;
-    out.fslot = in.fslot;
+    out.slot = in.slot;
     out.uv = in.uv;
+    out.facet_id = in.facet_id;
     return out;
 }
 // Tachyon shading shared by every fragment path (see render.py for constants)
@@ -50,18 +55,21 @@ fn shaded(in : VSOut, front : bool) -> vec3<f32> {
     return clamp(in.color * shade, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 // ink coverage of the facet outline at this fragment.  The interpolated uv
-// is the rigid facet-plane coordinate, so L = dot(nn, uv) - c is the exact
-// WORLD distance to the edge LINE (scene units -- the width is resolution
-// independent, like fresnel's outline_width); dividing by |screen gradient
-// of L| (from dpdx/dpdy of uv) turns the coverage ramp back into pixels.
-// min over the facet's edges = distance to the convex boundary: shared
-// edges ink symmetrically (half width per side, edge_width in total),
-// corners miter.  Grazing facets degrade to thin/no ink (division by a
-// vanishing Jacobian determinant never appears).
-fn edge_cov(uv : vec2<f32>, fslot : u32) -> f32 {
+// is the rigid facet-plane coordinate (the ORIGINAL hull polygon's frame,
+// shared by every fan triangle of the facet), so L = dot(nn, uv) - c is the
+// exact WORLD distance to the polygon's edge LINE (scene units -- the width
+// is resolution independent, like fresnel's outline_width); dividing by
+// |screen gradient of L| (from dpdx/dpdy of uv) turns the coverage ramp
+// back into pixels.  min over the facet's edges = distance to the convex
+// boundary: shared facet junctions ink symmetrically (half width per side,
+// edge_width in total), corners miter, and the facet's own fan diagonals
+// are no edge line of the table, so subdivisions stay uninked.  Grazing
+// facets degrade to thin/no ink (division by a vanishing Jacobian
+// determinant never appears).
+fn edge_cov(uv : vec2<f32>, facet_id : u32) -> f32 {
     if (u.view.z <= 0.0) { return 0.0; }                 // outlines disabled
-    let E = u32(u.geom.y + 0.5);
-    let base = (fslot % u32(u.geom.x + 0.5)) * E * 4u;
+    let E = u32(u.geom.x + 0.5);
+    let base = facet_id * E * 4u;
     var cov = 0.0;
     for (var j = 0u; j < E; j = j + 1u) {
         let o = base + 4u * j;
@@ -89,7 +97,7 @@ fn opaque_body(in : VSOut, front : bool, ink_uv : vec2<f32>) -> OpaqueOut {
     // tachyon's trunc(255 c) quantization); alpha, MSAA coverage and both
     // revealage products are untouched.  cov = 0 multiplies by exactly 1.0:
     // every byte is the plain render's when the outlines are off.
-    let q = floor(shaded(in, front) * (1.0 - edge_cov(ink_uv, in.fslot)) * 255.0) / 255.0;
+    let q = floor(shaded(in, front) * (1.0 - edge_cov(ink_uv, in.facet_id)) * 255.0) / 255.0;
     return OpaqueOut(vec4<f32>(q, 1.0), vec4<f32>(1.0));
 }
 @fragment

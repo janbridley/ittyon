@@ -44,6 +44,34 @@ def test_facet_area_equals_hull_surface_area(rng, make):
     assert area == pytest.approx(ConvexHull(fac.v).area, rel=1e-9)
 
 
+@pytest.mark.parametrize("make", CASES)
+def test_triangle_view_of_the_template(rng, make):
+    """The derived triangle arrays: the fan tiles every facet exactly (same
+    total area), each triangle lies on its parent facet's plane with the
+    facet's unit normal, and the centroids are the vertex means."""
+    fac = make(rng)
+    tri = fac.v[fac.faces]
+    assert fac.T == int((fac.count - 2).sum())  # the fans of the K facets
+    assert np.allclose(fac.tri_centroid, tri.mean(1), atol=1e-15)
+    assert np.allclose(np.linalg.norm(fac.tri_normal, axis=1), 1.0, atol=1e-12)
+    facet_area = sum(
+        0.5 * np.linalg.norm(np.cross(p - p[0], np.roll(p, -1, 0) - p[0]), axis=1).sum()
+        for p in [fac.verts[k, : fac.count[k]] for k in range(fac.K)]
+    )
+    fan_area = 0.5 * np.linalg.norm(
+        np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1
+    ).sum()
+    assert fan_area == pytest.approx(facet_area, rel=1e-12)
+    for t in range(fac.T):  # on the parent plane, outward normal
+        k = fac.tri_facet[t]
+        assert np.allclose(tri[t] @ fac.tri_normal[t], fac.tri_offset[t], atol=1e-9)
+        assert np.allclose(fac.tri_normal[t], fac.normal[k], atol=1e-12)
+        assert fac.tri_offset[t] == pytest.approx(fac.offset[k], abs=1e-12)
+        # CCW from outside: the fan triangle's own normal points outward
+        n_t = np.cross(tri[t, 1] - tri[t, 0], tri[t, 2] - tri[t, 0])
+        assert (n_t @ fac.tri_normal[t]) > 0
+
+
 def test_known_shapes():
     cube = cube_template()
     assert cube.K == 6 and (cube.count == 4).all()

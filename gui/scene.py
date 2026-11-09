@@ -111,9 +111,10 @@ class Scene:
         return soup
 
     def compute(self, light):
-        """(occ, S) for every facet centroid at the current alphas
-        (ittyon.compute: exact AO + shadows, one-alpha physics), caching
-        the light-independent occ for `render`."""
+        """(occ, S) for every shading slot at the current alphas -- one
+        shade per facet, sampled at its centroid and replicated across its
+        fan (ittyon.compute: exact AO + shadows, one-alpha physics) --
+        caching the light-independent occ for `render`."""
         self.occ, S = compute(
             self.pos,
             self.quat,

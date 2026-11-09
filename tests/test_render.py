@@ -182,7 +182,7 @@ def test_ortho_framing(device):
         fac,
         [(1.0, 1.0, 1.0)],
     )
-    occ, S = np.zeros(4 * fac.K), np.ones(4 * fac.K)
+    occ, S = np.zeros(4 * fac.T), np.ones(4 * fac.T)
     img = ittyon.render_rgba(soup, occ, S, W, H, VIEW, vfov, LZ, device=device)
     for p in pts:  # a cube centered on each near-edge marker covers it
         x, y = pixel_of(VIEW, vfov, p, W, H)
@@ -199,8 +199,8 @@ def test_ortho_framing(device):
         return (
             ittyon.render_rgba(
                 soup1,
-                np.zeros(fac.K),
-                np.ones(fac.K),
+                np.zeros(fac.T),
+                np.ones(fac.T),
                 W,
                 H,
                 VIEW,
@@ -224,7 +224,7 @@ def test_ortho_image_is_distance_invariant(device):
     soup = ittyon.build_soup(
         np.zeros((1, 3)), np.array([[1.0, 0, 0, 0]]), np.zeros(1, int), fac, [C]
     )
-    occ, S = np.zeros(fac.K), np.ones(fac.K)
+    occ, S = np.zeros(fac.T), np.ones(fac.T)
     imgs = []
     for dist in (10.0, 40.0):
         view = ittyon.look_at([0.0, 0, dist], [0, 0, 0], (0, 1, 0))
@@ -242,8 +242,8 @@ def test_ortho_depth_ordering(device):
     soup = ittyon.build_soup(
         pos, np.array([[1.0, 0, 0, 0]] * 2), np.array([0, 1]), fac, colors
     )
-    occ = np.zeros(2 * fac.K)
-    S = np.ones(2 * fac.K)
+    occ = np.zeros(2 * fac.T)
+    S = np.ones(2 * fac.T)
     img = ittyon.render_rgba(soup, occ, S, W, H, VIEW, 2.0, LZ, device=device)
     fg = img[..., 3] == 255
     px = img[fg][:, :3].astype(int)
@@ -269,8 +269,8 @@ def test_ortho_image_plane_clips(device):
     )
     img = ittyon.render_rgba(
         soup,
-        np.zeros(2 * fac.K),
-        np.ones(2 * fac.K),
+        np.zeros(2 * fac.T),
+        np.ones(2 * fac.T),
         W,
         H,
         view,
@@ -298,10 +298,11 @@ def test_build_soup_wiring(rng):
     for b in range(3):  # corners are body-major, then tri
         for t in range(len(fac.faces)):
             for _ in range(3):
-                slot = soup["fslot"][corner]
-                assert slot == b * fac.K + fac.tri_facet[t]
+                slot = soup["slot"][corner]
+                assert slot == b * fac.T + t  # the TRIANGLE slot
+                assert soup["facet"][corner] == fac.tri_facet[t]  # ink key
                 assert np.allclose(
-                    soup["n"][corner], R[b] @ fac.normal[fac.tri_facet[t]], atol=1e-6
+                    soup["n"][corner], R[b] @ fac.tri_normal[t], atol=1e-6
                 )
                 assert np.allclose(
                     soup["c"][corner],
@@ -311,23 +312,25 @@ def test_build_soup_wiring(rng):
                 corner += 1
 
 
-def test_facet_slot_lookup_end_to_end(device):
-    """Injecting occ on ONE body's facet darkens exactly that body's pixels:
-    the soup's facet slots reach the right AO row through the vertex shader."""
+def test_tri_slot_lookup_end_to_end(device):
+    """Injecting occ on ONE body's triangle darkens exactly that body's
+    pixels: the soup's triangle slots reach the right AO row through the
+    vertex shader (and every triangle of a facet moves together, the
+    flat-shaded facet keeping one color)."""
     fac = cube_template()
     pos = np.array([[0.0, 0, 0], [2.2, 0, 0]])
     quat = np.array([[1.0, 0, 0, 0]] * 2)
     soup = ittyon.build_soup(
         pos, quat, np.array([0, 1]), fac, [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
     )
-    k_z = int(np.where((fac.normal == [0, 0, 1]).all(1))[0][0])
-    S = np.ones(2 * fac.K)
+    t_z = int(np.where((fac.tri_normal == [0, 0, 1]).all(1))[0][0])  # a +z tri
+    S = np.ones(2 * fac.T)
     cb = np.array([0.15, 0.45, 0.85])  # body 1's color
     bright = expected(1.0, 1.0, 1.0, ittyon.AO_LIGHT_SCALE, ittyon.AO_SKY, color=cb)
     buried = expected(1.0, 0.0, 1.0, ittyon.AO_LIGHT_SCALE, ittyon.AO_SKY, color=cb)
     for o, want in [
-        (np.zeros(2 * fac.K), bright),
-        (np.where(np.arange(2 * fac.K) == fac.K + k_z, 1.0, 0.0), buried),
+        (np.zeros(2 * fac.T), bright),
+        (np.where(np.arange(2 * fac.T) == fac.T + t_z, 1.0, 0.0), buried),
     ]:
         img = ittyon.render_rgba(
             soup,
@@ -342,12 +345,50 @@ def test_facet_slot_lookup_end_to_end(device):
             ittyon.AO_SKY,
             device=device,
         )
-        x0, y0 = pixel_of(VIEW, VFOV, pos[0] + fac.centroid[k_z], W, H)
-        x1, y1 = pixel_of(VIEW, VFOV, pos[1] + fac.centroid[k_z], W, H)
+        x0, y0 = pixel_of(VIEW, VFOV, pos[0] + fac.tri_centroid[t_z], W, H)
+        x1, y1 = pixel_of(VIEW, VFOV, pos[1] + fac.tri_centroid[t_z], W, H)
         c0 = np.array([0.85, 0.45, 0.10])
         untouched = expected(1.0, 1.0, 1.0, ittyon.AO_LIGHT_SCALE, ittyon.AO_SKY, color=c0)
         assert img[y0, x0, :3].tolist() == untouched.tolist()  # body 0 keeps
         assert img[y1, x1, :3].tolist() == want.tolist()  # body 1 varies
+
+
+def test_facet_shades_uniformly_across_its_fan(rng, device):
+    """A facet renders ONE flat color even with AO active: with a neighbor
+    darkening the scene, every fully-covered pixel of the cube's front face
+    is byte-identical to the hand-computed facet value -- the fan's two
+    triangles never shade differently (the per-triangle-sampling seam)."""
+    fac = cube_template()
+    pos = np.array([[0.0, 0, 0], [1.05, 0.15, 0.1]])  # a nearby occluder
+    quat = np.tile([1.0, 0, 0, 0], (2, 1))
+    L = ittyon.key_light_dir(VIEW)
+    occ, S = ittyon.compute(pos, quat, fac, L, device=device)
+    k_z = int(np.where((fac.normal == [0, 0, 1]).all(1))[0][0])
+    a_front, S_front = 1.0 - occ.reshape(2, fac.T)[0, fac.tri_base[k_z]], S.reshape(2, fac.T)[0, fac.tri_base[k_z]]
+    assert 0.0 < a_front < 1.0  # the neighbor really occludes the face
+    soup = ittyon.build_soup(
+        pos, quat, np.array([0, 1]), fac, [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
+    )
+    img = ittyon.render_rgba(
+        soup,
+        occ,
+        S,
+        W,
+        H,
+        VIEW,
+        2.0,
+        L,
+        light_scale=ittyon.AO_LIGHT_SCALE,
+        sky=ittyon.AO_SKY,
+        device=device,
+    )
+    patch = img[26:38, 26:38]  # the front face's interior, away from edges
+    assert (patch[..., 3] == 255).all()  # fully covered: body 0's front face
+    want = expected(
+        L[2], a_front, S_front, ittyon.AO_LIGHT_SCALE, ittyon.AO_SKY,
+        color=np.array((0.85, 0.45, 0.10)),
+    )
+    assert (patch[..., :3] == want).all()  # one flat color, exactly
 
 
 def test_end_to_end_with_analytic_ao(rng, device):

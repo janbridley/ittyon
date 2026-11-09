@@ -1,14 +1,19 @@
 """Exact analytic ambient occlusion + key-light shadows as one GPU dispatch.
 
-Per (body, facet) centroid, in closed form (math and validation in the
+Per (body, facet) sample point, in closed form (math and validation in the
 README) — no Monte-Carlo: occlusion occ = 1 - prod_j (1 - occ_j) over
-occluders within d_cut (each occ_j the Lambert 1760 edge sum of the front
-faces clipped to the shaded point's horizon half-space), and shadow S = 0
-iff some body crosses p + tL, t > 0 (exact slab test).  The multi-occluder
-product rule and its [max term, clamped sum] bracket are Kontkanen & Laine
-2005, "Ambient Occlusion Fields", sec. 4.3 (links in the README).
-`shadows` runs the same dispatch with the occlusion half skipped (occ does
-not depend on the light; S does, through OVITO's camera-locked key light).
+occluders within d_cut (each occ_j the Lambert 1760 edge sum of the body's
+front TRIANGLES clipped to the shaded point's horizon half-space; a facet
+fan's triangles sum to its polygon exactly), and shadow S = 0 iff some
+body crosses p + tL, t > 0 (exact slab test over the body's triangle
+planes).  Flat shading samples each coplanar facet once, at its centroid,
+and the kernel replicates that value to every triangle of the facet's fan
+-- the soup's per-triangle slots stay uniform within a planar face.  The
+multi-occluder product rule and its [max term, clamped sum] bracket are
+Kontkanen & Laine 2005, "Ambient Occlusion Fields", sec. 4.3 (links in the
+README).  `shadows` runs the same dispatch with the occlusion half skipped
+(occ does not depend on the light; S does, through OVITO's camera-locked
+key light).
 
 Neighbor scan: the candidate pairs come from uniform-grid cell lists
 (ao.wgsl includes neighbors.wgsl, the query; this module builds the grids)
@@ -18,12 +23,7 @@ multiplies the products by exactly 1.0 and changes no result.  Correctness
 is anchored the way the rest of the engine is: against the float64 NumPy
 reference and Monte-Carlo unions (tests/conftest.py), to < 1e-4 on
 accessibility (8-bit output resolves ~4e-3) and exactly on every shadow
-decision.  Measured on the 13 824-body GSD frame (Apple M1 Pro, wgpu
-0.33): compute 222 ms, shadows 9.2 ms (the plain O(N^2) scan they replaced
-took 289 / 53); roughly half of compute is the per-occluder Lambert/slab
-math no neighbor structure can remove.  Below ~4k bodies the dispatch sits
-on a 1.3-1.5 ms launch/readback floor regardless.  Reproduce with
-`bench/ao_neighbors.py`.
+decision.  Reproduce with `bench/ao_neighbors.py`.
 """
 
 import numpy as np
@@ -57,9 +57,9 @@ def _packed(fields, itemsize):
 
 
 PARAMS = _packed([
-    ("n_bodies", _U, 0), ("n_facets", _U, 4), ("n_tfacs", _U, 8),
-    ("max_verts", _U, 12), ("rb", _F, 16), ("d_cut", _F, 20),
-    ("ao", _U, 24), ("light", _V3, 32),
+    ("n_bodies", _U, 0), ("n_tris", _U, 4), ("n_facets", _U, 8),
+    ("rb", _F, 12), ("d_cut", _F, 16),
+    ("ao", _U, 20), ("light", _V3, 32),
 ], 48)
 GRIDS = _packed([
     ("ao_m", _U, 0), ("ao_lo", _V3, 16), ("ao_c", _F, 28), ("ao_n", _W3, 32),
@@ -117,14 +117,16 @@ def compute(
     alpha: ArrayLike | None = None,
     device=None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """AO + shadow transmittance for every (body, facet) centroid: pos (N, 3),
+    """AO + shadow transmittance for the soup's shading slots: pos (N, 3),
     quat (N, 4) (w, x, y, z), the scene's ONE template, light = unit vector
-    toward the light, d_cut = d_cut_diam * 2 r_b, alpha = per-body opacities
-    in [0, 1] (None = all opaque; the one-alpha principle:
+    toward the light, d_cut = d_cut_diam * 2 r_b, alpha = per-body
+    opacities in [0, 1] (None = all opaque; the one-alpha principle:
     occluder j weights the occlusion product by alpha_j and shadows by its
     transparency 1 - alpha_j, an alpha >= 1-1e-6 blocker fully blocks).
-    Returns (occ, S), flat float64 arrays of length N*K in body-major
-    facet-slot order (the slots render_rgba looks up per vertex)."""
+    Each coplanar facet is sampled once at its centroid and the value
+    replicated across its fan.  Returns (occ, S), flat float64 arrays of
+    length N*T in body-major triangle-slot order (the slots render_rgba
+    looks up per vertex), uniform within every facet."""
     return _dispatch(pos, quat, facets, light, d_cut_diam, alpha, True, device)
 
 
@@ -149,6 +151,10 @@ def _dispatch(pos, quat, facets, light, d_cut_diam, alpha, ao, device):
 
     pos = np.asarray(pos, np.float64)
     N = len(pos)
+    if N == 0:  # WebGPU forbids size-0 buffers: no threads, no results
+        return np.zeros(0), np.zeros(0)
+    if d_cut_diam < 0:
+        raise ValueError(f"d_cut_diam must be >= 0, got {d_cut_diam!r}")
     if alpha is None:
         alpha = np.ones(N)
     else:
@@ -156,17 +162,22 @@ def _dispatch(pos, quat, facets, light, d_cut_diam, alpha, ao, device):
         if len(alpha) != N:
             raise ValueError(f"alpha needs one entry per body ({N}), got {len(alpha)}")
         alpha = np.clip(alpha, 0.0, 1.0)
-    E, NF = int(facets.count.max()), N * facets.K
+    NF = N * facets.K  # one thread per (body, facet) sample point
+    NS = N * facets.T  # one result per (body, triangle) shading slot
     r_b, d_cut = facets.r_b, d_cut_diam * 2.0 * facets.r_b
     R = rowan.to_matrix(rowan.normalize(np.asarray(quat, np.float64)))
     bodies = np.concatenate([pos.ravel(), R.ravel(), alpha]).astype(np.float32)
+    # the template, TRIANGLE-major (corners and planes -- the one layout
+    # the occluder and slab loops walk) plus the facet sample tables: the
+    # shading points/normals and the fans they replicate into
     tmpl = np.concatenate(
         [
-            facets.verts.ravel(),
-            facets.normal.ravel(),
-            facets.offset,
-            facets.count.astype(np.float64),
-            facets.centroid.ravel(),
+            facets.v[facets.faces].ravel(),  # (T, 3, 3) triangle corners
+            facets.tri_normal.ravel(),  # (T, 3) plane normals
+            facets.tri_offset,  # (T,) plane supports
+            facets.normal.ravel(),  # (K, 3) facet normals (sample points')
+            facets.centroid.ravel(),  # (K, 3) facet centroids (the samples)
+            np.append(facets.tri_base, facets.T).astype(np.float64),  # (K+1,)
         ]
     ).astype(np.float32)
     light = np.asarray(light, np.float64)
@@ -174,14 +185,18 @@ def _dispatch(pos, quat, facets, light, d_cut_diam, alpha, ao, device):
     e1, e2 = _basis(light)  # the light plane's orthonormal basis
 
     p = np.zeros(1, PARAMS)  # the physics uniform (ao.wgsl)
-    p["n_bodies"], p["n_facets"], p["n_tfacs"], p["max_verts"] = N, NF, facets.K, E
+    p["n_bodies"], p["n_tris"], p["n_facets"] = N, facets.T, facets.K
     p["rb"], p["d_cut"], p["ao"], p["light"] = r_b, d_cut, 1 if ao else 0, light
     dummy = np.zeros(1, np.uint32)  # _buf pads size-0 arrays to 4 bytes
     g = np.zeros(1, GRIDS)  # the query uniform (neighbors.wgsl)
     if N:
         # AO grid: 3D world-space cells over body centers; the query points
-        # (facet centroids) sit within r_b of them, hence the pad.
+        # (facet centroids, the kernel's samples) sit within r_b of them.
         ao_cell = AO_CELL_D_CUT * d_cut
+        if not ao_cell > 0:
+            # d_cut 0 culls every occluder; the grid still needs a sane
+            # cell, and the block shrinks to the query point's own cell
+            ao_cell = max(r_b, 1.0)
         ao_lo, ao_n, ao_start, ao_body = _cell_lists(pos, ao_cell, r_b)
         g["ao_lo"], g["ao_c"], g["ao_n"] = ao_lo, ao_cell, ao_n
         g["ao_m"] = int(np.floor(d_cut * (1.0 + CELL_SLACK) / ao_cell)) + 1
@@ -193,7 +208,7 @@ def _dispatch(pos, quat, facets, light, d_cut_diam, alpha, ao, device):
         g["sh_nx"], g["sh_ny"] = sh_n[0], sh_n[1]
         g["sh_lou"], g["sh_lov"] = sh_lo[0], sh_lo[1]
         g["sh_m"] = int(np.floor(r_b * (1.0 + CELL_SLACK) / sh_cell)) + 1
-    else:  # empty scene: NF = 0 threads, the scans never run
+    else:  # empty scene: no threads, the scans never run
         ao_start = ao_body = sh_start = sh_body = dummy
     device = device or get_device()
     bufs = [  # one entry per binding number (see ao.wgsl / neighbors.wgsl)
@@ -201,7 +216,7 @@ def _dispatch(pos, quat, facets, light, d_cut_diam, alpha, ao, device):
         for d, u in [
             (p, wgpu.BufferUsage.UNIFORM),  # 0: Params (physics)
             (bodies, wgpu.BufferUsage.STORAGE),  # 1: centers/rotations/alphas
-            (tmpl, wgpu.BufferUsage.STORAGE),  # 2: the template's facets
+            (tmpl, wgpu.BufferUsage.STORAGE),  # 2: the template's triangles
             (ao_start, wgpu.BufferUsage.STORAGE),  # 4: AO grid CSR
             (ao_body, wgpu.BufferUsage.STORAGE),
             (sh_start, wgpu.BufferUsage.STORAGE),  # 6: shadow grid CSR
@@ -210,7 +225,7 @@ def _dispatch(pos, quat, facets, light, d_cut_diam, alpha, ao, device):
         ]
     ]
     rbuf = device.create_buffer(  # 3: the results, between the two groups
-        size=2 * NF * 4, usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_SRC
+        size=2 * NS * 4, usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_SRC
     )
     pipe = _pipeline(device)
     bind = _bind(device, pipe.get_bind_group_layout(0), [*bufs[:3], rbuf, *bufs[3:]])
@@ -228,4 +243,4 @@ def _dispatch(pos, quat, facets, light, d_cut_diam, alpha, ao, device):
     readbuf.map_sync(wgpu.MapMode.READ)
     got = np.frombuffer(readbuf.read_mapped(), np.float32).copy()
     readbuf.unmap()
-    return got[:NF].astype(np.float64), got[NF : 2 * NF].astype(np.float64)
+    return got[:NS].astype(np.float64), got[NS : 2 * NS].astype(np.float64)

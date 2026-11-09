@@ -1,19 +1,24 @@
-"""Body geometry: a convex template -> coplanar facets -> a flat-shaded soup.
+"""Body geometry: a convex template -> triangles + their parent facets.
 
 Bodies are translated + rotated (quaternion w, x, y, z; body -> world, via
-rowan) copies of ONE convex template.  Occlusion and shadows are evaluated
-per FACET (flat shading): the hull's triangles are merged into coplanar
-convex polygons (a pentagonal prism's 16 triangles become 7 facets), each
-with an outward normal, plane offset and centroid -- the shaded point.
-A triangulated sphere simply has no coplanar neighbours and stays K = T
-facets of E = 3 corners.
+rowan) copies of ONE convex template.  The template is carried as a
+TRIANGLE set (the hull facets' outward fans) with each triangle's parent
+facet: the occluder/blocker geometry and the soup's shading slots are all
+triangles, while flat shading samples ONE point per coplanar facet (its
+centroid) and replicates the value across the facet's whole fan -- two fan
+triangles of one planar face must never shade differently.  The polygons
+themselves (verts/count) feed exactly one pass, the edge ink, which keys
+on the original hull facets so a facet's fan subdivision draws no edge of
+its own.  The polygons are also what the hull's coplanar merge produces
+(a pentagonal prism: 16 triangles in 7 facets); a triangulated sphere
+simply has no coplanar neighbours and stays K = T facets of E = 3 corners
+(each "fan" one triangle, sampled at its own centroid).
 
-Multi-template scenes (planned, see the README's Scope) will hang off this
-type: the kernel's slot indexing assumes one K (slot = body * K + facet),
-and per-template tables would carry their own K_t / E_t strides and
-r_b / d_cut -- the AO cost grows roughly quadratically in the occluder
-facet count, which is why facets (not triangles) shade: a triangle-based
-template measured 2.8x the dispatch cost.
+Multi-template scenes (planned, see the README's Scope) hang off this
+type: the kernel's slot indexing assumes one T (slot = body * T + tri),
+and per-template tables would carry their own T_t strides and r_b / d_cut.
+Spheres (also planned) never enter here at all: they shade analytically
+and are never meshed.
 """
 
 from dataclasses import dataclass, field
@@ -27,27 +32,53 @@ from scipy.spatial import ConvexHull
 
 @dataclass
 class Facets:
-    """Coplanar facets of ONE convex template, body-local: verts (K, E, 3)
-    polygons padded with vertex 0 beyond count[k] (E = max count), normal /
-    offset the facet planes, centroid (K, 3) the polygon vertex mean (the
-    AO/shadow sample point), v the template vertices, faces its outward fan
-    triangles, tri_facet their facet indices, r_b the cull radius."""
+    """Triangles and parent facets of ONE convex template, body-local:
+    verts (K, E, 3) polygons padded with vertex 0 beyond count[k]
+    (E = max count) with normal / offset the facet planes and centroid
+    (K, 3) the polygon vertex mean (the FLAT-SHADING SAMPLE POINT and the
+    ink's plane-coordinate origin); faces (T, 3) the outward fan triangles
+    indexing v, tri_facet (T,) their parent facets, and -- derived in
+    __post_init__ -- tri_base (K,) the fan starts, tri_centroid (T, 3)
+    the triangle vertex means, tri_normal (T, 3) / tri_offset (T,) the
+    triangle planes, r_b the cull radius."""
 
     verts: np.ndarray  # (K, E, 3) CCW-from-outside polygons, vertex-0 padded
     count: np.ndarray  # (K,) corner counts
     normal: np.ndarray  # (K, 3) unit outward facet normals
     offset: np.ndarray  # (K,) plane supports n . v
-    centroid: np.ndarray  # (K, 3) polygon vertex means (shade sample points)
+    centroid: np.ndarray  # (K, 3) polygon vertex means (ink uv origins)
     v: np.ndarray  # (P, 3) the template vertices as given
     faces: np.ndarray  # (T, 3) outward fan triangles indexing v
     tri_facet: np.ndarray  # (T,) the facet each triangle belongs to
     r_b: float  # template circumradius (the per-body cull radius)
 
-    K: int = field(init=False)  # facet count
+    K: int = field(init=False)  # facet count (the ink polygons)
     E: int = field(init=False)  # max corners per facet
+    T: int = field(init=False)  # triangle count (the shading slots)
 
     def __post_init__(self):
         self.K, self.E = self.verts.shape[:2]
+        self.T = len(self.faces)
+        # the triangle view of the template: each fan triangle's plane is
+        # its parent facet's plane (coplanar by construction).  The kernel
+        # samples the FACET centroids (ao.wgsl facet_pass) and replicates
+        # across the fan; the triangle centroids below are a derived
+        # quantity (tests and probes index them)
+        self.tri_normal = self.normal[self.tri_facet]
+        self.tri_offset = self.offset[self.tri_facet]
+        self.tri_centroid = self.v[self.faces].mean(axis=1)
+        # the fan of facet k is the contiguous triangle range starting at
+        # tri_base[k] (the fans are concatenated in facet order): the
+        # kernel writes each facet's shade to its whole fan, so coplanar
+        # simplices shade identically (flat shading's contract).  The
+        # upload appends T as the CSR sentinel (fan k ends at tri_base[k+1])
+        base = np.flatnonzero(np.concatenate(([True], np.diff(self.tri_facet) != 0)))
+        if not np.array_equal(self.tri_facet[base], np.arange(self.K)):
+            raise ValueError(
+                "tri_facet must list each facet's triangles contiguously, in "
+                "facet order (the fans' concatenation order)"
+            )
+        self.tri_base = base
 
 
 def extract_facets(tmpl_v: ArrayLike) -> Facets:
@@ -88,17 +119,20 @@ def extract_facets(tmpl_v: ArrayLike) -> Facets:
     )
 
 
-# interleaved vertex layout, 52 B: position, flat normal, color, facet slot,
-# opacity (1 = opaque; < 1 enables the translucent path) and
-# the corner's facet-plane (u, v) (body-local, rigid under the body transform)
+# interleaved vertex layout, 56 B: position, flat normal, color, triangle
+# slot, opacity (1 = opaque; < 1 enables the translucent path), the
+# corner's facet-plane (u, v) (body-local, rigid under the body transform)
+# and the corner's TEMPLATE FACET id -- the ink's polygon, the one pass
+# that still works in facet coordinates
 SOUP_DTYPE = np.dtype(
     [
         ("p", "<f4", (3,)),
         ("n", "<f4", (3,)),
         ("c", "<f4", (3,)),
-        ("fslot", "<u4"),
+        ("slot", "<u4"),
         ("a", "<f4"),
         ("uv", "<f4", (2,)),
+        ("facet", "<u4"),
     ]
 )
 
@@ -154,13 +188,13 @@ def build_soup(
     alphas: ArrayLike | None = None,
 ) -> np.ndarray:
     """Flat-shaded triangle soup; tindex picks each body's color and opacity.
-    Vertex normals are the template facet normals (the planes the AO kernel
-    shades); every vertex carries its facet SLOT (body * K + facet), the
-    index the raster uses to look up its AO/shadow result, and its body's
+    Vertex normals are the triangle normals (the planes the AO kernel
+    shades); every vertex carries its triangle SLOT (body * T + triangle),
+    the index the raster uses to look up its AO/shadow result, its body's
     opacity alpha in [0, 1] (1 = opaque; `alphas` is per-type like `colors`,
-    None = all opaque).  The one-alpha principle: the soup
-    alpha drives both the display blend and, as `compute`'s per-body alpha,
-    the AO/shadow physics."""
+    None = all opaque), and its facet's template id for the ink pass.  The
+    one-alpha principle: the soup alpha drives both the display blend and,
+    as `compute`'s per-body alpha, the AO/shadow physics."""
     pos = np.asarray(pos, np.float64)
     tindex = np.asarray(tindex, np.int64)
     # unit quaternions (w, x, y, z), body -> world: R @ v_body
@@ -171,25 +205,27 @@ def build_soup(
     soup = np.zeros(len(corners), SOUP_DTYPE)
     soup["p"] = corners
     soup["n"] = np.repeat(
-        np.einsum("nij,fj->nfi", R, facets.normal[facets.tri_facet]).reshape(-1, 3),
+        np.einsum("nij,fj->nfi", R, facets.tri_normal).reshape(-1, 3),
         3,
         axis=0,
     )
     soup["c"] = np.repeat(
         np.asarray(colors, np.float64).reshape(-1, 3)[tindex],
-        3 * len(facets.faces),
+        3 * facets.T,
         axis=0,
     )
-    soup["fslot"] = np.repeat(
-        (np.arange(len(pos))[:, None] * facets.K + facets.tri_facet[None, :]).ravel(), 3
+    soup["slot"] = np.repeat(
+        (np.arange(len(pos))[:, None] * facets.T + np.arange(facets.T)[None, :]).ravel(), 3
     )
     alphas = np.ones(len(colors)) if alphas is None else np.asarray(alphas, np.float64)
     if len(alphas) != len(colors):
         raise ValueError(
             f"alphas needs one entry per color/type ({len(colors)}), got {len(alphas)}"
         )
-    soup["a"] = np.repeat(np.clip(alphas[tindex], 0.0, 1.0), 3 * len(facets.faces))
-    # per-corner plane coords: identical for every body (uv is body-local),
-    # tiled along the body axis to match the body-major corner order above
+    soup["a"] = np.repeat(np.clip(alphas[tindex], 0.0, 1.0), 3 * facets.T)
+    # per-corner facet coords: identical for every body (uv/facet are
+    # body-local), tiled along the body axis to match the body-major corner
+    # order above
     soup["uv"] = np.tile(facet_corner_uv(facets), (len(pos), 1))
+    soup["facet"] = np.tile(np.repeat(facets.tri_facet, 3), len(pos))
     return soup

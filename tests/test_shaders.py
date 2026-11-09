@@ -12,6 +12,7 @@ byte a shader runs comes from anywhere else."""
 from pathlib import Path
 
 import pytest
+import re
 
 import ittyon
 from ittyon import ao_gpu, load_wgsl, render
@@ -43,6 +44,33 @@ def test_every_wgsl_file_is_used_verbatim():
     )
     assert ao_gpu.WGSL == composed
     assert texts["neighbors.wgsl"] in ao_gpu.WGSL  # the fragment, whole
+
+
+def test_uniform_offsets_match_the_wgsl_struct_comments():
+    """The packed uniform dtypes mirror, byte for byte, the offsets the
+    WGSL struct comments document -- under WGSL's natural alignment rules
+    (u32/f32 align 4, vec3 aligns 16, the struct rounds to 16).  The
+    itemsize asserts in ao_gpu cannot catch a field reorder that keeps the
+    size; this can, and such a reorder once silently corrupted rb/d_cut
+    (the kernel read them from padding).  Every member must carry an
+    offset comment, so an undocumented field fails loudly too."""
+    def documented(src, struct):
+        m = re.search(rf"struct {struct} \{{(.*?)\}};", load_wgsl(src), re.S)
+        assert m, (src, struct)
+        out = {}
+        for line in m.group(1).splitlines():
+            mm = re.match(r"\s*(\w+)\s*:\s*[^,]+,\s*//\s*(\d+)", line)
+            if mm:
+                out[mm.group(1)] = int(mm.group(2))
+        return out
+
+    for name, dt, src, struct in (
+        ("PARAMS", ao_gpu.PARAMS, "ao.wgsl", "Params"),
+        ("GRIDS", ao_gpu.GRIDS, "neighbors.wgsl", "Grids"),
+    ):
+        doc = documented(src, struct)
+        py = {field: dt.fields[field][1] for field in dt.names}
+        assert doc == py, (name, "WGSL comments", doc, "packed dtype", py)
 
 
 def test_load_wgsl_expands_includes_and_guards_cycles(tmp_path):

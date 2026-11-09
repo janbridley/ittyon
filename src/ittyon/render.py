@@ -164,9 +164,10 @@ def _pipeline(device, fmt, kind):
                 ("p", "float32x3"),
                 ("n", "float32x3"),
                 ("c", "float32x3"),
-                ("fslot", "uint32"),
+                ("slot", "uint32"),
                 ("a", "float32"),
                 ("uv", "float32x2"),
+                ("facet", "uint32"),
             ]
         )
     ]
@@ -248,7 +249,7 @@ class Raster:
 
     Translucent triangles (soup alpha < 1 - 1e-6) are split into an index
     buffer (a stable argsort of the per-triangle mask, opaque first) so
-    the two passes draw disjoint index ranges: vertices, facet slots and
+    the two passes draw disjoint index ranges: vertices, shading slots and
     AO results never move, the ordering is transient."""
 
     def __init__(
@@ -288,7 +289,6 @@ class Raster:
             if edges is not None
             else np.full(4, -1e30, np.float32)
         )
-        self._K = int(edges.K) if edges is not None else 1
         self._E = int(edges.E) if edges is not None else 1
         self._ebuf = _buf(device, etab.tobytes(), wgpu.BufferUsage.STORAGE)
         self._pipes = {}  # (kind, color format) -> (pipeline, raster bind group)
@@ -375,7 +375,7 @@ class Raster:
     def set_soup(self, soup: np.ndarray) -> None:
         """Swap the vertex buffer's contents for `soup` -- same vertex
         count, e.g. the same scene at new per-type opacities.  Pipelines,
-        attachments and the facet/edge buffers stay; the per-vertex alphas
+        attachments and the shading/edge buffers stay; the per-vertex alphas
         are re-read and the opaque/translucent routing redone, so a body
         crossing the opaque boundary moves its triangles between the two
         passes.  The interactive opacity controls' path: no recompile, one
@@ -579,8 +579,8 @@ class Raster:
         u[16:20], u[20] = [*np.asarray(light, np.float64), self._light_scale], self._sky
         u[26] = 0.5 * edge_width if edges else -1.0  # view.z; <= 0: outlines off
         u[28:32] = [
-            self._K,
-            self._E,
+            float(self._E),  # geom.x: the edge table's per-facet stride
+            0.0,  # geom.y unused
             (far + 2.0 * pad) / extent,
             (-pad - d_near) / extent,
         ]
@@ -759,9 +759,11 @@ def render_rgba(
     take the single-pass quantizing path, bit for bit.  `edges` is the
     soup's Facets template: passing it draws an `edge_width` SCENE-UNIT
     wide black line centered on every facet boundary of the OPAQUE bodies
-    (an analytic per-fragment distance to the facet's edge lines in
-    facet-plane coordinates; the pixel-area coverage is exact; color
-    only).  The width is resolution independent -- fresnel's
+    (an analytic per-fragment distance to the ORIGINAL hull polygon's edge
+    lines in facet-plane coordinates, which the soup's fan triangles share;
+    the pixel-area coverage is exact; color only).  A facet's own fan
+    diagonals are no edge line of the table, so triangulation subdivisions
+    draw no ink.  The width is resolution independent -- fresnel's
     `outline_width` semantics -- so a line covers the same slice of the
     scene at every render size.
 

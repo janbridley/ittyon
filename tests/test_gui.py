@@ -113,7 +113,7 @@ def test_shadows_only_dispatch(rng, device):
     light = np.array([0.3, -0.2, 0.927])
     occ, S = ittyon.compute(pos, quat, fac, light, 2.5, device=device)
     assert (ittyon.shadows(pos, quat, fac, light, 2.5, device=device) == S).all()
-    assert occ.shape == S.shape == (len(pos) * fac.K,)
+    assert occ.shape == S.shape == (len(pos) * fac.T,)
 
 
 def test_viewer_offscreen_end_to_end(rng, device, monkeypatch):

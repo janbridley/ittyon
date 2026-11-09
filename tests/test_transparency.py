@@ -30,7 +30,7 @@ def scene(pos, alphas=None, colors=None, fac=None, tid=None):
     soup = ittyon.build_soup(
         pos, np.tile([1.0, 0, 0, 0], (len(pos), 1)), tid, fac, colors, alphas
     )
-    return soup, np.zeros(len(pos) * fac.K), np.ones(len(pos) * fac.K)
+    return soup, np.zeros(len(pos) * fac.T), np.ones(len(pos) * fac.T)
 
 
 def render(soup, occ, S, view=VIEW, vfov=VFOV, **kw):
@@ -73,24 +73,25 @@ def test_translucent_occluder_shadows_by_transparency(device):
     pos = np.array([[0.0, 0, 0], [0.0, 0, 1.1], [0.0, 0, 2.2]])
     quat = np.tile([1.0, 0, 0, 0], (3, 1))
     _, S = ittyon.compute(pos, quat, fac, LZ, alpha=[1.0, 0.25, 0.5], device=device)
-    S = S.reshape(3, fac.K)
-    key = {tuple(np.round(n, 6)): k for k, n in enumerate(fac.normal)}
-    assert S[0, key[(0, 0, 1)]] == pytest.approx(0.75 * 0.5, rel=1e-6)  # both
+    S = S.reshape(3, fac.T)
+    top = [t for t in range(fac.T) if tuple(np.round(fac.tri_normal[t], 6)) == (0.0, 0.0, 1.0)]
+    assert S[0, top] == pytest.approx(np.full(len(top), 0.75 * 0.5), rel=1e-6)  # both
     _, S = ittyon.compute(pos, quat, fac, LZ, alpha=[1.0, 0.25, 1.0], device=device)
-    assert S.reshape(3, fac.K)[0, key[(0, 0, 1)]] == 0.0  # opaque override
+    assert (S.reshape(3, fac.T)[0, top] == 0.0).all()  # opaque override
 
 
 def test_lone_translucent_body_no_self_effect(device):
     """A lone translucent body neither occludes nor shadows itself."""
+    fac = cube_template()
     occ, S = ittyon.compute(
         np.zeros((1, 3)),
         np.array([[1.0, 0, 0, 0]]),
-        cube_template(),
+        fac,
         LIGHT,
         alpha=[0.05],
         device=device,
     )
-    assert occ == pytest.approx(np.zeros(6), abs=1e-12)
+    assert occ == pytest.approx(np.zeros(fac.T), abs=1e-12)
     assert (S == 1.0).all()
 
 
@@ -171,7 +172,7 @@ def test_opaque_msaa_edge_over_translucent_regression(device):
         ]
     )
     pos = np.array([[0.0, 0, 0.0], [0.0, 0, -1.2]])
-    o0, s0 = np.zeros(fac.K), np.ones(fac.K)
+    o0, s0 = np.zeros(fac.T), np.ones(fac.T)
     vfov = 2.0  # 16 px per world unit: the ghost's fully covered interior
     q0 = ittyon.render_rgba(  # holds plenty of the diamond's edge pixels
         ittyon.build_soup(pos[:1], quat[:1], [0], fac, [(0.8, 0.2, 0.2)]),
@@ -188,8 +189,8 @@ def test_opaque_msaa_edge_over_translucent_regression(device):
     )
     img = ittyon.render_rgba(
         ittyon.build_soup(pos, quat, [0, 1], fac, [(0.8, 0.2, 0.2), c_t], [1.0, a]),
-        np.zeros(2 * fac.K),
-        np.ones(2 * fac.K),
+        np.zeros(2 * fac.T),
+        np.ones(2 * fac.T),
         W,
         H,
         VIEW,
@@ -327,7 +328,7 @@ def painter_rgba(
     px = np.stack(
         [(ndc[..., 0] * 0.5 + 0.5) * w, (1.0 - (ndc[..., 1] * 0.5 + 0.5)) * h], -1
     )  # rows top-down
-    slot = soup["fslot"].reshape(-1, 3)[:, 0]
+    slot = soup["slot"].reshape(-1, 3)[:, 0]
     a_p = 1.0 - np.clip(occ[slot], 0, 1)
     ndl = np.abs(soup["n"].reshape(-1, 3, 3)[:, 0] @ light)
     lam = np.where(ndl > ittyon.MINCONTRIB, ndl, 0.0)
@@ -454,7 +455,7 @@ def test_edges_use_analytic_pixel_area_coverage(device):
         fac,
         [(0.9, 0.7, 0.5)],
     )
-    occ, S = np.zeros(fac.K), np.ones(fac.K)
+    occ, S = np.zeros(fac.T), np.ones(fac.T)
     w = 96
     plain = ittyon.render_rgba(soup, occ, S, w, w, VIEW, 4.0, LZ)
 
@@ -555,3 +556,41 @@ def test_translucent_bodies_are_never_inked(device):
     soup, occ, S = scene(np.zeros((1, 3)), alphas=[0.25], colors=[(0.2, 0.6, 0.9)])
     plain = render(soup, occ, S)
     assert (render(soup, occ, S, edges=fac, edge_width=px(3.0)) == plain).all()
+
+
+def test_edges_never_ink_face_subdivisions(device):
+    """The ink keys on the ORIGINAL hull polygons, so a facet's fan
+    triangulation draws no edge of its own: a straight-on cube's front face
+    carries a fan diagonal corner-to-corner through its center, and not one
+    pixel along that diagonal (away from the facet boundary) is inked while
+    the boundary itself is.  This is the one pass that still needs the
+    polygons -- the regression guard for the triangle refactor."""
+    fac = cube_template()  # 6 quad facets, each 2 triangles over a diagonal
+    soup, occ, S = scene(np.zeros((1, 3)), colors=[(0.7, 0.5, 0.3)])
+    vfov = 4.0  # a square frame: 96 px over 2*vfov world units
+    plain = ittyon.render_rgba(soup, occ, S, 96, 96, VIEW, vfov, LZ)
+    inked = ittyon.render_rgba(
+        soup, occ, S, 96, 96, VIEW, vfov, LZ, edges=fac, edge_width=px(2.0)
+    )
+
+    def px_of(p):  # the ortho camera: world (x, y) -> pixel (col, row)
+        return (
+            int(round((p[0] / (vfov * 1.0) * 0.5 + 0.5) * 95)),
+            int(round((1.0 - (p[1] / vfov * 0.5 + 0.5)) * 95)),
+        )
+
+    s = 0.5
+    k_z = int(np.where((fac.normal == [0, 0, 1]).all(1))[0][0])
+    quad = fac.verts[k_z, : fac.count[k_z]]  # the front face's CCW corners
+    diag_a, diag_b = quad[0], quad[2]  # the fan's actual subdivision edge
+    for t in np.linspace(0.12, 0.88, 25):  # points ON the diagonal, in-face
+        p = diag_a + t * (diag_b - diag_a)
+        x, y = px_of(p[:2])
+        assert (inked[y, x] == plain[y, x]).all(), (t, x, y)  # no ink mid-face
+    # ...while the facet boundary around it is inked (the x = +s edge)
+    inked_px = 0
+    for yy in np.linspace(-0.8 * s, 0.8 * s, 41):
+        x, y = px_of((s, yy))
+        if (inked[y, x, :3] != plain[y, x, :3]).any():
+            inked_px += 1
+    assert inked_px > 30  # nearly the whole edge line is darkened

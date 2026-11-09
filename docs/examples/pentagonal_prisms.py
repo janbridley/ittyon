@@ -36,9 +36,11 @@ Usage:
     python ... --view                                    # interactive window
     python ... --view --no-sidebar                       # ... without the sidebar
 
-Note: `ittyon.compute` scans every (body, facet) pair against every body,
-O(N^2 * K) work -- auditable and exact; the full 13 824-body frame renders
-in about two seconds on a GPU.
+Note: `ittyon.compute` finds its AO/shadow candidate pairs through
+uniform-grid cell lists (one argsort + bincount per grid in NumPy, then a
+GPU block query) and shades each coplanar facet once at its centroid,
+summing every occluder's front triangles -- exact, auditable closed-form
+math; the full 13 824-body frame renders in a few seconds on a GPU.
 """
 
 import argparse
@@ -211,7 +213,8 @@ def main(argv=None):
         pos, quat, tindex, facets = scene
         src = f"{args.data.name}, last frame"
     print(
-        f"{len(pos)} bodies ({src}); {facets.K} facets each, "
+        f"{len(pos)} bodies ({src}); {facets.T} triangles each "
+        f"({facets.K} hull facets), "
         f"r_b = {facets.r_b:.6g}, types "
         + ", ".join(
             f"{i}:{np.bincount(tindex, minlength=i + 1)[i]}"

@@ -69,20 +69,23 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
 ## Mathematics
 
 - **Occlusion** (`ao.wgsl`, driven by `ao_gpu.py`). Per shaded point, per occluder: only
-  the *front-facing* facets can be hit (convexity), and AO integrates over the upper
-  hemisphere only, so each front facet is clipped to the horizon half-space
+  the *front-facing* triangles can be hit (convexity), and AO integrates over the upper
+  hemisphere only, so each front triangle is clipped to the horizon half-space
   `{(x−p)·n ≥ 0}` and summed with the Lambert (1760) projected-solid-angle edge formula
   [6]: one `atan2` per edge, exact for any planar polygon. The clip is folded into the
-  edge sum: a convex polygon crossed by a plane keeps one entry and one exit crossing,
-  so the clipped sum is the surviving edges plus a single horizon chord. Per-occluder
-  terms combine multiplicatively, `occ = 1 − Πⱼ (1 − occⱼ)` (never fully blackens a
-  buried facet); the product rule and its `[max term, clamped sum]` bracket are
-  Kontkanen & Laine 2005, sec. 4.3 [7]. Occluders beyond `d_cut = 3 · 2r_b` are culled
-  (each contributes < (r_b/d)²).
-- **Shadows**. A directional light makes `S` constant across a facet: `S = 0` iff some
-  body crosses `p + tL` for `t > 0`, decided by the exact slab test against the body's
-  facet planes (touching contacts skipped by ε). Self-shadowing never applies to convex
-  bodies.
+  edge sum: a triangle crossed by a plane keeps one entry and one exit crossing, so the
+  clipped sum is the surviving edges plus a single horizon chord. The template is
+  carried as its hull facets' fan triangles — the triangles of one facet sum to the
+  polygon exactly (solid angle is additive over the fan), which is what the float64
+  polygon reference checks the triangle kernel against. Per-occluder terms combine
+  multiplicatively, `occ = 1 − Πⱼ (1 − occⱼ)` (never fully blackens a buried facet); the
+  product rule and its `[max term, clamped sum]` bracket are Kontkanen & Laine 2005,
+  sec. 4.3 [7]. Occluders beyond `d_cut = 3 · 2r_b` are culled (each contributes <
+  (r_b/d)²).
+- **Shadows**. A directional light makes `S` constant across a triangle: `S = 0` iff
+  some body crosses `p + tL` for `t > 0`, decided by the exact slab test against the
+  body's triangle planes (each hull facet's plane, once per fan triangle — repeats leave
+  the interval overlap unchanged). Self-shadowing never applies to convex bodies.
 - **Neighbor scan** (`neighbors.wgsl`, included by `ao.wgsl` via `ittyon.load_wgsl`).
   The candidate pairs come from uniform-grid cell lists built in NumPy
   (`ao_gpu._cell_lists`: one `argsort` + `bincount` per grid — ~3 ms and ~1 MB at 13 824
@@ -94,19 +97,30 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
   lists are *supersets* of the pairs the kernel's own culls keep (query radius padded by
   0.1 % for f32 cell jitter), and a skipped pair multiplies both products by exactly 1.0
   — the query changes no result, only the enumeration cost, which is why its file is
-  physics-free and template-agnostic (see Scope). Measured on the 13 824-body frame
-  (Apple M1 Pro, wgpu 0.33): the plain `O(N²)` scan this replaced took `compute` 289 /
-  `shadows` 53 ms; with cell lists 222 / 9.2 ms. With `d_cut = 0` (every pair culled)
-  the bare scan is 142 → 6.5 ms, so about half of `compute` is the per-occluder
-  Lambert/slab math of the ~229 occluders inside `d_cut` — work no neighbor structure
-  can remove, making 2× its hard ceiling. Below ~4 k bodies both scans sit on the same
-  1.3–1.5 ms launch/readback floor. CPU-built freud CSR lists (273–909 ms, 20–97 MB at
-  the same N) were benchmarked and rejected: the list build alone exceeds the entire GPU
-  baseline. Reproduce with `bench/ao_neighbors.py`.
-- **Discretization**. One (occ, S) pair per facet centroid: the template hull's
-  triangles are merged into coplanar convex facets (the pentagonal prism's 16 hull
-  triangles → 7 facets), and every soup vertex carries its facet slot so the raster
-  looks the values up per vertex.
+  physics-free and template-agnostic (see Scope). Cell-list history, measured on the 13
+  824-body frame with the pre-triangle polygon engine (Apple M1 Pro, wgpu 0.33; the
+  current engine's absolute numbers are in Discretization below): the plain `O(N²)` scan
+  the grid replaced took `compute` 289 / `shadows` 53 ms; with cell lists 222 / 9.2 ms,
+  so about half of `compute` is the per-occluder Lambert/slab math of the ~229 occluders
+  inside `d_cut` — work no neighbor structure can remove, making 2× its hard ceiling.
+  CPU-built freud CSR lists (273–909 ms, 20–97 MB at the same N) were benchmarked and
+  rejected: the list build alone exceeds the entire GPU baseline. Reproduce with
+  `bench/ao_neighbors.py`.
+- **Discretization**. One shade per FACET, one slot per TRIANGLE: flat shading samples
+  each coplanar facet once, at its centroid, and the kernel replicates that (occ, S) to
+  every triangle of the facet's fan — the soup's slots (`slot = body · T + triangle`)
+  stay uniform within a planar face, so a subdivided facet never shows a seam. The
+  occluder/blocker geometry, the template buffer and the soup are triangles throughout,
+  which is the representation the mixed-scene kernels specialize on — triangle-triangle
+  and triangle-sphere pairs, in one triangle-major layout. The original polygons survive
+  in exactly one place, the facet-boundary ink: the edge table is keyed by the hull's
+  coplanar facets, so a facet's fan subdivision draws no edge of its own. Measured cost
+  of the triangle switch (prisms, K = 7 → T = 16, this machine, medians of 5): the
+  synthetic 13 824-body prism lattice runs `compute` 66 → 109 ms (~1.7×: T front tests
+  and edge sums per occluder where K polygons sufficed) with `shadows` 8.3 ms; the
+  denser 13 824-body `268.gsd` frame (more occluders inside `d_cut`) runs 206 → 347 ms
+  with `shadows` 13 ms. The dispatch + readback floor is ~2 ms (`shadows` sits on it to
+  ~4 k bodies; `compute` at N = 1 000 is ~13 ms).
 
 ## API
 
@@ -150,12 +164,13 @@ clip itself. Geometry behind the image plane (through the eye) is not drawn, mat
 tachyon's ortho rays, which only register hits at `t > 0`.
 
 `render_rgba` takes any flat `occ`/`S` arrays, so tests (and callers) can inject known
-values; `compute`'s arrays are indexed in the same body-major facet-slot order the soup
-carries per vertex. Requires numpy, scipy, rowan (quaternions), coxeter (the template
-hull's coplanar facets), and wgpu. The GPU kernels live in standalone, lintable files
-composed verbatim at import: `src/ittyon/ao.wgsl` (the AO + shadow physics),
-`src/ittyon/neighbors.wgsl` (its cell-list query, pulled in by a `// #include` line that
-`ittyon.load_wgsl` expands) and `src/ittyon/raster.wgsl` (the raster shader).
+values; `compute`'s arrays are indexed in the same body-major triangle-slot order the
+soup carries per vertex (one shade per facet, replicated across its fan). Requires
+numpy, scipy, rowan (quaternions), coxeter (the template hull's coplanar facets), and
+wgpu. The GPU kernels live in standalone, lintable files composed verbatim at import:
+`src/ittyon/ao.wgsl` (the AO + shadow physics), `src/ittyon/neighbors.wgsl` (its
+cell-list query, pulled in by a `// #include` line that `ittyon.load_wgsl` expands) and
+`src/ittyon/raster.wgsl` (the raster shader).
 
 ## Interactive view (`uv sync --group view`)
 
@@ -265,7 +280,7 @@ The standard set (mounted by default, wired to the window's `scene` and `viewer`
 - **Byte-exact rendering**: hand-computed `medium_shader` and `full_shader` values
   (including the `C·0.3` buried floor, the MINCONTRIB gate, truncating quantization on
   x.5 values, transparent/opaque background, k/4 coverage alphas) and an end-to-end
-  facet-slot wiring check.
+  triangle-slot wiring check, and facet-uniform shading (one flat color per face).
 - **Ortho camera**: framing and linearity checked through rendered pixels, moving the
   eye along the view axis changes no byte, depth ordering of stacked bodies, and
   geometry behind the image plane clips (tachyon's `t > 0` ortho rays).
@@ -294,20 +309,19 @@ orthographic camera, one convex template per scene (per-type *colors and opaciti
 still select by typeid), the multiplicative occluder rule, opaque or translucent bodies,
 transparent or white background, optional facet-edge ink.
 
-Planned, noted where it bites: **several different convex templates in one scene**
-(prisms *and* a triangulated sphere). A high-facet template alone already works — a
-sphere merges to no coplanar facets, so it is simply `K = T` facets with `E = 3` padding
-— but the AO cost grows roughly quadratically in the occluder facet count (measured at N
-= 500: prism `K = 7` 12.5 ms, icospheres `K = 80` 95 ms / `K = 320` 1005 ms; shadows
-degrade gently, 2.1 → 19 ms). The multi-template work then needs per-body slot bases
-(the kernel's `gi / K` indexing assumes one K), per-template facet tables with their own
-`K_t`/`E_t` strides (padding stays per-template, so mixed templates waste nothing), and
-per-template `r_b`/`d_cut` — the grid query takes the scene *maxima* and stays a
-superset, which is exactly why `neighbors.wgsl` is kept physics-free and
-template-agnostic. A triangle-based template (no coplanar merge, no coxeter) was
-measured for the same refactor: 2.8× the AO dispatch cost (2.3× the shading slots,
-per-occluder face loops over triangles), so merged facets stay until the multi-template
-work makes uniform indexing worth that price.
+The backend is TRIANGLE-based throughout: the kernel's template buffer, its occluder and
+slab loops, the shading slots and the soup all speak the hull facets' fan triangles
+(`slot = body · T + triangle`), so the kernels — and their memory access patterns —
+specialize on triangle-triangle pairs, ready for mixed scenes. Flat shading still
+samples one point per coplanar facet (its centroid) and replicates the value across the
+fan — uniform shading across a face's simplices — so the *only* facet-indexed kernel
+data is the K sample points; the polygons themselves feed just the ink pass. Planned,
+noted where it bites: **several different convex templates in one scene** (per-body slot
+bases, per-template triangle tables with their own `T_t` strides and `r_b`/`d_cut` — the
+grid query takes the scene *maxima* and stays a superset, which is exactly why
+`neighbors.wgsl` is kept physics-free and template-agnostic) and **analytic spheres**
+(never meshed, not for the render and not for the AO/shadows: exact sphere-sphere and
+sphere-triangle occlusion/shadow equations, in `SPHERES.md`).
 
 ## Sources
 

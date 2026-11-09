@@ -157,7 +157,9 @@ def body_occ(p_loc, n_loc, fac):
 
 
 def ref_pair_terms(pos, quat, fac, d_cut_diam=3.0):
-    """Per-facet lists of per-occluder occ_j at facet centroids."""
+    """Per-facet lists of per-occluder occ_j at the facet centroids (the
+    engine's sample points; the occluder sum stays the POLYGON version, an
+    exact independent formulation -- a fan's triangles sum to it)."""
     R = rowan.to_matrix(rowan.normalize(quat))
     d_cut = d_cut_diam * 2.0 * fac.r_b
     terms = []
@@ -176,7 +178,9 @@ def ref_pair_terms(pos, quat, fac, d_cut_diam=3.0):
 
 
 def ref_scene(pos, quat, fac, light, d_cut_diam=3.0, alpha=None):
-    """NumPy reference for ao_gpu.compute: product rule + exact slab shadows.
+    """NumPy reference for ao_gpu.compute: product rule + exact slab shadows,
+    sampled once per FACET centroid and replicated to the facet's fan (the
+    kernel's per-triangle slots, uniform within a planar face).
 
     With per-body `alpha` (the one-alpha principle): each
     occluder j weights its occlusion by alpha_j (alpha <= 1e-6 occludes
@@ -202,9 +206,9 @@ def ref_scene(pos, quat, fac, light, d_cut_diam=3.0, alpha=None):
                 if j == i:
                     continue
                 if np.linalg.norm(p - pos[j]) <= d_cut:
-                    t = body_occ(R[j].T @ (p - pos[j]), R[j].T @ n, fac)
+                    t_occ = body_occ(R[j].T @ (p - pos[j]), R[j].T @ n, fac)
                     if alpha[j] > 1e-6:
-                        rem *= 1.0 - min(alpha[j] * t, 1.0)
+                        rem *= 1.0 - min(alpha[j] * t_occ, 1.0)
                 rel = pos[j] - p
                 per2 = rel @ rel - (rel @ light) ** 2
                 if S[q] > 0.0 and per2 < (fac.r_b + 1e-9) ** 2:
@@ -219,7 +223,10 @@ def ref_scene(pos, quat, fac, light, d_cut_diam=3.0, alpha=None):
                             S[q] *= 1.0 - alpha[j]
             occ[q] = 1.0 - rem
             q += 1
-    return occ, S
+    # one value per facet -> every triangle slot of its fan
+    return occ.reshape(N, fac.K)[:, fac.tri_facet].ravel(), S.reshape(N, fac.K)[
+        :, fac.tri_facet
+    ].ravel()
 
 
 # --------------------------------------------------------------- templates ---

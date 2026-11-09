@@ -50,15 +50,28 @@ def test_matches_numpy_reference(rng, device, tmpl):
 def test_lone_body_has_no_self_occlusion(device):
     """A lone body neither occludes nor shadows itself (the strict front test
     and the j != i skip)."""
+    fac = cube_template()
     occ, S = ittyon.compute(
         np.zeros((1, 3)),
         np.array([[1.0, 0, 0, 0]]),
-        cube_template(),
+        fac,
         LIGHT,
         device=device,
     )
-    assert occ == pytest.approx(np.zeros(6), abs=1e-12)
+    assert occ == pytest.approx(np.zeros(fac.T), abs=1e-12)
     assert (S == 1.0).all()
+
+
+def test_empty_scene_dispatches_nothing(device):
+    """An empty scene returns empty arrays (no size-0 GPU buffers)."""
+    fac = cube_template()
+    occ, S = ittyon.compute(
+        np.zeros((0, 3)), np.zeros((0, 4)), fac, LIGHT, device=device
+    )
+    assert occ.shape == S.shape == (0,)
+    assert ittyon.shadows(
+        np.zeros((0, 3)), np.zeros((0, 4)), fac, LIGHT, device=device
+    ).shape == (0,)
 
 
 @pytest.mark.parametrize(
@@ -110,7 +123,8 @@ def test_grid_candidates_cover_the_cull_balls(rng, device, tmpl, light):
 def test_shadow_geometry_hand_case(device):
     """Cube A at the origin, cube B up and to the side, light along +z:
     exactly the facets whose shadow ray hits B are blocked (a ray grazing
-    the closed body's boundary face counts as blocked)."""
+    the closed body's boundary face counts as blocked), and every triangle
+    of a blocked facet is blocked (the fan shares the facet's sample)."""
     fac = cube_template()
     pos = np.array([[0.0, 0, 0], [0.3, 0.3, 2.0]])
     _, S = ittyon.compute(
@@ -120,7 +134,7 @@ def test_shadow_geometry_hand_case(device):
         np.array([0.0, 0.0, 1.0]),
         device=device,
     )
-    S = S.reshape(2, fac.K)
+    S = S.reshape(2, fac.T)[:, fac.tri_base]  # one value per facet
     key = {tuple(np.round(n, 6)): k for k, n in enumerate(fac.normal)}
     assert S[0, key[(0, 0, 1)]] == 0.0  # top/bottom/+x/+y rays hit B
     assert S[0, key[(0, 0, -1)]] == 0.0  # (their vertical lines pass
@@ -129,6 +143,29 @@ def test_shadow_geometry_hand_case(device):
     assert S[0, key[(-1, 0, 0)]] == 1.0  # -x/-y rays pass clear of B
     assert S[0, key[(0, -1, 0)]] == 1.0
     assert (S[1] == 1.0).all()  # B is the topmost body
+
+
+@pytest.mark.parametrize(
+    "tmpl",
+    [
+        lambda r: prism_template(5),
+        lambda r: random_template(r, 9),
+        lambda r: random_template(r, 12),
+    ],
+)
+def test_fan_shades_uniformly(rng, device, tmpl):
+    """Flat shading's contract: every triangle slot of a facet carries the
+    facet's own (occ, S) -- coplanar simplices never shade differently, the
+    regression guard for the per-triangle-sampling seam (the fan's two
+    triangles of one quad facet otherwise render a visible diagonal)."""
+    fac = tmpl(rng)
+    pos, quat, _ = random_scene(rng, 8, fac)
+    occ, S = ittyon.compute(pos, quat, fac, LIGHT, device=device)
+    assert (occ > 0).any() and (S == 0).any()  # varying values to share
+    for arr in (occ, S):
+        slots = arr.reshape(len(pos), fac.T)
+        facet_vals = slots[:, fac.tri_base]  # one representative per fan
+        assert np.array_equal(slots, facet_vals[:, fac.tri_facet])
 
 
 def test_larger_cutoff_never_darkens_less(rng, device):
@@ -148,6 +185,8 @@ def test_union_bounds_and_over_occlusion(rng, device):
     fac = random_template(r, 8)
     pos, quat, _ = random_scene(r, 6, fac)
     occ_g, _ = ittyon.compute(pos, quat, fac, LIGHT, 6.0, device=device)
+    # the facet values (one representative fan triangle per facet)
+    occ_g = occ_g.reshape(len(pos), fac.T)[:, fac.tri_base].ravel()
     R = rowan.to_matrix(rowan.normalize(quat))
     terms = ref_pair_terms(pos, quat, fac, 6.0)
     all_pts = np.array(
@@ -177,6 +216,7 @@ def test_sparse_scene_matches_union_mc(rng, device):
     quat /= np.linalg.norm(quat, axis=1, keepdims=True)
     pos = np.array([[0.0, 0, 0], [2.6, 0, 0.3]])
     occ_g, _ = ittyon.compute(pos, quat, fac, LIGHT, 6.0, device=device)
+    occ_g = occ_g.reshape(len(pos), fac.T)[0, fac.tri_base]  # body 0's facets
     R = rowan.to_matrix(rowan.normalize(quat))
     pts = np.array([pos[0] + R[0] @ fac.centroid[k] for k in range(fac.K)])
     nrm = np.array([R[0] @ fac.normal[k] for k in range(fac.K)])
