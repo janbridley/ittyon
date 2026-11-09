@@ -83,26 +83,26 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
   body crosses `p + tL` for `t > 0`, decided by the exact slab test against the body's
   facet planes (touching contacts skipped by ε). Self-shadowing never applies to convex
   bodies.
-- **Neighbor scan** (`ao.wgsl` `P.mode`). The candidate pairs come by default from
-  uniform-grid cell lists built in NumPy (`ao_gpu._cell_lists`: one `argsort` +
-  `bincount` per grid — ~3 ms and ~1 MB at 13 824 bodies — uploaded as CSR starts +
-  sorted ids). The AO half bins body centers in 3D (`cell = d_cut/2`, a box-culled 7³
-  block); the shadow half bins them in the plane ⊥ light (`cell = r_b/2`): the light is
-  *directional*, so every ray is a parallel line and the candidate set is the column of
-  bodies over a disk of radius `r_b` — unbounded forward, which the 2D projected grid
-  captures exactly for any light direction. The lists are *supersets* of the pairs the
-  kernel's own culls keep (query radius padded by 0.1 % for f32 cell jitter), and a
-  skipped pair multiplies both products by exactly 1.0, so the grid reproduces the plain
-  `O(N²)` loop (`neighbors="brute"`, kept as the auditable reference) — `S` bit for bit,
-  `occ` within the float reorder of the product (grid candidates arrive in cell order,
-  not ascending `j`; measured max 1.1e-6, 100× inside the validation bar). Measured on
-  the 13 824-body frame (Apple M1 Pro, wgpu 0.33): `compute` 289 → 222 ms, `shadows` 53
-  → 9.2 ms; with `d_cut = 0` (every pair culled) the bare scan is 142 → 6.5 ms, so about
-  half of `compute` is the per-occluder Lambert/slab math of the ~229 occluders inside
-  `d_cut` — work no neighbor structure can remove, making 2× its hard ceiling. Below ~4
-  k bodies both scans sit on the same 1.3–1.5 ms launch/readback floor. CPU-built freud
-  CSR lists (273–909 ms, 20–97 MB at the same N) were benchmarked and rejected: the list
-  build alone exceeds the entire GPU baseline. Reproduce with `bench/ao_neighbors.py`.
+- **Neighbor scan** (`neighbors.wgsl`, included by `ao.wgsl` via `ittyon.load_wgsl`).
+  The candidate pairs come from uniform-grid cell lists built in NumPy
+  (`ao_gpu._cell_lists`: one `argsort` + `bincount` per grid — ~3 ms and ~1 MB at 13 824
+  bodies — uploaded as CSR starts + sorted ids). The AO half bins body centers in 3D
+  (`cell = d_cut/2`, a box-culled 7³ block); the shadow half bins them in the plane ⊥
+  light (`cell = r_b/2`): the light is *directional*, so every ray is a parallel line
+  and the candidate set is the column of bodies over a disk of radius `r_b` — unbounded
+  forward, which the 2D projected grid captures exactly for any light direction. The
+  lists are *supersets* of the pairs the kernel's own culls keep (query radius padded by
+  0.1 % for f32 cell jitter), and a skipped pair multiplies both products by exactly 1.0
+  — the query changes no result, only the enumeration cost, which is why its file is
+  physics-free and template-agnostic (see Scope). Measured on the 13 824-body frame
+  (Apple M1 Pro, wgpu 0.33): the plain `O(N²)` scan this replaced took `compute` 289 /
+  `shadows` 53 ms; with cell lists 222 / 9.2 ms. With `d_cut = 0` (every pair culled)
+  the bare scan is 142 → 6.5 ms, so about half of `compute` is the per-occluder
+  Lambert/slab math of the ~229 occluders inside `d_cut` — work no neighbor structure
+  can remove, making 2× its hard ceiling. Below ~4 k bodies both scans sit on the same
+  1.3–1.5 ms launch/readback floor. CPU-built freud CSR lists (273–909 ms, 20–97 MB at
+  the same N) were benchmarked and rejected: the list build alone exceeds the entire GPU
+  baseline. Reproduce with `bench/ao_neighbors.py`.
 - **Discretization**. One (occ, S) pair per facet centroid: the template hull's
   triangles are merged into coplanar convex facets (the pentagonal prism's 16 hull
   triangles → 7 facets), and every soup vertex carries its facet slot so the raster
@@ -123,7 +123,6 @@ view = ittyon.look_at(center, center + view_dir, (0, 0, 1))  # ortho camera:
 light = ittyon.key_light_dir(view)  # OVITO's default headlight
 occ, S = ittyon.compute(pos, quat, fac, light)  # exact AO + shadows (GPU)
 #                    alpha=per_body_opacity  <- one-alpha physics (optional)
-#                    neighbors="brute"  <- the O(N²) reference scan (grid default)
 
 vfov = ittyon.fit_vfov(box_w, box_h, height / width)  # zoomToBox's ortho rule
 #       (the vertical half-extent that frames view-space box extents, 0.55 margin)
@@ -154,8 +153,9 @@ tachyon's ortho rays, which only register hits at `t > 0`.
 values; `compute`'s arrays are indexed in the same body-major facet-slot order the soup
 carries per vertex. Requires numpy, scipy, rowan (quaternions), coxeter (the template
 hull's coplanar facets), and wgpu. The GPU kernels live in standalone, lintable files
-loaded verbatim at import: `src/ittyon/ao.wgsl` (the AO + shadow compute pass) and
-`src/ittyon/raster.wgsl` (the raster shader).
+composed verbatim at import: `src/ittyon/ao.wgsl` (the AO + shadow physics),
+`src/ittyon/neighbors.wgsl` (its cell-list query, pulled in by a `// #include` line that
+`ittyon.load_wgsl` expands) and `src/ittyon/raster.wgsl` (the raster shader).
 
 ## Interactive view (`uv sync --group view`)
 
@@ -244,10 +244,11 @@ The standard set (mounted by default, wired to the window's `scene` and `viewer`
   (below/above/straddling/oblique placements) and the all-faces signed-PSA identity: all
   within 4σ of cosine-weighted sampling, plus the far-field and whole-horizon limits.
 - **Against brute force**: the shadow slab test vs Möller–Trumbore over every hull tri
-- **Against the O(N²) scan**: the default grid cell lists reproduce the plain loop's
-  shadows bit for bit and its occlusion within the float-reorder residue (< 2e-7 on the
-  test scenes, 1.1e-6 on the full GSD frame), across templates, per-type alphas and
-  light directions including light ∥ z (`bench/ao_neighbors.py` re-measures it).
+- **The neighbor query changes no result**: the grid cell lists are supersets of the
+  kernel's own cull balls, so the dispatch matches the NumPy reference exactly on every
+  opaque shadow decision (with alpha, S carries only the f32 ulp of the alpha upload)
+  across templates, per-type alphas and light directions including light ∥ z
+  (`bench/ao_neighbors.py` re-checks and re-times it).
 - **Against an independent NumPy reference**: the float64 port of the same math in
   `tests/conftest.py`; the GPU agrees on accessibility to < 1e-4 (8-bit output resolves
   ~4e-3) and on every shadow decision.
@@ -285,6 +286,21 @@ Included: the exact AO + shadow kernel, the Tachyon raster semantics under one
 orthographic camera, one convex template per scene (per-type *colors and opacities*
 still select by typeid), the multiplicative occluder rule, opaque or translucent bodies,
 transparent or white background, optional facet-edge ink.
+
+Planned, noted where it bites: **several different convex templates in one scene**
+(prisms *and* a triangulated sphere). A high-facet template alone already works — a
+sphere merges to no coplanar facets, so it is simply `K = T` facets with `E = 3` padding
+— but the AO cost grows roughly quadratically in the occluder facet count (measured at N
+= 500: prism `K = 7` 12.5 ms, icospheres `K = 80` 95 ms / `K = 320` 1005 ms; shadows
+degrade gently, 2.1 → 19 ms). The multi-template work then needs per-body slot bases
+(the kernel's `gi / K` indexing assumes one K), per-template facet tables with their own
+`K_t`/`E_t` strides (padding stays per-template, so mixed templates waste nothing), and
+per-template `r_b`/`d_cut` — the grid query takes the scene *maxima* and stays a
+superset, which is exactly why `neighbors.wgsl` is kept physics-free and
+template-agnostic. A triangle-based template (no coplanar merge, no coxeter) was
+measured for the same refactor: 2.8× the AO dispatch cost (2.3× the shading slots,
+per-occluder face loops over triangles), so merged facets stay until the multi-template
+work makes uniform indexing worth that price.
 
 ## Sources
 
