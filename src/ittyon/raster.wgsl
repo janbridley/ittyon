@@ -252,10 +252,26 @@ fn corner_F(x : f32, y : f32, r : f32) -> f32 {
     if (x <= -q) { return 0.0; }
     return y * (min(x, q) + q) + seg_G(min(x, q), r) - seg_G(-q, r);
 }
-// everything the sphere fragments need, at the pixel CENTER ray
-fn sphere_px(in : SpritePayload, frag : vec4<f32>) -> vec4<f32> {
-    // returns (t, cov, 0, 0): t = the front-hit depth along the view ray
-    // (< 0 marks a miss), cov = the exact disk-pixel overlap fraction.
+// E30: the exact area of the pixel square {x1..x2, y1..y2} inside the disk
+// of radius rp (the corner-antiderivative inclusion-exclusion).
+fn disc_area(x1 : f32, x2 : f32, y1 : f32, y2 : f32, rp : f32) -> f32 {
+    let area = corner_F(x2, y2, rp) - corner_F(x1, y2, rp)
+             - corner_F(x2, y1, rp) + corner_F(x1, y1, rp);
+    return clamp(area, 0.0, 1.0);
+}
+// everything a sphere fragment needs, at the pixel CENTER ray: the exact
+// hit point and normal (E27/E28, or the silhouette point when the center
+// ray misses the covered pixel), the depth along the view ray, and the E30
+// disk-pixel overlap.  ONE solve serves the coverage test, the shading and
+// the depth: the fragments used to run the same quadratic up to three
+// times, and the same floats come out (the expressions below are the ones
+// sphere_px/sphere_pn evaluated).
+struct Hit {
+    p   : vec3<f32>,   // the shading point (E27 hit or the silhouette ring)
+    n   : vec3<f32>,   // (p - center)/r on a hit, the ring normal on a miss
+    cov : f32,         // E30 disk-pixel overlap (0 = the disk misses this pixel)
+};
+fn sphere_hit(in : SpritePayload, frag : vec4<f32>, exact_cov : bool) -> Hit {
     // Pixels are square (the frame spans 2*vfov over H and 2*vfov*aspect
     // over aspect*H), so the orthographic disk is a CIRCLE in pixel space
     // and E30 applies directly.
@@ -274,32 +290,36 @@ fn sphere_px(in : SpritePayload, frag : vec4<f32>) -> vec4<f32> {
     let x2 = frag.x + 0.5 - cx;
     let y1 = frag.y - 0.5 - cy;
     let y2 = frag.y + 0.5 - cy;
-    let area = corner_F(x2, y2, rp) - corner_F(x1, y2, rp)
-             - corner_F(x2, y1, rp) + corner_F(x1, y1, rp);
-    let cov = clamp(area, 0.0, 1.0);
-    if (cov <= 0.0) { return vec4<f32>(-1.0, 0.0, 0.0, 0.0); }
-    var t = -mv;                             // the silhouette ring's depth
-    if (q2 < in.radius * in.radius) {
-        t = -mv - sqrt(in.radius * in.radius - q2);       // E27 front hit
+    var cov : f32;
+    if (exact_cov) {                          // the translucent path: exact
+        cov = disc_area(x1, x2, y1, y2, rp);
+    } else {
+        // Opaque spheres use cov ONLY as the alpha-to-coverage mask source
+        // and the depth write mask, so a pixel wholly inside the disk may
+        // answer 1 instead of the corner sum's 1-2e-7 (same k/4 mask: the
+        // sample thresholds are 1/4, 1/2, 3/4) -- and a pixel wholly outside
+        // may answer 0, which discards.  Only the RIM (a few percent of the
+        // pixels) runs the four asin-antiderivatives.
+        let fx = max(x1 * x1, x2 * x2);       // farthest corner, squared
+        let fy = max(y1 * y1, y2 * y2);
+        let dx = select(min(x1 * x1, x2 * x2), 0.0, x1 <= 0.0 && x2 >= 0.0);
+        let dy = select(min(y1 * y1, y2 * y2), 0.0, y1 <= 0.0 && y2 >= 0.0);
+        if (fx + fy <= rp * rp) { cov = 1.0; }
+        else if (dx + dy < rp * rp) { cov = disc_area(x1, x2, y1, y2, rp); }
+        else { cov = 0.0; }
     }
-    return vec4<f32>(t, cov, 0.0, 0.0);
-}
-// the exact shading point and normal at the pixel-center ray (E27/E28,
-// or the silhouette point when the center ray misses the covered pixel)
-fn sphere_pn(in : SpritePayload, frag : vec4<f32>) -> mat2x3<f32> {
-    let o = pixel_origin(frag);
-    let fwd = u.cam3.xyz;
-    let m = o - in.center;
-    let mv = dot(m, fwd);
-    let q = m - mv * fwd;
-    let q2 = dot(q, q);
+    var p : vec3<f32>;
+    var n : vec3<f32>;
     if (q2 < in.radius * in.radius) {
-        let t = -mv - sqrt(in.radius * in.radius - q2);
-        let p = o + t * fwd;
-        return mat2x3<f32>(p, (p - in.center) / in.radius);  // E28
+        let t = -mv - sqrt(in.radius * in.radius - q2);   // E27 front hit
+        p = o + t * fwd;
+        n = (p - in.center) / in.radius;                     // E28
+    } else {
+        let nh = normalize(q);                // the tangent-ring point
+        p = in.center + in.radius * nh;
+        n = nh;
     }
-    let nh = normalize(q);                   // the tangent-ring point
-    return mat2x3<f32>(in.center + in.radius * nh, nh);
+    return Hit(p, n, cov);
 }
 // -- the sphere pass: shade with the fragment's own AO/shadow under
 // Tachyon's formula, quantized like the triangles.  The fragment alpha is
@@ -311,15 +331,17 @@ struct SColorOut {
     @location(1) cover : vec4<f32>,   // rcov *= (1 - cov) (trans scenes)
     @builtin(frag_depth) depth : f32,
 };
-fn sphere_shade(in : SpritePayload, frag : vec4<f32>) -> vec3<f32> {
+fn sphere_shade(in : SpritePayload, p : vec3<f32>, n_in : vec3<f32>) -> vec3<f32> {
     // the exact AO and shadow of THIS sphere at THIS pixel's hit point:
     // the same pair steps the facet dispatch runs, evaluated in the
-    // fragment (per sphere, so a rim's two surfaces never share a shade)
-    let pn = sphere_pn(in, frag);
-    let n = normalize(pn[1]);               // already toward the camera
-    let rem = ao_scan(in.id, pn[0], n, 1.0, P.d_cut_d * 2.0 * P.rb_max);
+    // fragment (per sphere, so a rim's two surfaces never share a shade).
+    // The AO candidates are the body's OWN list (ao_body_scan: the block
+    // walk resolved once per body); the shadow candidates are the 2D
+    // light-plane block around the hit point (sh_scan).
+    let n = normalize(n_in);                // already toward the camera
+    let rem = ao_body_scan(in.id, p, n, 1.0);
     let a = 1.0 - clamp(1.0 - rem, 0.0, 1.0);   // accessibility = rem
-    let S = sh_scan(in.id, pn[0], 1.0);
+    let S = sh_scan(in.id, p, 1.0);
     let ndl = dot(n, normalize(u.light.xyz));
     let lam = select(0.0, ndl, ndl > 0.001959);             // MINCONTRIB gate
     let shade = 0.3 + 0.8 * (u.light.w * 0.9 * lam * S + u.ao.x * a);
@@ -333,9 +355,9 @@ struct SColorCoverOut {
 };
 @fragment
 fn fs_scolor(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> SColorOut {
-    let s = sphere_px(in, frag);
-    if (s.y <= 0.0) { discard; }
-    let q = floor(sphere_shade(in, frag) * 255.0) / 255.0;  // tachyon trunc
+    let h = sphere_hit(in, frag, false);
+    if (h.cov <= 0.0) { discard; }
+    let q = floor(sphere_shade(in, h.p, h.n) * 255.0) / 255.0;  // tachyon trunc
     var out : SColorOut;
     // the fragment alpha is the ALPHA-TO-COVERAGE mask source (the exact
     // E30 coverage), so this fragment writes only the samples the disk
@@ -344,23 +366,23 @@ fn fs_scolor(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> SColorO
     // behind geometry's samples.  The coverage target records 1 per
     // covered sample (resolved k/4), the alpha channel of the color
     // target is left untouched (the opaque layer's own coverage).
-    out.color = vec4<f32>(q, s.y);
+    out.color = vec4<f32>(q, h.cov);
     out.cover = vec4<f32>(1.0, 1.0, 1.0, 1.0);
-    out.depth = (u.view_proj * vec4<f32>(sphere_pn(in, frag)[0], 1.0)).z;
+    out.depth = (u.view_proj * vec4<f32>(h.p, 1.0)).z;
     return out;
 }
 // the same fragment when translucent geometry exists: also zero the
 // coverage revealage where this opaque sphere covered the sample
 @fragment
 fn fs_scolor_cover(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> SColorCoverOut {
-    let s = sphere_px(in, frag);
-    if (s.y <= 0.0) { discard; }
-    let q = floor(sphere_shade(in, frag) * 255.0) / 255.0;  // tachyon trunc
+    let h = sphere_hit(in, frag, false);
+    if (h.cov <= 0.0) { discard; }
+    let q = floor(sphere_shade(in, h.p, h.n) * 255.0) / 255.0;  // tachyon trunc
     var out : SColorCoverOut;
-    out.color = vec4<f32>(q, s.y);
+    out.color = vec4<f32>(q, h.cov);
     out.cover = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     out.zero = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    out.depth = (u.view_proj * vec4<f32>(sphere_pn(in, frag)[0], 1.0)).z;
+    out.depth = (u.view_proj * vec4<f32>(h.p, 1.0)).z;
     return out;
 }
 // -- the translucent sphere pass (a ghost sphere): the WBOIT accumulation
@@ -374,15 +396,16 @@ struct STransOut {
 };
 @fragment
 fn fs_strans(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> STransOut {
-    let s = sphere_px(in, frag);
-    if (s.y <= 0.0) { discard; }
-    let pi = u32(frag.y) * u32(u.cam2.w + 0.5) + u32(frag.x);
-    let pn = sphere_pn(in, frag);
-    let clip = u.view_proj * vec4<f32>(pn[0], 1.0);
-    let a = clamp(in.alpha, 0.0, 1.0) * s.y;   // the layer's effective opacity
+    // a ghost sphere's coverage multiplies its opacity, so it takes E30's
+    // corner sum EXACTLY, every pixel (no interior shortcut): the over
+    // operator's result has no mask to hide a 1e-7 in
+    let h = sphere_hit(in, frag, true);
+    if (h.cov <= 0.0) { discard; }
+    let clip = u.view_proj * vec4<f32>(h.p, 1.0);
+    let a = clamp(in.alpha, 0.0, 1.0) * h.cov;  // the layer's effective opacity
     let z = clamp(clip.z * u.geom.z + u.geom.w, 0.0, 1.0);
     let w = a * max(0.5, 2.0 - z);             // the mild 2:1 depth tilt
-    let c = sphere_shade(in, frag);
+    let c = sphere_shade(in, h.p, h.n);
     let rev = vec4<f32>(0.0, 0.0, 0.0, a);
     return STransOut(vec4<f32>(w * a * c, w * a), rev, rev);
 }

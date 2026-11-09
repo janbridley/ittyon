@@ -20,7 +20,24 @@ Laine 2005, "Ambient Occlusion Fields", sec. 4.3.  `shadows` runs the
 facet dispatch with the occlusion half skipped (occ is light-independent;
 S follows OVITO's camera-locked key light).  Validation: the float64
 reference and Monte-Carlo unions in tests/conftest.py; timings with
-`bench/ao_neighbors.py`."""
+`bench/ao_neighbors.py`.
+
+The two consumers need different QUERIES, and that is the whole of the
+sphere path's cost model.  A facet dispatch has one thread per facet, so
+walking the 3D AO cell block (`ao_scan`) is cheap; a sphere fragment is one
+thread per PIXEL -- millions of them -- and the same walk re-derives the
+same ~1000-body block for every one, of which only the ~150 bodies inside
+the pair cull can contribute.  So `PixelScene` also RESOLVES the block walk
+once per BODY into a compact CSR list (`_ao_candidates`, bindings 10-11,
+`ao_body_scan` in neighbors.wgsl): the same bodies in the walk's own order,
+with every candidate that is provably a factor of exactly 1.0 dropped.  It
+is light-independent (built once, on the first sphere draw) and bit-exact
+(skipping a 1.0 multiply changes nothing; the order is the walk's).  The
+shadow half still queries the 2D light-plane grid per fragment: its block
+is 7x7 cells holding a handful of bodies, so a per-body list would be a
+wider superset of something already cheap.  `set_light` therefore stays a
+~0.3 ms uniform+grid rewrite -- the live view's per-frame cost is the
+counters, not the tables."""
 
 import numpy as np
 import rowan
@@ -105,16 +122,66 @@ def _cell_lists(pts, cell, pad):
     return lo, dims, starts, order.astype(np.uint32)
 
 
+def _ao_candidates(pos, rad, d_cut, lo, dims, cell_edge):
+    """The AO block walk resolved per BODY: (starts, ids), CSR over bodies.
+
+    For body i the candidates are the bodies whose centers lie within
+    `d_cut + r_i` of its center: every point of body i is at most r_i from
+    that center, so a candidate outside the ball is farther than d_cut from
+    EVERY one of its surface points and `occ_by` returns exactly 0.0 there
+    -- the packed pair would multiply the product by exactly 1.0.  The list
+    is therefore a strict superset of the pairs any of its fragments can
+    keep, and dropping the rest changes no bit (ao_gpu's docstring).
+
+    Two properties matter beyond the superset:
+
+    * ORDER.  Within one body the ids come in the CELL WALK's own order --
+      cell-major, ascending id inside a cell, exactly the (du, dv, dw) nest
+      of `ao_scan` (its linear cell index is monotone in that nest).  The
+      product `1 - Π(1 - occ_j)` is not associative, so reproducing the
+      walk's order keeps every fragment's f32 product identical to the
+      scan's, bit for bit.
+    * COST.  One `query_ball_point` over the scene (scipy's k-d tree, no
+      grid walk in Python) plus one lexsort: ~48 ms and 1.1 MB at the FCC's
+      1 688 bodies (167 candidates on average, 249 at the densest), once per
+      scene -- `PixelScene` builds it on the first sphere draw, never per
+      frame, and a scene without spheres gets an empty CSR and nothing to
+      build.
+    """
+    from scipy.spatial import cKDTree
+
+    n = len(pos)
+    starts = np.zeros(n + 1, np.uint32)
+    if not n:
+        return starts, np.zeros(0, np.uint32)
+    # a conservative radius: the packed f32 query must not lose a candidate
+    # the walk's own f32 cell math would have kept
+    ball = (d_cut + rad) * (1.0 + CELL_SLACK) + 1e-9
+    near = cKDTree(pos).query_ball_point(pos, ball, workers=-1)
+    counts = np.fromiter((len(x) for x in near), np.int64, n)
+    starts[1:] = np.cumsum(counts)
+    if not counts.sum():
+        return starts, np.zeros(0, np.uint32)
+    ids = np.concatenate([np.asarray(x, np.int64) for x in near])
+    body = np.repeat(np.arange(n, dtype=np.int64), counts)
+    # the cell each candidate sits in, in the AO grid's own linear order
+    ci = np.clip(np.floor((pos - lo) / cell_edge).astype(np.int64), 0, dims - 1)
+    lin = (ci[:, 0] * dims[1] + ci[:, 1]) * dims[2] + ci[:, 2]
+    order = np.lexsort((ids, lin[ids], body))
+    return starts, ids[order].astype(np.uint32)
+
+
 class PixelScene:
     """One mixed scene on the GPU, bound for the two physics dispatches.
 
-    The geometry buffers (bodies, template tables, the AO grid) are built
-    once; `set_light` rewrites only the light-dependent tables (the 2D
-    shadow grid and the uniform's light) -- the interactive view turns
-    OVITO's camera-locked key light, and the per-pixel sphere pass must
-    follow.  `dispatch_facets` is `compute`'s half (flat-shading the
-    polyhedra, occlusion optional); `dispatch_pixels` shades the sphere
-    pixels the raster's G-buffer pass found (SPHERES.md F)."""
+    The geometry buffers (bodies, template tables, the AO grid and the
+    per-body AO candidate lists) are built once; `set_light` rewrites only
+    the light-dependent tables (the 2D shadow grid and the uniform's
+    light) -- the interactive view turns OVITO's camera-locked key light,
+    and the per-pixel sphere pass must follow.  `dispatch_facets` is
+    `compute`'s half (flat-shading the polyhedra, occlusion optional);
+    `pass_buffers` binds the raster's sphere fragments, which run the pair
+    physics per pixel themselves (SPHERES.md F)."""
 
     def __init__(self, pos, quat, templates, tindex, alpha, light,
                  d_cut_diam=3.0, device=None):
@@ -180,6 +247,8 @@ class PixelScene:
         self.d_cut_diam = float(d_cut_diam)
         self.d_cut = d_cut_diam * 2.0 * self.rb_max
         self._pos = pos
+        self._rad = rads[body_tmpl]          # per-body cull radius r_i
+        self._spheres = bool(is_sph.any())   # any sphere body at all
         self.device = device or get_device()
         import wgpu
 
@@ -189,6 +258,7 @@ class PixelScene:
         }
         self._binds = {}      # (entry, key) -> bind group
         self._ao_grid = None  # the light-independent AO cell list, built once
+        self._ao_cands = None  # the per-body AO candidates, built once
         self.set_light(light)
 
     # ------------------------------------------------------------ lights
@@ -267,11 +337,32 @@ class PixelScene:
 
     def pass_buffers(self):
         """The buffers the raster's sphere fragments bind (pairs.wgsl's
-        Params/bodies/tmpl at 1-3 and neighbors.wgsl's query at 5-9)."""
+        Params/bodies/tmpl at 1-3, neighbors.wgsl's shadow grid at 7-9 and
+        the per-body AO candidates at 10-11)."""
+        self._ensure_cands()
         b = self._bufs
         return [(1, b["params"]), (2, b["bodies"]), (3, b["tmpl"]),
-                (5, b["ao_start"]), (6, b["ao_body"]), (7, b["sh_start"]),
-                (8, b["sh_body"]), (9, b["grids"])]
+                (7, b["sh_start"]), (8, b["sh_body"]), (9, b["grids"]),
+                (10, b["ao_cs"]), (11, b["ao_ci"])]
+
+    def _ensure_cands(self):
+        """Build the per-body AO candidate CSR on first use (light- and
+        frame-independent, so once per scene) and upload it.  `compute`'s
+        dispatch -- the polyhedra path -- never asks for it, so a scene
+        without sphere fragments pays nothing."""
+        import wgpu
+
+        if self._ao_cands is not None:
+            return
+        _, _, lo, dims, cell, _ = self._ao_grid
+        if self._spheres:
+            cands = _ao_candidates(self._pos, self._rad, self.d_cut, lo, dims, cell)
+        else:  # no sphere fragments: an empty CSR (the loop never runs)
+            cands = (np.zeros(self.n_bodies + 1, np.uint32), np.zeros(0, np.uint32))
+        self._ao_cands = cands
+        for name, data in zip(("ao_cs", "ao_ci"), cands):
+            self._bufs[name] = _buf(self.device, data.tobytes(),
+                                    wgpu.BufferUsage.STORAGE)
 
     # --------------------------------------------------------- dispatches
     def dispatch_facets(self, enc, rbuf, ao=True):

@@ -41,12 +41,12 @@ img = ittyon.render_rgba(  # (H, W, 4) uint8, straight alpha
 — a 95%-transparent ghost pile seen through the opaque one, ortho camera framed by
 `zoomToBox`'s rule) and writing a PNG.
 
-`docs/examples/fcc.py` is the analytic-sphere counterpart: a 7x7x7 conventional-cell
-FCC supercell (1 688 spheres on the even-sum lattice, nearest neighbors exactly
-a/sqrt(2) apart, so the spheres of radius a/(2 sqrt 2) TOUCH — the tight packing that
-makes every contact exact), two colors on the corner and face-center sublattices
-aliasing ONE `ittyon.sphere` template, shaded per pixel and written to a PNG, or opened
-live with `--view`.
+`docs/examples/fcc.py` is the analytic-sphere counterpart: a 7x7x7 conventional-cell FCC
+supercell (1 688 spheres on the even-sum lattice, nearest neighbors exactly a/sqrt(2)
+apart, so the spheres of radius a/(2 sqrt 2) TOUCH — the tight packing that makes every
+contact exact), two colors on the corner and face-center sublattices aliasing ONE
+`ittyon.sphere` template, shaded per pixel and written to a PNG, or opened live with
+`--view`.
 
 ## The shading model
 
@@ -94,16 +94,15 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
     `(r²/d²)max(0, n·u)` shortcut is *not* the hemisphere-clipped integral (unbounded
     relative error in the straddling band) and is not used.
   - Per-occluder terms combine multiplicatively, `occ = 1 − Πⱼ (1 − occⱼ)` (never fully
-    blackens a buried facet); the product rule and its `[max term, clamped sum]`
-    bracket are Kontkanen & Laine 2005, sec. 4.3 [7]. Occluders beyond
-    `d_cut = 3 · 2·r_j` — the OCCLUDER's own bound — are culled (each contributes
-    < (r_j/d)²; SPHERES.md E20).
+    blackens a buried facet); the product rule and its `[max term, clamped sum]` bracket
+    are Kontkanen & Laine 2005, sec. 4.3 [7]. Occluders beyond `d_cut = 3 · 2·r_j` — the
+    OCCLUDER's own bound — are culled (each contributes < (r_j/d)²; SPHERES.md E20).
 - **Shadows**. A directional light makes `S` constant across a triangle: `S = 0` iff
   some body crosses `p + tL` for `t > 0`, decided by the exact slab test against a
-  polyhedron's triangle planes (each hull facet's plane, once per fan triangle —
-  repeats leave the interval overlap unchanged) or the exact quadratic against a
-  sphere (E25, the same HIT_EPS touching-contact semantics). Self-shadowing never
-  applies to convex bodies: a sphere never occludes its own surface.
+  polyhedron's triangle planes (each hull facet's plane, once per fan triangle — repeats
+  leave the interval overlap unchanged) or the exact quadratic against a sphere (E25,
+  the same HIT_EPS touching-contact semantics). Self-shadowing never applies to convex
+  bodies: a sphere never occludes its own surface.
 - **Neighbor scan** (`neighbors.wgsl`, included by `ao.wgsl` via `ittyon.load_wgsl`).
   The candidate pairs come from uniform-grid cell lists built in NumPy
   (`ao_gpu._cell_lists`: one `argsort` + `bincount` per grid — ~3 ms and ~1 MB at 13 824
@@ -115,9 +114,9 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
   lists are *supersets* of the pairs the kernel's own culls keep (query radius padded by
   0.1 % for f32 cell jitter), and a skipped pair multiplies both products by exactly 1.0
   — the query changes no result, only the enumeration cost, which is why its file is
-  physics-free and template-agnostic.  Mixed radii change nothing here: the grids are
+  physics-free and template-agnostic. Mixed radii change nothing here: the grids are
   built from the scene MAXIMA (`r_b`, `d_cut`) -- a superset -- and each pair's own cull
-  (the occluder's `6·r_j`) does the exact work.  Cell-list history, measured on the 13
+  (the occluder's `6·r_j`) does the exact work. Cell-list history, measured on the 13
   824-body frame with the pre-triangle polygon engine (Apple M1 Pro, wgpu 0.33; the
   current engine's absolute numbers are in Discretization below): the plain `O(N²)` scan
   the grid replaced took `compute` 289 / `shadows` 53 ms; with cell lists 222 / 9.2 ms,
@@ -126,6 +125,24 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
   CPU-built freud CSR lists (273–909 ms, 20–97 MB at the same N) were benchmarked and
   rejected: the list build alone exceeds the entire GPU baseline. Reproduce with
   `bench/ao_neighbors.py`.
+  - *Per-body AO candidates* (`ao_gpu._ao_candidates`, bindings 10–11, `ao_body_scan`).
+    The facet dispatch has one thread per facet, so walking the 3D AO block per sample
+    point is cheap; a sphere fragment is one thread per PIXEL -- millions -- and the
+    same walk re-derives the same ~1 000-body block for every one of them, while only
+    the ~150 bodies inside the pair cull (`6·r_j`) can contribute at all. So
+    `PixelScene` resolves the walk ONCE PER BODY into a compact CSR list: a k-d tree
+    radius query (`d_cut + r_i`, so every surface point of the body is covered -- a
+    superset, the per-pair culls still decide), one lexsort into the block walk's own
+    order (cell-major, ascending id in a cell), and the ids the walk would have visited
+    minus the ones that are provably a factor of exactly 1.0. Dropping a `1.0` multiply
+    is exact and the order is the walk's, so the list changes no bit of the result —
+    only the ~4× enumeration overhead and the 342-cell walk disappear. It is
+    light-INDEPENDENT (built once, lazily on the first sphere draw: `compute`'s
+    polyhedron dispatch never asks for it) and costs ~48 ms + 1.1 MB at the FCC's 1 688
+    bodies (`scipy.spatial.cKDTree` + one `lexsort` over 282 k entries, 167 candidates
+    per body). The shadow half keeps its per-fragment 2D block query: that block is 7×7
+    cells holding a handful of bodies, so a per-body column list (`r_i + r_b` in
+    projection) would be a ~4× wider superset of something already cheap.
 - **Discretization**. Two contracts, one per body kind.
   - *Polyhedra* flat-shade: one shade per FACET, one slot per TRIANGLE. Each coplanar
     facet is sampled once, at its centroid, and the kernel replicates that (occ, S) to
@@ -136,22 +153,46 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
     polygons survive in exactly one place, the facet-boundary ink, keyed by the hull's
     coplanar facets so a fan subdivision draws no edge of its own.
   - *Spheres* have no facets and no slots (`T = 0`): every surface point has its own
-    shade, so the sphere FRAGMENT shades itself. One pass: the fragment solves its
-    exact orthographic hit (E27/E28), runs the same pair scan the facet dispatch runs
-    (the physics is shared verbatim from `pairs.wgsl`), and writes its per-sample
-    depth and color. The E30 disk-pixel area becomes the fragment's alpha and feeds an
+    shade, so the sphere FRAGMENT shades itself. One pass: the fragment solves its exact
+    orthographic hit (E27/E28) ONCE (the coverage test, the shading point and the
+    fragment depth used to solve the same quadratic up to three times), runs the same
+    pair scan the facet dispatch runs (the physics is shared verbatim from `pairs.wgsl`,
+    the AO candidates from the body's own list), and writes its per-sample depth and
+    color. The E30 disk-pixel area becomes the fragment's alpha and feeds an
     alpha-to-coverage mask, so a sphere covers exactly its own MSAA samples -- the
-    behind geometry keeps the uncovered ones and each sphere at a shared rim shades
-    ITS own hit point (no G-buffer, no second dispatch, no cross-pass depth
-    comparison). The sphere is never meshed, for any pass, and its silhouettes AA
-    exactly like the engine's triangles (k/4 per-sample coverage).
-  - Measured cost of the triangle switch (prisms, K = 7 -> T = 16, this machine,
-    medians of 5): the synthetic 13 824-body prism lattice runs `compute` 66 -> 109 ms
-    (~1.7x: T front tests and edge sums per occluder where K polygons sufficed) with
-    `shadows` 8.3 ms; the denser 13 824-body `268.gsd` frame runs 206 -> 347 ms with
-    `shadows` 13 ms. The dispatch + readback floor is ~2 ms (`shadows` sits on it to
-    ~4 k bodies; `compute` at N = 1 000 is ~13 ms). The FCC example's 1 688 spheres
-    render in under a second (per-pixel AO at 1280x960 dominates).
+    behind geometry keeps the uncovered ones and each sphere at a shared rim shades ITS
+    own hit point (no G-buffer, no second dispatch, no cross-pass depth comparison). The
+    sphere is never meshed, for any pass, and its silhouettes AA exactly like the
+    engine's triangles (k/4 per-sample coverage).
+  - Measured cost of the triangle switch (prisms, K = 7 -> T = 16, this machine, medians
+    of 5): the synthetic 13 824-body prism lattice runs `compute` 66 -> 109 ms (~1.7x: T
+    front tests and edge sums per occluder where K polygons sufficed) with `shadows` 8.3
+    ms; the denser 13 824-body `268.gsd` frame runs 206 -> 347 ms with `shadows` 13 ms.
+    The dispatch + readback floor is ~2 ms (`shadows` sits on it to ~4 k bodies;
+    `compute` at N = 1 000 is ~13 ms). The FCC example's 1 688 spheres render in under a
+    second (per-pixel AO at 1280x960 dominates).
+  - *Sphere fragment cost*, measured by ablating the fragment body (FCC blocks at
+    640x480; the machine was loaded, so the ratios matter, not the absolute ms): the
+    per-body AO list took the 1 688-sphere frame 162 -> 77 ms (the AO scan alone was 121
+    ms of it and is now ~36), the shadow scan's exact early-out (`S` reaches exactly 0
+    on an opaque blocker and no later pair can recover it) 77 -> 63 ms, and the merged
+    hit plus the E30 interior/outside shortcut 63 -> 60 ms; caching render pipelines
+    across one-shot `render_rgba` calls (`render._PIPES`) removed the ~3-5 ms rebuild
+    per call. Interleaved old/new (medians of 9, one process, the same scenes): **172
+    spheres 54 -> 23 ms and 1 688 spheres 158 -> 60 ms at 640x480** (2.3x / 2.6x), 1 688
+    spheres at 1600x1200 652 -> 239 ms (2.7x), and the offscreen interactive frame of
+    the same 1 688 spheres **146 -> 54 ms** fixed-camera, **142 -> ~60 ms** mid-drag
+    (the drag also refreshes the light tables: `set_light` is ~0.3 ms, no list rebuild).
+    What remains at 1 688 is the exact physics itself -- ~150 `occ_sphere` closed forms
+    per visible fragment (the E20 cull's floor: ~36 ms), ~10 ms of shadow scan and ~14
+    ms of raster, MSAA coverage and readback. The sprites' quads overlap ~10x in a close
+    packing, so ~90 % of the shaded fragments are hidden ones; culling them with a depth
+    prepass (a depth+coverage pass first, then shade with a `less-equal` test and no
+    `frag_depth`) was implemented, measured at **60 -> 28 ms**, and REJECTED: it adds
+    the cross-pass depth comparison this design exists without, and it moves the
+    per-sample winner at exact sphere-sphere contacts (11 of 76 800 pixels in an FCC
+    block changed owner) -- a tie has no exact answer, but the single pass still
+    resolves it by strict depth, and bytes are worth more than the 2x.
 
 ## API
 
@@ -200,9 +241,10 @@ soup carries per vertex (one shade per facet, replicated across its fan; sphere 
 contribute no slots). Requires numpy, scipy, rowan (quaternions), coxeter (the template
 hull's coplanar facets), and wgpu. The GPU kernels live in standalone, lintable files
 composed verbatim at import: `src/ittyon/ao.wgsl` (the facet dispatch),
-`src/ittyon/neighbors.wgsl` (its cell-list query, pulled in by a `// #include` line that
-`ittyon.load_wgsl` expands)
-`src/ittyon/pairs.wgsl` (the pair physics BOTH modules share verbatim) and
+`src/ittyon/neighbors.wgsl` (its neighbor queries — the 3D AO block walk and the 2D
+shadow block walk the facet dispatch runs, plus the per-body AO candidate list the
+sphere fragments iterate — pulled in by a `// #include` line that `ittyon.load_wgsl`
+expands) `src/ittyon/pairs.wgsl` (the pair physics BOTH modules share verbatim) and
 `src/ittyon/raster.wgsl` (the raster shader: triangles and sphere sprites).
 
 ## Interactive view (`uv sync --group view`)
@@ -220,9 +262,9 @@ view(pos, quat, typeid, fac, colors, title="ittyon")  # blocks until closed
 
 opens a rendercanvas window (the **wx** backend): left-drag orbits the scene and the
 wheel zooms — sphere scenes included (`docs/examples/fcc.py --view`; the `PixelScene`'s
-light-dependent tables follow the camera-locked key light exactly like the shadows
-do) — with OVITO's own navigation math — the constrained `OrbitMode::modifyView`
-turntable (5/height rad per pixel, poles clamped) and `ZoomMode::zoom`'s ortho rule
+light-dependent tables follow the camera-locked key light exactly like the shadows do) —
+with OVITO's own navigation math — the constrained `OrbitMode::modifyView` turntable
+(5/height rad per pixel, poles clamped) and `ZoomMode::zoom`'s ortho rule
 `fov *= exp(−1e-3 · angleDelta.y)` [8] (wheel rate calibrated per platform to wx's
 rotation units; note macOS "natural scrolling" may flip the zoom direction vs OVITO —
 see `gui/camera.py`). The camera orbits the SCENE's bounding-box center (the initial
@@ -231,15 +273,18 @@ panning: zooming changes the orthographic `Viewport.fov` in world units. AO is c
 once (it does not depend on the light); shadows follow OVITO's camera-locked key light
 and are refreshed by a shadows-only dispatch (`ittyon.shadows`) once a navigation
 gesture settles — ~9 ms on the full 13 824-body frame (grid cell lists; was ~53 ms with
-the plain O(N²) scan), while raster frames take ~4 ms. How the moving-frame shadows
-behave is the `MODE` constant at the top of `gui/window.py` (a code choice, not a UI
-control): **"live"** re-runs the shadows-only dispatch in every moving frame — each
-frame is then byte-identical to `render_rgba` and nothing pops at all — while
-**"freeze"** rasterizes the settled shadows during motion (196 fps at 13 824 bodies) and
-pops the refresh in at settle. For embedding, `gui.Viewer` takes the buffers directly
-(`soup`, `occ`, `S`, plus a `shadows(light) -> S` callback bound to your scene) and
-drives any RenderCanvas (the tests drive one offscreen); `gui.OrbitCamera` is the pure
-camera math.
+the plain O(N²) scan), while raster frames take ~4 ms. Sphere scenes shade per pixel, so
+their frames cost what `render_rgba` costs minus the readback: an offscreen 640x480
+frame of the FCC's 1 688 spheres is ~54 ms fixed-camera and ~55 ms mid-drag (the drag
+also rewrites the light tables: `PixelScene.set_light`, ~0.3 ms, no candidate-list
+rebuild — the AO list is light-independent). How the moving-frame shadows behave is the
+`MODE` constant at the top of `gui/window.py` (a code choice, not a UI control):
+**"live"** re-runs the shadows-only dispatch in every moving frame — each frame is then
+byte-identical to `render_rgba` and nothing pops at all — while **"freeze"** rasterizes
+the settled shadows during motion (196 fps at 13 824 bodies) and pops the refresh in at
+settle. For embedding, `gui.Viewer` takes the buffers directly (`soup`, `occ`, `S`, plus
+a `shadows(light) -> S` callback bound to your scene) and drives any RenderCanvas (the
+tests drive one offscreen); `gui.OrbitCamera` is the pure camera math.
 
 ### The sidebar: swappable tiles
 
@@ -313,14 +358,14 @@ The standard set (mounted by default, wired to the window's `scene` and `viewer`
   agrees on accessibility to < 1e-4 (8-bit output resolves ~4e-3) and on every opaque
   shadow decision.
 - **Analytic spheres** (`tests/test_spheres.py`, `SPHERES.md`): the clipped-cap
-  occlusion vs cosine-weighted Monte-Carlo with the exact ray-sphere predicate (4σ),
-  its analytic limits and the `occ <= (r/d)^2` bound; mixed-template scenes vs the
-  float64 reference (GPU accessibility 1e-4, opaque shadows exact); the raster's
-  interior pixels byte-equal to the float64 hand computation under several lights (the
-  hit point, the pair AO/shadow, Tachyon's formula); silhouettes with the engine's
-  k/4 per-sample coverage (the E30 area as the alpha-to-coverage mask source); ghosts
-  as the exact over operator; the FCC example's lattice exactly touching (every
-  nearest-neighbor pair a/sqrt(2) = 2r) and its render deterministic.
+  occlusion vs cosine-weighted Monte-Carlo with the exact ray-sphere predicate (4σ), its
+  analytic limits and the `occ <= (r/d)^2` bound; mixed-template scenes vs the float64
+  reference (GPU accessibility 1e-4, opaque shadows exact); the raster's interior pixels
+  byte-equal to the float64 hand computation under several lights (the hit point, the
+  pair AO/shadow, Tachyon's formula); silhouettes with the engine's k/4 per-sample
+  coverage (the E30 area as the alpha-to-coverage mask source); ghosts as the exact over
+  operator; the FCC example's lattice exactly touching (every nearest-neighbor pair
+  a/sqrt(2) = 2r) and its render deterministic.
 - **Against exact-union MC**: on dense clusters the union stays below the clamped sum
   (Kontkanen–Laine 2005 bound) and the product rule stays within [max term, clamped
   sum]; on sparse scenes the engine matches the union directly.
@@ -351,20 +396,23 @@ facet-plane distance with exact pixel-area coverage, color only.
 
 ## Scope (deliberately minimal)
 
-Included: the exact AO + shadow kernel for MIXED scenes of convex polyhedra and
-analytic spheres (one template per TYPE, selected by `tindex`; several types may alias
-one template), the Tachyon raster semantics under one orthographic camera, per-type
-colors and opacities, the multiplicative occluder rule, opaque or translucent bodies,
+Included: the exact AO + shadow kernel for MIXED scenes of convex polyhedra and analytic
+spheres (one template per TYPE, selected by `tindex`; several types may alias one
+template), the Tachyon raster semantics under one orthographic camera, per-type colors
+and opacities, the multiplicative occluder rule, opaque or translucent bodies,
 transparent or white background, optional facet-edge ink on the polyhedra.
 
 The pair kernels are specialized by occluder kind (triangle-triangle, sphere-triangle,
 triangle-sphere, sphere-sphere) and the memory layout is triangle-major plus one
 per-template table row per body. Spheres are analytic end to end: torn down to nothing
--- no tessellation at any resolution, no sample-direction tables: `SPHERES.md` carries
-every closed form (the horizon-clipped cap E13/E14, the shadow quadratic E25, the
-raster E27-E30) with its Monte-Carlo validation, and `tests/test_spheres.py` pins the
-engine to them (byte-exact pixels vs the float64 hand computation, under several
-lights).
+-- no tessellation at any resolution, no sample-direction tables, no shading cache. The
+one per-body precomputation is a candidate LIST (which bodies a fragment of that body
+must test at all, in the order the cell walk would have visited them); it decides
+nothing -- the pair kernels' own culls and closed forms do, exactly as before.
+`SPHERES.md` carries every closed form (the horizon-clipped cap E13/E14, the shadow
+quadratic E25, the raster E27-E30) with its Monte-Carlo validation, and
+`tests/test_spheres.py` pins the engine to them (byte-exact pixels vs the float64 hand
+computation, under several lights).
 
 Sphere silhouettes obey the same MSAA contract as the triangles: the k/4 per-sample
 coverage quantizes the rim (a fine sub-pixel detail against any non-sample-aligned
@@ -372,9 +420,9 @@ reference, exactly as the engine's triangle edges do). Everything else -- opacit
 shadows, sphere-sphere and sphere-triangle depth ordering, the translucent pass's
 occlusion -- agrees with the float64 physics to 8-bit invisibility, per sample.
 
-Deliberately minimal: no perspective projection, no clipping planes, no
-non-convex bodies, no anisotropic/quadric surfaces, no text/arrows, and no
-sample-direction shading of spheres (the per-pixel path is the exact one).
+Deliberately minimal: no perspective projection, no clipping planes, no non-convex
+bodies, no anisotropic/quadric surfaces, no text/arrows, and no sample-direction shading
+of spheres (the per-pixel path is the exact one).
 
 ## Sources
 

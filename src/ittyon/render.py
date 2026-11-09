@@ -167,7 +167,23 @@ COV_FMT = wgpu.TextureFormat.rgba8unorm  # the sphere coverage, 0..1 per sample
 # (rgba, not r8: the shared _read_pixels readback path assumes 4 channels)
 
 
+# (device, color format, kind) -> render pipeline.  A pipeline is immutable
+# and device-scoped, and building one re-parses the module and asks Metal to
+# compile it (~2-5 ms, cached by source hash): a one-shot render_rgba loop --
+# or any fresh Raster over an unchanged scene -- would otherwise pay that
+# every frame.  Same lifetime rule as ao_gpu._PIPES.
+_PIPES = {}
+
+
 def _pipeline(device, fmt, kind):
+    """The cached pipeline variant for `kind` (see _build_pipeline)."""
+    key = (device, fmt, kind)
+    if key not in _PIPES:
+        _PIPES[key] = _build_pipeline(device, fmt, kind)
+    return _PIPES[key]
+
+
+def _build_pipeline(device, fmt, kind):
     """One pipeline variant for the SOUP_DTYPE / SPRITE_DTYPE layouts.
 
     opaque: 1 color target, depth write -- the all-opaque quantizing path.
