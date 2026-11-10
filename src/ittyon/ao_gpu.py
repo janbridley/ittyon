@@ -104,7 +104,8 @@ def _cell_lists(pts, cell, pad):
 
     `lo`/`dims` cover the points grown by `pad + cell`, so query points
     offset from pts by at most `pad` (the facet centroids and the sphere
-    surface points sit up to r_b from their body centers) still land
+    surface points sit up to r_b from their body centers, r_b measuring
+    the template about its local ORIGIN -- the rotation center) still land
     inside the grid unclamped.  `starts` has prod(dims) + 1 entries; `ids`
     are the point indices sorted by cell, ascending within a cell."""
     d = pts.shape[1]

@@ -41,7 +41,10 @@ class Facets:
     indexing v, tri_facet (T,) their parent facets, and -- derived in
     __post_init__ -- tri_base (K,) the fan starts, tri_centroid (T, 3)
     the triangle vertex means, tri_normal (T, 3) / tri_offset (T,) the
-    triangle planes, r_b the cull radius."""
+    triangle planes, r_b the cull radius: the circumradius about the LOCAL
+    ORIGIN (the rotation center, bodies being R @ v + pos), which bounds
+    every surface point's distance from the body position however far the
+    template's own centroid sits off that origin."""
 
     verts: np.ndarray  # (K, E, 3) CCW-from-outside polygons, vertex-0 padded
     count: np.ndarray  # (K,) corner counts
@@ -51,7 +54,7 @@ class Facets:
     v: np.ndarray  # (P, 3) the template vertices as given
     faces: np.ndarray  # (T, 3) outward fan triangles indexing v
     tri_facet: np.ndarray  # (T,) the facet each triangle belongs to
-    r_b: float  # template circumradius (the per-body cull radius)
+    r_b: float  # circumradius about the local origin (the per-body cull radius)
 
     K: int = field(init=False)  # facet count (the ink polygons)
     E: int = field(init=False)  # max corners per facet
@@ -164,7 +167,11 @@ def extract_facets(tmpl_v: ArrayLike) -> Facets:
     polygons wound counter-clockwise seen from OUTSIDE the body, exactly
     coplanar triangles merged; vertices interior to the hull are ignored).
     Front-facing polygons so wound evaluate negative in the Lambert
-    projected-solid-angle sum, which the occlusion formula negates."""
+    projected-solid-angle sum, which the occlusion formula negates.  The
+    template may sit anywhere in its own coordinates: r_b is measured from
+    the local origin (the rotation center), so a body placed at pos with
+    rotation R stays inside every cull ball and grid pad however far the
+    template's centroid sits off that origin."""
     v = np.asarray(tmpl_v, np.float64)
     hull_ids = np.sort(ConvexHull(v).vertices)  # coxeter takes hull points only
     poly = ConvexPolyhedron(v[hull_ids])
@@ -192,7 +199,11 @@ def extract_facets(tmpl_v: ArrayLike) -> Facets:
         v,
         tri,
         np.repeat(np.arange(K, dtype=np.int64), count - 2),
-        float(np.linalg.norm(v - v.mean(0), axis=1).max()),
+        # about the LOCAL ORIGIN (the rotation center), not the centroid:
+        # bodies are R @ v + pos, so this is what bounds every surface
+        # point's distance from the body position -- a template whose
+        # centroid sits off the origin stays inside its cull balls
+        float(np.linalg.norm(v, axis=1).max()),
     )
 
 

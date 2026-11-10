@@ -74,6 +74,37 @@ def test_empty_scene_dispatches_nothing(device):
     ).shape == (0,)
 
 
+def test_offcenter_template_shades_the_same_world(device):
+    """r_b must bound the body about its ROTATION origin (bodies are
+    R @ v + pos, not R @ (v - mean) + pos), so a template may sit anywhere
+    in its own coordinates: the same world geometry placed through a
+    centered template and a far-shifted one (pos - R @ shift) shades
+    identically, because the occluder cull, the neighbor-grid pads and the
+    per-body candidate balls all key on r_b.  The regression: measuring
+    r_b about the centroid underestimated those bounds, facet centroids
+    landed outside the AO grid and occluders were dropped -- occ off by
+    0.49 and 10 flipped shadow decisions on this scene."""
+    shift = np.array([5.0, -3.0, 2.0])
+    cube = cube_template()
+    off = ittyon.extract_facets(cube.v + shift)
+    # the bound itself: about the local origin, not the centroid
+    assert off.r_b == pytest.approx(np.linalg.norm(cube.v + shift, axis=1).max())
+    rng = np.random.default_rng(4)
+    q = rng.normal(size=(5, 4))
+    quat = q / np.linalg.norm(q, axis=1, keepdims=True)
+    R = rowan.to_matrix(quat)
+    g = np.stack(
+        np.meshgrid(np.arange(2), np.arange(2), np.arange(2)), -1
+    ).reshape(-1, 3)
+    pos = np.vstack([g[:4] * 1.9 + rng.uniform(0, 0.15, (4, 3)), [[0.9, 0.9, 0.9]]])
+    occ_c, S_c = ittyon.compute(pos, quat, cube, LIGHT, device=device)
+    occ_o, S_o = ittyon.compute(pos - R @ shift, quat, off, LIGHT, device=device)
+    acc = np.abs((1 - np.clip(occ_c, 0, 1)) - (1 - np.clip(occ_o, 0, 1))).max()
+    assert acc < 1e-4  # only the f32 walk order differs between the grids
+    assert (S_c == S_o).all()  # the binary shadow decisions are exact
+    assert occ_c.max() > 0.05 and S_c.min() < 1.0  # nontrivial: bodies interact
+
+
 @pytest.mark.parametrize(
     "tmpl",
     [
