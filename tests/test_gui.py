@@ -331,6 +331,85 @@ def test_viewer_spheres_offscreen(device):
     assert np.abs(got.astype(int) - want.astype(int)).max() <= 1
 
 
+def test_viewer_mixed_scene_offscreen(rng, device):
+    """The Viewer over a MIXED scene (cubes + analytic spheres), driven
+    exactly as MainWindow/view drive it -- Scene.compute, Scene.soup,
+    Scene.sprites, Scene.pixel -- draws both kinds and matches
+    render_rgba's readback path (regression: soup() once divided the
+    soup uniformly per body, which crashed --view on mixed templates)."""
+    rendercanvas = pytest.importorskip("rendercanvas.offscreen")
+    from gui import Scene
+
+    # a miniature of docs/examples/cubes_and_spheres.py: cubes on the
+    # corner sublattice, spheres on the body centers, contact exact
+    a, n = 1.0, 2
+    s = a / 2.0
+    r = (a - s) * np.sqrt(3.0) / 2.0
+    corners = (
+        np.stack(np.meshgrid(*[np.arange(n + 1)] * 3, indexing="ij"), -1)
+        .reshape(-1, 3)
+        * a
+    )
+    centers = (
+        np.stack(np.meshgrid(*[np.arange(n)] * 3, indexing="ij"), -1).reshape(-1, 3)
+        * a
+        + a / 2.0
+    )
+    pos = np.vstack([corners, centers])
+    tid = np.r_[np.zeros(len(corners), int), np.ones(len(centers), int)]
+    quat = np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (len(pos), 1))
+    h = 0.5 * s
+    cube = ittyon.extract_facets(
+        np.array([[x, y, z] for x in (-h, h) for y in (-h, h) for z in (-h, h)])
+    )
+    scene = Scene(
+        pos, quat, tid, [cube, ittyon.sphere(r)],
+        [(0.44, 0.38, 0.55), (1.0, 0.61, 0.49)],
+        [1.0, 0.1],  # the spheres GHOSTED from the start: no opaque
+        edges=True, edge_width=0.06, device=device,  # prefix exists yet
+    )
+    occ, S = scene.compute(
+        ittyon.key_light_dir(OrbitCamera(1.0, 1.0, AZ0, EL0).view())
+    )
+    sprites = scene.sprites()
+    canvas = rendercanvas.OffscreenRenderCanvas(size=(128, 128))
+    v = Viewer(
+        scene.soup(), occ, S, shadows=scene.shadows, pixels=scene.pixel,
+        sprites=sprites if len(sprites) else None, edges=scene.edge_template,
+        edge_width=scene.edge_width, canvas=canvas, device=device,
+    )
+    got = canvas.draw()
+    light = ittyon.key_light_dir(v.cam.view())
+    want = ittyon.render_rgba(
+        scene.soup(), occ, S, 128, 128, v.cam.view(), v.cam.vfov, light,
+        light_scale=ittyon.AO_LIGHT_SCALE, sky=ittyon.AO_SKY, opaque_bg=True,
+        edges=scene.edge_template, edge_width=scene.edge_width,
+        sprites=sprites, pixel=scene.pixel(light), device=device,
+    )
+    assert ((got[..., 3] > 0) == (want[..., 3] > 0)).mean() > 0.99
+    assert np.abs(got.astype(int) - want.astype(int)).max() <= 1
+    # the OpacityTile's round trip: ghosted -> opaque -> ghosted again,
+    # each settle swapping the buffers in place.  The reversed opaque
+    # prefix shrinks to nothing and regrows -- it must survive an empty
+    # prefix (no zero-byte writes) and a grown one (a buffer sized for
+    # the whole sprite set, not the first prefix)
+    frames = [got]
+    for alphas in ([1.0, 1.0], [1.0, 0.1]):
+        scene.set_alphas(alphas)
+        occ, S = scene.compute(v.light)
+        v.set_buffers(scene.soup(), occ, S, sprites=scene.sprites())
+        frames.append(canvas.draw())
+    solid, ghost = frames[1], frames[2]
+    assert (solid != ghost).any() and (solid != frames[0]).any()
+    assert (ghost[..., 3] > 0).mean() > 0.1
+    # both kinds reach the solid frame: cube purple (B > R > G) and
+    # sphere salmon (R > G > B) orderings both appear
+    c = solid[..., :3].astype(int)
+    fg = solid[..., 3] > 0
+    assert (fg & (c[..., 2] > c[..., 0]) & (c[..., 0] > c[..., 1])).sum() > 20
+    assert (fg & (c[..., 0] > c[..., 1]) & (c[..., 1] > c[..., 2])).sum() > 20
+
+
 def test_viewer_frames_an_off_center_scene(device):
     """The interactive camera orbits and frames the SCENE's bounding-box
     center, not the origin: a block of spheres placed far from the origin

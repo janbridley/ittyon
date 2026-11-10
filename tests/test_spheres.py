@@ -430,6 +430,100 @@ def test_fcc_example_renders_and_matches_its_own_physics(device):
     assert (img[fg][:, :3].min(0) < lit * 0.35).any()
 
 
+# ---------------------------------------------- the mixed example (B2/CsCl) --
+def b2_crystal(repeats, sphere_frac=1.0):
+    """The example's mixed lattice (imported from
+    docs/examples/cubes_and_spheres.py)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "docs" / "examples"))
+    import importlib
+
+    import cubes_and_spheres
+
+    importlib.reload(cubes_and_spheres)
+    pos, tid, s, r = cubes_and_spheres.b2_crystal(repeats, 1.0, sphere_frac)
+    return pos, tid, s, r, cubes_and_spheres
+
+
+def cube_template_of(side):
+    """The example's cube template at the given side length (conftest's
+    cube_template takes the HALF side)."""
+    return cube_template(0.5 * side)
+
+
+@pytest.mark.parametrize("repeats", [1, 2, 5])
+def test_mixed_example_is_exactly_touching(repeats):
+    """The example's B2 block: (n+1)^3 cubes around n^3 spheres, every
+    nearest neighbor a cube-sphere pair exactly a*sqrt(3)/2 = R_cube + r
+    apart (the body-diagonal point contact), and no pair closer -- the
+    mixed counterpart of the FCC lattice test."""
+    pos, tid, s, r, _ = b2_crystal(repeats)
+    a = 1.0
+    assert (tid == 0).sum() == (repeats + 1) ** 3
+    assert (tid == 1).sum() == repeats**3
+    assert s == a / 2.0
+    R_cube = s * np.sqrt(3.0) / 2.0
+    assert r == pytest.approx((a - s) * np.sqrt(3.0) / 2.0, rel=1e-15)
+    from scipy.spatial import cKDTree
+
+    tree = cKDTree(pos)
+    d, j = tree.query(pos, k=2)
+    nn = d[:, 1]
+    j = j[:, 1]  # the nearest neighbor's index (query returns (N, 2))
+    # every body's nearest neighbor sits exactly at the contact distance
+    assert np.allclose(nn, a * np.sqrt(3.0) / 2.0, rtol=1e-12)
+    assert np.allclose(nn, R_cube + r, rtol=1e-12)
+    # ... and every one of those pairs is a cube-sphere pair
+    assert (tid != tid[j]).all()
+    # nothing overlaps and nothing else touches: every pair closer than a
+    # is a cube-sphere pair exactly at the contact distance (a per-body
+    # contact COUNT would need surface correction -- edge cubes touch fewer)
+    for i, k in tree.query_pairs(0.999 * a):
+        assert tid[i] != tid[k]
+        assert np.linalg.norm(pos[i] - pos[k]) == pytest.approx(
+            a * np.sqrt(3.0) / 2.0, rel=1e-12
+        )
+
+
+def test_mixed_example_renders_and_splits_its_buffers(device):
+    """The example end to end at 2^3: the cubes fill the soup and the
+    facet slots (12 triangles each, none from the spheres), the spheres
+    are sprites alone, both colors reach the image, and a fresh render is
+    byte-identical; the facet ink draws on the cubes beside them."""
+    pos, tid, s, r, ex = b2_crystal(2)
+    cube = cube_template_of(s)
+    templates = [cube, ittyon.sphere(r)]
+    quat = np.tile(np.array([1.0, 0, 0, 0]), (len(pos), 1))
+    colors = [(0.44, 0.38, 0.55), (1.0, 0.61, 0.49)]
+    alphas = [1.0, 1.0]
+    r_body = np.where(tid == 0, cube.r_b, r)
+    view, vfov = ex.camera(pos, r_body, 320, 240)
+    light = ittyon.key_light_dir(view)
+    soup = ittyon.build_soup(pos, quat, tid, templates, colors, alphas)
+    sprites = ittyon.build_sprites(pos, tid, templates, colors, alphas)
+    occ, S = ittyon.compute(pos, quat, templates, light, tindex=tid, device=device)
+    n_cube = int((tid == 0).sum())
+    n_sph = int((tid == 1).sum())
+    assert len(soup) == 3 * 12 * n_cube  # cube fan corners only
+    assert len(occ) == 12 * n_cube  # one slot per cube triangle
+    assert len(sprites) == n_sph  # the spheres mesh never
+    px = ittyon.PixelScene(
+        pos, quat, templates, tid, np.asarray(alphas)[tid], light, device=device
+    )
+    kw = dict(light_scale=ittyon.AO_LIGHT_SCALE, sky=ittyon.AO_SKY,
+              sprites=sprites, pixel=px, device=device)
+    img = ittyon.render_rgba(soup, occ, S, 320, 240, view, vfov, light, **kw)
+    again = ittyon.render_rgba(soup, occ, S, 320, 240, view, vfov, light, **kw)
+    assert (img == again).all()
+    fg = img[..., 3] > 0
+    c = img[..., :3].astype(int)
+    purple = (fg & (c[..., 2] > c[..., 0]) & (c[..., 0] > c[..., 1])).sum()
+    salmon = (fg & (c[..., 0] > c[..., 1]) & (c[..., 1] > c[..., 2])).sum()
+    assert purple > 500 and salmon > 500  # both species reach the image
+    inked = ittyon.render_rgba(soup, occ, S, 320, 240, view, vfov, light,
+                               edges=cube, edge_width=0.06, **kw)
+    assert (inked != img).any() and (inked[..., 3] == img[..., 3]).all()
+
+
 def test_opaque_spheres_survive_the_translucent_path(device):
     """A scene mixing an opaque and a ghost sphere takes the WBOIT path for
     the whole draw: the opaque sphere must still render its own shaded

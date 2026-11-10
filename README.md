@@ -48,6 +48,19 @@ contact exact), two colors on the corner and face-center sublattices aliasing ON
 `ittyon.sphere` template, shaded per pixel and written to a PNG, or opened live with
 `--view`.
 
+`docs/examples/cubes_and_spheres.py` MIXES the two kinds: a B2 (CsCl) block — cubes on
+the corner sublattice, analytic spheres on the body centers, ONE template per type
+(`ittyon.extract_facets` and `ittyon.sphere`, picked per body by `tindex`) — sized so
+every sphere meets its 8 cubes exactly on the body diagonals (cube side s = a/2, sphere
+radius (a − s)·√3/2, so d = a√3/2 = R_cube + r is a point contact) and nothing else
+touches. The buffers split by kind: `build_soup` emits the cubes' triangles and
+`compute` shades their facets at the centroids (12 slots per cube, none from the
+spheres), `build_sprites` + `PixelScene` shade the spheres per pixel (never meshed),
+and the pair kernels meet both ways — polygon fans and clipped caps occlude each cube
+facet, exact quadratics against the cubes' planes and cap pairs shade each sphere
+fragment. `--sphere-frac` loosens the contact, `--alpha-s` ghosts the spheres,
+`--edges` inks the cubes' facets, `--view` opens it live.
+
 ## The shading model
 
 Tachyon's `full_shader` under OVITO's hardcoded defaults, with the occlusion `a(p)` and
@@ -379,7 +392,10 @@ The standard set (mounted by default, wired to the window's `scene` and `viewer`
   pair AO/shadow, Tachyon's formula); silhouettes with the engine's k/4 per-sample
   coverage (the E30 area as the alpha-to-coverage mask source); ghosts as the exact over
   operator; the FCC example's lattice exactly touching (every nearest-neighbor pair
-  a/sqrt(2) = 2r) and its render deterministic.
+  a/sqrt(2) = 2r) and its render deterministic; the mixed example's B2 lattice exactly
+  touching (every pair closer than a is a cube-sphere contact at a·sqrt(3)/2 = R_cube +
+  r), its buffers split by kind (soup vertices and AO slots from the cubes alone,
+  sprites from the spheres alone) and its render deterministic.
 - **Against exact-union MC**: on dense clusters the union stays below the clamped sum
   (Kontkanen–Laine 2005 bound) and the product rule stays within [max term, clamped
   sum]; on sparse scenes the engine matches the union directly.

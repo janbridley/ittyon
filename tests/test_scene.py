@@ -5,7 +5,7 @@ what a fresh render_rgba draws at the same camera and alphas."""
 
 import numpy as np
 import pytest
-from conftest import prism_template, random_scene
+from conftest import cube_template, prism_template, random_scene
 
 import ittyon
 from gui import Scene, Viewer
@@ -68,6 +68,64 @@ def test_scene_alphas_validated(rng):
         scene.set_alphas([1.0, 1.2])
     with pytest.raises(ValueError, match=r"\[0, 1\]"):
         Scene(pos, quat, tid, fac, colors, [1.0, -0.1])
+
+
+def test_soup_matches_build_soup_for_mixed_templates(rng, device):
+    """soup() is build_soup byte for byte for MIXED template lists too --
+    where bodies contribute DIFFERENT corner counts (a sphere none, a
+    cube 36, each polyhedron 3 per its own template's triangles), so the
+    alpha column must repeat per body at that body's own count, not at
+    one uniform slice.  A uniform slice crashes when the counts happen to
+    differ (the --view segfault) and silently misassigns alphas when they
+    happen to match."""
+    import ittyon as it
+
+    prism, cube = prism_template(5), cube_template(0.3)
+    sph = it.sphere(0.8)
+    pos, quat, tid = random_scene(rng, 9, prism)
+    colors = [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
+    for name, tmpl in (
+        ("cubes + spheres", [cube_template(0.5), sph]),
+        ("prisms + spheres", [prism, sph]),
+        ("two polyhedra", [prism, cube]),
+    ):
+        scene = Scene(pos, quat, tid, tmpl, colors)
+        for alphas in ([1.0, 1.0], [1.0, 0.05], [0.3, 0.9], [0.0, 1.0]):
+            scene.set_alphas(alphas)
+            want = it.build_soup(pos, quat, tid, tmpl, colors, alphas)
+            got = scene.soup()
+            assert len(got) == len(want), (name, alphas)
+            assert got.tobytes() == want.tobytes(), (name, alphas)
+
+
+def test_mixed_scene_ink_template(rng, device):
+    """edge_template hands the Raster the ONE Facets of a mixed template
+    list (the spheres carry no facets, so the cubes' global facet ids
+    match its edge table) -- and the ink is refused outright when the
+    scene has several polyhedron templates or none, instead of crashing
+    inside the edge-table build."""
+    import ittyon as it
+
+    pos, quat, tid = random_scene(rng, 8, prism_template(5))
+    colors = [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
+    prism = prism_template(5)
+    mixed = [prism, it.sphere(0.8)]
+    plain = Scene(pos, quat, tid, mixed, colors, edges=True, edge_width=0.1)
+    assert plain.edge_template is prism  # the list's one Facets, not the list
+    assert Scene(pos, quat, tid, mixed, colors).edge_template is None  # off
+    with pytest.raises(ValueError, match="one polyhedron template"):
+        Scene(pos, quat, tid, [prism, cube_template()], colors, edges=True)
+    with pytest.raises(ValueError, match="one polyhedron template"):
+        Scene(pos, quat, tid, [it.sphere(0.8), it.sphere(0.5)], colors, edges=True)
+    # and the resolved template renders ink end to end (Scene.render path)
+    light = np.array([0.3, -0.2, 0.927])
+    plain.compute(light)
+    inked = plain.render(np.eye(4), 6.0, 96, 96)
+    bare = Scene(pos, quat, tid, mixed, colors).render(  # ink off
+        np.eye(4), 6.0, 96, 96
+    )
+    assert (inked[..., 3] == bare[..., 3]).all()
+    assert (inked[..., :3] != bare[..., :3]).any()
 
 
 def test_render_matches_render_rgba(rng, device):

@@ -481,9 +481,19 @@ class Raster:
         rev = up[:n_op][::-1].copy()
         if self._spritbuf is None:
             self._spritbuf = _buf(self.device, up.tobytes(), wgpu.BufferUsage.VERTEX)
-            self._spritbuf_rev = _buf(self.device, rev.tobytes(), wgpu.BufferUsage.VERTEX)
+            # sized for the WHOLE sprite set, not the opaque prefix: the
+            # prefix can grow back when a later set_sprites raises an
+            # opacity again, and a size-0 buffer is invalid anyway when
+            # every sprite starts translucent -- the shade pass reads
+            # only the instances it draws
+            self._spritbuf_rev = _buf(
+                self.device,
+                b"\0" * (sprites.dtype.itemsize * len(sprites)),
+                wgpu.BufferUsage.VERTEX,
+            )
         else:
             self.device.queue.write_buffer(self._spritbuf, 0, up.tobytes())
+        if len(rev):
             self.device.queue.write_buffer(self._spritbuf_rev, 0, rev.tobytes())
         self._route()
         self._ensure_ibuf()

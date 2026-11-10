@@ -19,12 +19,14 @@ from ittyon import (
     AO_CUTOFF_DIAM,
     AO_LIGHT_SCALE,
     AO_SKY,
+    Facets,
     PixelScene,
     build_soup,
     build_sprites,
     compute,
     key_light_dir,
     render_rgba,
+    scene_templates,
     shadows,
 )
 
@@ -63,13 +65,34 @@ class Scene:
         self.device = device
         self._d_cut, self._ink = float(d_cut_diam), bool(edges)
         self.edge_width = float(edge_width)
+        # the scene's template tables: the unique templates and each
+        # type's.  A mixed scene's bodies contribute DIFFERENT corner
+        # counts to the soup (a sphere none, a polyhedron 3 per its own
+        # template's triangles), so the alpha column repeats per body
+        # with that body's count -- build_soup's own layout
+        uniq, type_tmpl = scene_templates(facets, self.tindex, len(self.colors))
+        t_slots = np.array(
+            [t.T if isinstance(t, Facets) else 0 for t in uniq], np.int64
+        )
+        self._v_per_body = 3 * t_slots[type_tmpl[self.tindex]]
+        # the ink's template: the scene's ONE Facets (a mixed scene's
+        # spheres carry no facets, so they leave it the only one; the
+        # soup's global facet ids then match its edge table exactly)
+        self._edge_tmpl = None
+        if self._ink:
+            poly = [t for t in uniq if isinstance(t, Facets)]
+            if len(poly) != 1:
+                raise ValueError(
+                    f"facet ink needs exactly one polyhedron template, "
+                    f"the scene has {len(poly)}"
+                )
+            self._edge_tmpl = poly[0]
         self._opaque_soup = build_soup(
             self.pos, self.quat, self.tindex, facets, self.colors
         )  # cached geometry: only the alpha column ever changes
         self._opaque_sprites = build_sprites(
             self.pos, self.tindex, facets, self.colors
         )
-        self._per_body = len(self._opaque_soup) // max(len(self.pos), 1)
         self._pixel = None  # the cached PixelScene (refreshed per light)
         self.occ = None  # cached occlusion for the current alphas
         self.set_alphas([1.0] * len(self.colors) if alphas is None else alphas)
@@ -88,8 +111,9 @@ class Scene:
     @property
     def edge_template(self):
         """The ink's template argument for `ittyon.Raster`/`render_rgba`:
-        the scene's Facets when the ink is on, None when off."""
-        return self.facets if self._ink else None
+        the scene's Facets when the ink is on (a mixed scene's single
+        polyhedron template), None when off."""
+        return self._edge_tmpl if self._ink else None
 
     def set_alphas(self, alphas) -> None:
         """Set the per-type opacities (one entry per type, each in
@@ -114,10 +138,11 @@ class Scene:
     def soup(self) -> np.ndarray:
         """The flat-shaded TRIANGLE soup at the CURRENT per-type alphas:
         the cached opaque geometry with the alpha column rewritten
-        (build_soup's own last step, value for value)."""
+        (build_soup's own last step, value for value -- each body's
+        corners take ITS type's alpha, whatever count it contributes)."""
         soup = self._opaque_soup.copy()
         if len(soup):
-            soup["a"] = np.repeat(self._alphas[self.tindex], self._per_body)
+            soup["a"] = np.repeat(self._alphas[self.tindex], self._v_per_body)
         return soup
 
     def sprites(self) -> np.ndarray:
