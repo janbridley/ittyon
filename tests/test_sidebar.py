@@ -129,10 +129,17 @@ def test_tiles_span_the_sidebar_exactly(sidebar):
 
 
 def test_tile_rides_in_a_rounded_frame(sidebar):
-    tile = TextTile("hi")
+    """The tile rides in a drawn TileFrame under a bold heading: the
+    heading the Sidebar builds is the frame's FIRST child, the content
+    window it returned the second (TextTile(text, title): content first,
+    title second -- RenderTile and OpacityTile take theirs the same way)."""
+    tile = TextTile("hi", "Notes")
     sidebar.add(tile)
     assert isinstance(tile.holder, TileFrame)
-    assert tile.holder.GetChildren()[0].GetLabel() == "hi"  # content
+    head, content = tile.holder.GetChildren()
+    assert head.GetLabel() == "Notes"  # the mounted heading
+    assert content.GetId() == tile.window.GetId()  # the same widget
+    assert content.GetLabel() == "hi"
 
 
 def test_rows_fix_a_tiles_height_in_text_lines(sidebar):
@@ -153,7 +160,8 @@ def test_sidebar_stacks_swaps_and_clears(sidebar):
     sidebar.add(c)
     sidebar.insert(1, b)
     assert sidebar.tiles == (a, b, c)
-    assert [t.title for t in sidebar] == ["aaa", "bbb", "ccc"]
+    assert [t.text for t in sidebar] == ["aaa", "bbb", "ccc"]  # content
+    assert [t.title for t in sidebar] == ["A", "B", "C"]  # headings
     assert sidebar.index(c) == 2 and b in sidebar and a.alive
 
     d = TextTile("ddd", "D")
@@ -188,7 +196,7 @@ def test_sidebar_rejects_foreign_and_double_mounts(sidebar):
 
 
 def test_a_tile_can_remount_elsewhere(sidebar):
-    tile = TextTile("t", "hello")
+    tile = TextTile("hello", "t")
     sidebar.add(tile)
     sidebar.remove(tile)
     sidebar.add(tile)  # widgets rebuilt, state kept on the tile object
