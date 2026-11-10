@@ -5,7 +5,8 @@ struct Uniforms {
     view      : vec4<f32>,    // z: HALF outline width in SCENE units
                               //     (<= 0: outlines off); x,y,w unused
     geom      : vec4<f32>,    // x: edge-table stride E (max polygon corners);
-                              // y unused; z,w: clip.z -> scene-depth map
+                              // y: MSAA sample count (the shade pass's id loop);
+                              // z,w: clip.z -> scene-depth map
     bg        : vec4<f32>,    // xyz: background color; w: 1 = opaque background
     cam0      : vec4<f32>,    // eye.xyz, vfov (vertical half-extent, world)
     cam1      : vec4<f32>,    // right.xyz, aspect (w/h)
@@ -27,6 +28,9 @@ struct Uniforms {
 // facet_edge_table; padding rows carry support = -1e30).  Keyed by the
 // ORIGINAL hull polygons, so a facet's fan subdivision draws no ink.
 @group(0) @binding(14) var<storage, read> edge_tab : array<f32>;
+// the per-sample sphere-winner ids the sphere cover pass writes (a
+// multisampled rgba16uint texture; binding 12, past neighbors.wgsl's 5-11)
+@group(0) @binding(12) var texG : texture_multisampled_2d<u32>;
 struct VSIn {
     @location(0) position : vec3<f32>, @location(1) normal : vec3<f32>,
     @location(2) color : vec3<f32>,    @location(3) slot : u32,
@@ -181,9 +185,28 @@ fn fs_full(@builtin(position) frag : vec4<f32>) -> @location(0) vec4<f32> {
 // One sprite per sphere: the vertex shader emits a screen-space quad of
 // the exact orthographic disk (plus a pixel of margin for the analytic
 // AA); the fragments do closed-form ray-sphere, exact coverage and depth.
-// Each fragment evaluates its OWN AO and shadows at its exact hit point
-// (the pair physics is included from pairs.wgsl, the same closed forms the
-// facet dispatch runs): a rim shared by two spheres shades each correctly.
+// The draw runs in TWO passes so the pair physics (the expensive part)
+// runs only for the surface that won each MSAA sample:
+//   pass 1 (cover): every fragment solves its exact hit ONCE and writes
+//     its per-sample depth, the coverage target, the coverage revealage
+//     (trans scenes) and its BODY ID into a multisampled u32 target --
+//     no color, no physics.  The id write is depth-gated and
+//     alpha-to-coverage masked exactly like the color write it stands in
+//     for, so the target holds, per sample, the sphere that won it.
+//   pass 2 (shade): the sprites are redrawn in REVERSE instance order,
+//     depth-tested less-EQUAL without write (each winner compares against
+//     the depth it stored in pass 1), and a fragment runs the exact pair
+//     product at its own hit point ONLY when its id owns a sample of the
+//     pixel.  In a close packing the quads overlap ~8x, so ~7 of 8
+//     fragments discard after four texture loads instead of walking the
+//     AO candidate list; a rim shared by two spheres still shades each
+//     owner correctly (its own hit point, its own pair math).
+// Byte semantics versus the former single pass: the depth attachment, the
+// coverage target and the revealage are written by the SAME expressions
+// under the SAME strict-less test in pass 1; pass 2's last writer at a
+// sample is pass 1's first-passing fragment (the reverse order restores
+// the strict-less tie-break at exact depth ties), so the resolved bytes
+// are unchanged.
 
 struct SpriteIn {
     @location(0) p : vec3<f32>,   // world center
@@ -321,23 +344,94 @@ fn sphere_hit(in : SpritePayload, frag : vec4<f32>, exact_cov : bool) -> Hit {
     }
     return Hit(p, n, cov);
 }
-// -- the sphere pass: shade with the fragment's own AO/shadow under
-// Tachyon's formula, quantized like the triangles.  The fragment alpha is
-// the a-to-c mask source (the E30 coverage): each sphere writes only ITS
-// samples, and the depth test/write (strict LESS, then REPLACE) orders the
-// spheres per sample against each other and the opaque triangles
-struct SColorOut {
-    @location(0) color : vec4<f32>,   // (q, cov): over-blend by coverage
-    @location(1) cover : vec4<f32>,   // rcov *= (1 - cov) (trans scenes)
+// -- sphere pass 1 (the COVER pass): the exact hit, the per-sample depth,
+// the coverage target, the coverage revealage (trans scenes) and the body
+// id -- no color, no physics.  The id write rides the same depth test and
+// alpha-to-coverage mask the color write rides, so the target holds, per
+// MSAA sample, the sphere that WON that sample (0 = no sphere).
+struct SCoverOut {  // attachment 0 must be float/unorm: a2c needs it (Metal)
+    // cover.rgb = 1 per covered sample; cover.a = the E30 coverage, the
+    // ALPHA-TO-COVERAGE mask source (the a2c alpha comes from attachment
+    // 0's output, which in this pass is the coverage target, not a color)
+    @location(0) cover : vec4<f32>,
+    @location(1) gid : vec4<u32>,        // body id + 1 (the clear value 0 = none)
     @builtin(frag_depth) depth : f32,
 };
+@fragment
+fn fs_scover(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> SCoverOut {
+    let h = sphere_hit(in, frag, false);
+    if (h.cov <= 0.0) { discard; }
+    var out : SCoverOut;
+    out.gid = vec4<u32>(in.id + 1u, 0u, 0u, 0u);
+    out.cover = vec4<f32>(1.0, 1.0, 1.0, h.cov);
+    out.depth = (u.view_proj * vec4<f32>(h.p, 1.0)).z;
+    return out;
+}
+// the same fragment when translucent geometry exists: also zero the
+// coverage revealage where this opaque sphere covered the sample
+struct SCoverCoverOut {
+    @location(0) cover : vec4<f32>,
+    @location(1) gid : vec4<u32>,
+    @location(2) zero : vec4<f32>,       // rcov := 0 where the sphere is opaque
+    @builtin(frag_depth) depth : f32,
+};
+@fragment
+fn fs_scover_cover(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> SCoverCoverOut {
+    let h = sphere_hit(in, frag, false);
+    if (h.cov <= 0.0) { discard; }
+    var out : SCoverCoverOut;
+    out.gid = vec4<u32>(in.id + 1u, 0u, 0u, 0u);
+    out.cover = vec4<f32>(1.0, 1.0, 1.0, h.cov);
+    out.zero = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    out.depth = (u.view_proj * vec4<f32>(h.p, 1.0)).z;
+    return out;
+}
+// -- sphere pass 2 (the SHADE pass): a fragment shades (the exact AO and
+// shadow of THIS sphere at THIS pixel's hit point -- the same pair steps
+// the facet dispatch runs) only when its body owns a sample of the pixel.
+// The fragment alpha is the a-to-c mask source (the exact E30 coverage),
+// so this fragment writes only its own MSAA samples -- exactly an MSAA
+// triangle: uncovered samples keep the opaque content behind (REPLACE
+// blend), and the depth mask keeps the behind geometry's samples.
+fn owns_sample(id : u32, frag : vec4<f32>) -> bool {
+    let xy = vec2<i32>(frag.xy);
+    let want = id + 1u;
+    let n = i32(u.geom.y + 0.5);         // the MSAA sample count (render.py)
+    for (var s = 0; s < n; s = s + 1) {
+        if (textureLoad(texG, xy, s).r == want) { return true; }
+    }
+    return false;
+}
+struct SShadeOut {
+    @location(0) color : vec4<f32>,      // (q, cov): REPLACE at masked samples
+    @builtin(frag_depth) depth : f32,
+};
+@fragment
+fn fs_sshade(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> SShadeOut {
+    // the ownership test first: a hidden fragment (7 of 8 in a close
+    // packing) exits after four texture loads, without solving its hit
+    if (!owns_sample(in.id, frag)) { discard; }
+    let h = sphere_hit(in, frag, false);
+    if (h.cov <= 0.0) { discard; }
+    let q = floor(sphere_shade(in, h.p, h.n) * 255.0) / 255.0;  // tachyon trunc
+    var out : SShadeOut;
+    out.color = vec4<f32>(q, h.cov);
+    // The TEST depth is the cover pass's value relaxed by a few dozen ulps:
+    // the two entry points compile the same expression independently, and a
+    // 1-ulp difference would make a winner fail less-equal against the
+    // depth it stored itself.  The bias is far below any meaningful depth
+    // separation, and the REVERSED instance order still gives an
+    // epsilon-close pair to the cover pass's first-drawn winner.
+    out.depth = (u.view_proj * vec4<f32>(h.p, 1.0)).z * (1.0 - 1e-5);
+    return out;
+}
+// the Tachyon shade of one sphere fragment: the exact AO and shadow of
+// THIS sphere at THIS pixel's hit point -- the same pair steps the facet
+// dispatch runs, evaluated in the fragment (per sphere, so a rim's two
+// surfaces never share a shade).  The AO candidates are the body's OWN
+// list (ao_body_scan: the block walk resolved once per body); the shadow
+// candidates are the 2D light-plane block around the hit point (sh_scan).
 fn sphere_shade(in : SpritePayload, p : vec3<f32>, n_in : vec3<f32>) -> vec3<f32> {
-    // the exact AO and shadow of THIS sphere at THIS pixel's hit point:
-    // the same pair steps the facet dispatch runs, evaluated in the
-    // fragment (per sphere, so a rim's two surfaces never share a shade).
-    // The AO candidates are the body's OWN list (ao_body_scan: the block
-    // walk resolved once per body); the shadow candidates are the 2D
-    // light-plane block around the hit point (sh_scan).
     let n = normalize(n_in);                // already toward the camera
     let rem = ao_body_scan(in.id, p, n, 1.0);
     let a = 1.0 - clamp(1.0 - rem, 0.0, 1.0);   // accessibility = rem
@@ -346,44 +440,6 @@ fn sphere_shade(in : SpritePayload, p : vec3<f32>, n_in : vec3<f32>) -> vec3<f32
     let lam = select(0.0, ndl, ndl > 0.001959);             // MINCONTRIB gate
     let shade = 0.3 + 0.8 * (u.light.w * 0.9 * lam * S + u.ao.x * a);
     return clamp(in.color * shade, vec3<f32>(0.0), vec3<f32>(1.0));
-}
-struct SColorCoverOut {
-    @location(0) color : vec4<f32>,   // (q, cov): REPLACE at masked samples
-    @location(1) cover : vec4<f32>,   // 1 per covered sample
-    @location(2) zero : vec4<f32>,    // rcov := 0 where the sphere is opaque
-    @builtin(frag_depth) depth : f32,
-};
-@fragment
-fn fs_scolor(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> SColorOut {
-    let h = sphere_hit(in, frag, false);
-    if (h.cov <= 0.0) { discard; }
-    let q = floor(sphere_shade(in, h.p, h.n) * 255.0) / 255.0;  // tachyon trunc
-    var out : SColorOut;
-    // the fragment alpha is the ALPHA-TO-COVERAGE mask source (the exact
-    // E30 coverage), so this fragment writes only the samples the disk
-    // covers -- exactly like an MSAA triangle: uncovered samples keep the
-    // opaque content behind (REPLACE blend), and the depth mask keeps the
-    // behind geometry's samples.  The coverage target records 1 per
-    // covered sample (resolved k/4), the alpha channel of the color
-    // target is left untouched (the opaque layer's own coverage).
-    out.color = vec4<f32>(q, h.cov);
-    out.cover = vec4<f32>(1.0, 1.0, 1.0, 1.0);
-    out.depth = (u.view_proj * vec4<f32>(h.p, 1.0)).z;
-    return out;
-}
-// the same fragment when translucent geometry exists: also zero the
-// coverage revealage where this opaque sphere covered the sample
-@fragment
-fn fs_scolor_cover(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> SColorCoverOut {
-    let h = sphere_hit(in, frag, false);
-    if (h.cov <= 0.0) { discard; }
-    let q = floor(sphere_shade(in, h.p, h.n) * 255.0) / 255.0;  // tachyon trunc
-    var out : SColorCoverOut;
-    out.color = vec4<f32>(q, h.cov);
-    out.cover = vec4<f32>(1.0, 1.0, 1.0, 1.0);
-    out.zero = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    out.depth = (u.view_proj * vec4<f32>(h.p, 1.0)).z;
-    return out;
 }
 // -- the translucent sphere pass (a ghost sphere): the WBOIT accumulation
 // with the exact analytic coverage as part of the layer's opacity, depth-

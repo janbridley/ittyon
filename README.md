@@ -153,17 +153,24 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
     polygons survive in exactly one place, the facet-boundary ink, keyed by the hull's
     coplanar facets so a fan subdivision draws no edge of its own.
   - *Spheres* have no facets and no slots (`T = 0`): every surface point has its own
-    shade, so the sphere FRAGMENT shades itself. One pass: the fragment solves its exact
-    orthographic hit (E27/E28) ONCE (the coverage test, the shading point and the
-    fragment depth used to solve the same quadratic up to three times), runs the same
-    pair scan the facet dispatch runs (the physics is shared verbatim from `pairs.wgsl`,
-    the AO candidates from the body's own list), and writes its per-sample depth and
-    color. The E30 disk-pixel area becomes the fragment's alpha and feeds an
-    alpha-to-coverage mask, so a sphere covers exactly its own MSAA samples -- the
-    behind geometry keeps the uncovered ones and each sphere at a shared rim shades ITS
-    own hit point (no G-buffer, no second dispatch, no cross-pass depth comparison). The
-    sphere is never meshed, for any pass, and its silhouettes AA exactly like the
-    engine's triangles (k/4 per-sample coverage).
+    shade, so the sphere fragments shade themselves -- in TWO passes, so the pair
+    physics (the expensive part) runs only for the surfaces that won each MSAA sample.
+    Pass 1 (cover) solves each fragment's exact orthographic hit (E27/E28) ONCE and
+    writes its per-sample depth, the E30 coverage (the alpha-to-coverage mask source),
+    the coverage revealage (trans scenes) and its BODY ID into a multisampled u32 target
+    -- no color, no physics; the id write rides the same depth test and mask the color
+    write would, so the target holds, per sample, the sphere that WON it. Pass 2 (shade)
+    redraws the sprites in REVERSE instance order, depth-tested less-equal without write
+    (the test value relaxed a few ulps: the two entry points compile the depth
+    expression independently, and a 1-ulp difference would make a winner fail against
+    the depth it stored itself), and a fragment runs the pair scan -- the physics shared
+    verbatim from `pairs.wgsl` at its own hit point -- ONLY when its body owns a sample
+    of the pixel; hidden fragments (7 of 8 where the quads overlap in a close packing)
+    exit after four texture loads. The resolved bytes are IDENTICAL to the former single
+    pass: the depth/coverage/revealage are written by the same expressions under the
+    same strict-less test in pass 1, and the reversal restores the first-drawn
+    tie-break. The sphere is never meshed, for any pass, and its silhouettes AA exactly
+    like the engine's triangles (k/4 per-sample coverage).
   - Measured cost of the triangle switch (prisms, K = 7 -> T = 16, this machine, medians
     of 5): the synthetic 13 824-body prism lattice runs `compute` 66 -> 109 ms (~1.7x: T
     front tests and edge sums per occluder where K polygons sufficed) with `shadows` 8.3
@@ -183,16 +190,22 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
     spheres at 1600x1200 652 -> 239 ms (2.7x), and the offscreen interactive frame of
     the same 1 688 spheres **146 -> 54 ms** fixed-camera, **142 -> ~60 ms** mid-drag
     (the drag also refreshes the light tables: `set_light` is ~0.3 ms, no list rebuild).
-    What remains at 1 688 is the exact physics itself -- ~150 `occ_sphere` closed forms
-    per visible fragment (the E20 cull's floor: ~36 ms), ~10 ms of shadow scan and ~14
-    ms of raster, MSAA coverage and readback. The sprites' quads overlap ~10x in a close
-    packing, so ~90 % of the shaded fragments are hidden ones; culling them with a depth
-    prepass (a depth+coverage pass first, then shade with a `less-equal` test and no
-    `frag_depth`) was implemented, measured at **60 -> 28 ms**, and REJECTED: it adds
-    the cross-pass depth comparison this design exists without, and it moves the
-    per-sample winner at exact sphere-sphere contacts (11 of 76 800 pixels in an FCC
-    block changed owner) -- a tie has no exact answer, but the single pass still
-    resolves it by strict depth, and bytes are worth more than the 2x.
+  - *Winner-first shading* (the two sphere passes above; this machine, interleaved
+    old/new, medians of 7): the FCC 1 688-sphere block renders 320x240 **26 -> 13 ms
+    (2.0x)**, 640x480 **59 -> 22 ms (2.7x)**, 1280x960 **152 -> 57 ms (2.7x)**,
+    2560x1920 **504 -> 189 ms (2.7x)**, and the fixed-camera interactive frame **52 ->
+    17 ms (3.1x)**; the sparser 666-sphere block gains 1.4-1.9x (its quads overlap less,
+    so less hidden physics to skip). Output bytes are identical on every checked scene.
+    Frame anatomy afterwards (1 688 spheres, 640x480): ~13 ms raster floor + ~3 ms
+    candidate enumeration + ~4 ms AO closed forms + ~4 ms shadow scan -- the physics is
+    no longer the dominant term, and pruning the candidate list further (the per-pair
+    support lens `cos psi >= max((R - r_j)/D,
+    (D^2 + R^2 - d_cut^2)/(2 R D))`, exact
+    but capped by the ~40 % of candidates with a nonzero term at a typical direction) is
+    worth single-digit ms. The earlier REJECTED depth-prepass experiment (60 -> 28 ms)
+    moved 11 of 76 800 pixels at exact contacts because its second pass tested the
+    QUAD's interpolated depth; the shipped scheme stores and compares the same per-pixel
+    hit depth (with a few-ulp relaxation) and moves none.
 
 ## API
 
@@ -273,17 +286,18 @@ panning: zooming changes the orthographic `Viewport.fov` in world units. AO is c
 once (it does not depend on the light); shadows follow OVITO's camera-locked key light
 and are refreshed by a shadows-only dispatch (`ittyon.shadows`) once a navigation
 gesture settles — ~9 ms on the full 13 824-body frame (grid cell lists; was ~53 ms with
-the plain O(N²) scan), while raster frames take ~4 ms. Sphere scenes shade per pixel, so
-their frames cost what `render_rgba` costs minus the readback: an offscreen 640x480
-frame of the FCC's 1 688 spheres is ~54 ms fixed-camera and ~55 ms mid-drag (the drag
-also rewrites the light tables: `PixelScene.set_light`, ~0.3 ms, no candidate-list
-rebuild — the AO list is light-independent). How the moving-frame shadows behave is the
-`MODE` constant at the top of `gui/window.py` (a code choice, not a UI control):
-**"live"** re-runs the shadows-only dispatch in every moving frame — each frame is then
-byte-identical to `render_rgba` and nothing pops at all — while **"freeze"** rasterizes
-the settled shadows during motion (196 fps at 13 824 bodies) and pops the refresh in at
-settle. For embedding, `gui.Viewer` takes the buffers directly (`soup`, `occ`, `S`, plus
-a `shadows(light) -> S` callback bound to your scene) and drives any RenderCanvas (the
+the plain O(N²) scan), while raster frames take ~4 ms. Sphere scenes shade per pixel,
+but only the samples each sphere WON (the two sphere passes): an offscreen 640x480 frame
+of the FCC's 1 688 spheres is ~17 ms fixed-camera (was ~52 ms when every overlapping
+fragment ran the physics) and ~18 ms mid-drag (the drag also rewrites the light tables:
+`PixelScene.set_light`, ~0.3 ms, no candidate-list rebuild — the AO list is
+light-independent). How the moving-frame shadows behave is the `MODE` constant at the
+top of `gui/window.py` (a code choice, not a UI control): **"live"** re-runs the
+shadows-only dispatch in every moving frame — each frame is then byte-identical to
+`render_rgba` and nothing pops at all — while **"freeze"** rasterizes the settled
+shadows during motion (196 fps at 13 824 bodies) and pops the refresh in at settle. For
+embedding, `gui.Viewer` takes the buffers directly (`soup`, `occ`, `S`, plus a
+`shadows(light) -> S` callback bound to your scene) and drives any RenderCanvas (the
 tests drive one offscreen); `gui.OrbitCamera` is the pure camera math.
 
 ### The sidebar: swappable tiles
