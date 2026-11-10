@@ -158,15 +158,13 @@ _COVER = {
     "color": {"src_factor": "one", "dst_factor": "zero", "operation": "add"},
     "alpha": {"src_factor": "one", "dst_factor": "zero", "operation": "add"},
 }
-# the revealage zeroing where an opaque sphere covered the sample
-_ZERO = {
-    "color": {"src_factor": "zero", "dst_factor": "zero", "operation": "add"},
-    "alpha": {"src_factor": "zero", "dst_factor": "zero", "operation": "add"},
-}
+# the revealage target of scover_cover is written by the raw 0 REPLACE (no
+# blend: the fragment's own vec4(0) zeroes it at the masked samples)
 COV_FMT = wgpu.TextureFormat.rgba8unorm  # the sphere coverage, 0..1 per sample
 GID_FMT = wgpu.TextureFormat.rgba16uint  # per-sample sphere winner ids
-# (r32uint cannot be multisampled; rgba16uint caps the scene at 65 534
-# sphere bodies, checked in _passes)
+# (r32uint cannot be multisampled; rgba16uint caps the winning body id at
+# 65 534, checked in set_sprites -- body ids, so a mixed scene's spheres
+# can sit past many polyhedron bodies)
 # (rgba, not r8: the shared _read_pixels readback path assumes 4 channels)
 
 
@@ -251,7 +249,7 @@ def _build_pipeline(device, fmt, kind):
         targets = [{"format": COV_FMT, "blend": _COVER},   # 0: float (a2c)
                    {"format": GID_FMT}]                     # 1: winner ids
         if kind == "scover_cover":
-            targets.append({"format": WBOIT_FMT, "blend": _ZERO})
+            targets.append({"format": WBOIT_FMT})  # rcov := 0 (the raw write)
         return device.create_render_pipeline(
             layout="auto",
             vertex={
@@ -419,7 +417,6 @@ class Raster:
         self._light_scale, self._sky = light_scale, sky
         self._vbuf = _buf(device, soup.tobytes(), wgpu.BufferUsage.VERTEX)
         self._ibuf = None
-        self._soup = soup
         self._fbuf = _buf(
             device,
             np.concatenate(
@@ -458,13 +455,20 @@ class Raster:
     def set_sprites(self, sprites: np.ndarray) -> None:
         """Swap the sphere sprites (same body ids; e.g. new colors or
         opacities): one buffer rewrite, no pipeline churn.  The buffer is
-        reordered opaque-first (stable), so the color pass draws the
+        reordered opaque-first (stable), so the cover/shade passes draw the
         opaque spheres and the ghost pass the rest, by first_instance.
         A second buffer holds the OPAQUE prefix REVERSED: the shade pass
         draws from it so its last writer at a sample is the cover pass's
         first -- the strict-less tie-break, restored."""
         self._sprites = sprites
         self._n_sprites = len(sprites)
+        # the winner-id target is u16: the LARGEST body id + 1 must fit (the
+        # ids are BODY indices, so a mixed scene's spheres can sit high)
+        if self._n_sprites and int(sprites["id"].max()) + 1 > 65535:
+            raise ValueError(
+                f"body id {int(sprites['id'].max())} exceeds the winner-id "
+                "target's 65 534 (rgba16uint)"
+            )
         # the depth bracket must cover the spheres too (their deepest
         # point sits r_max beyond the center): pad both ends
         self._r_pad = float(sprites["r"].max()) if len(sprites) else 0.0
@@ -491,9 +495,12 @@ class Raster:
             if self._sprites is not None and len(self._sprites)
             else None
         )
-        self._p = (
-            np.vstack([self._p_soup, sp]) if sp is not None and len(self._p_soup) else (sp if sp is not None else self._p_soup)
-        )
+        if sp is None:  # no sprites: the soup alone
+            self._p = self._p_soup
+        elif len(self._p_soup):  # an all-sphere soup has no vertices
+            self._p = np.vstack([self._p_soup, sp])
+        else:
+            self._p = sp
 
     def set_pixel(self, pixel) -> None:
         """Bind the ao_gpu.PixelScene that shades the spheres' pixels (its
@@ -594,7 +601,6 @@ class Raster:
                 f"set_soup needs the raster's own vertex count "
                 f"({self._n_verts}), got {len(soup)}"
             )
-        self._soup = soup
         self._rebind_p()
         self._apply_alphas(soup)
         if len(soup):  # an all-sphere soup has no vertices to rewrite
@@ -604,20 +610,20 @@ class Raster:
     def _apply_alphas(self, soup):
         """(Re)derive the TRIANGLE opacity routing from the soup's
         per-vertex alphas: the opaque/translucent split (a triangle takes
-        its alpha from any vertex -- they are per body) and, when any
-        translucent triangle exists, the stable opaque-first index buffer.
-        The SPHERES route in set_sprites (an instance buffer: the split is
+        its alpha from any vertex -- they are per body) and, when anything
+        is translucent, the stable opaque-first index buffer.  The SPHERES
+        route in set_sprites (an instance buffer: the split is
         first_instance, no indices needed)."""
         tri_alpha = (
             np.asarray(soup["a"], np.float64).reshape(-1, 3)[:, 0]
             if len(soup)
             else np.zeros(0)
         )
-        translucent = tri_alpha < 1.0 - OPAQUE_EPS
-        self._tri_trans = bool(translucent.any())
-        self._n_opaque = 3 * int((~translucent).sum())
-        if self._tri_trans:
-            self._build_ibuf(translucent)
+        self._translucent = tri_alpha < 1.0 - OPAQUE_EPS
+        self._tri_trans = bool(self._translucent.any())
+        self._n_opaque = 3 * int((~self._translucent).sum())
+        if self._tri_trans:  # (re)write: the translucent set may have moved
+            self._build_ibuf(self._translucent)
         self._route()
         self._ensure_ibuf()
 
@@ -631,19 +637,13 @@ class Raster:
             self.device.queue.write_buffer(self._ibuf, 0, idx.tobytes())
 
     def _ensure_ibuf(self):
-        """The WBOIT cover pass draws the opaque triangles by INDEX, so a
-        translucent SPHERE alone (no translucent triangle) still needs the
-        opaque-first index buffer -- an opaque-triangles-plus-ghost-spheres
-        scene selects the translucent path without _apply_alphas building
-        one."""
-        if self._ibuf is not None or not self._n_verts or not self._trans:
-            return
-        tri_alpha = (
-            np.asarray(self._soup["a"], np.float64).reshape(-1, 3)[:, 0]
-            if self._n_verts
-            else np.zeros(0)
-        )
-        self._build_ibuf(tri_alpha < 1.0 - OPAQUE_EPS)
+        """Build the opaque-first index buffer once anything is translucent:
+        the WBOIT cover pass draws the opaque triangles by INDEX, so a
+        translucent SPHERE alone (no translucent triangle) needs it too --
+        an opaque-triangles-plus-ghost-spheres scene selects the
+        translucent path without a translucent triangle to build it from."""
+        if self._ibuf is None and self._n_verts and self._trans:
+            self._build_ibuf(self._translucent)
 
     def _route(self):
         """Anything translucent (triangles or spheres) selects the WBOIT
@@ -668,13 +668,12 @@ class Raster:
                     ]
                     if kind in ("opaque", "cover"):
                         entries.append({"binding": 14, "resource": {"buffer": self._ebuf, "offset": 0, "size": self._ebuf.size}})
-                elif kind in ("scover", "scover_cover"):
-                    pass  # uniforms only: the cover pass runs no physics
-                elif self._pixel is not None:  # a ghost sphere: pair physics
+                elif kind == "strans":  # a ghost sphere: the pair physics
                     entries += [
                         {"binding": i, "resource": {"buffer": b, "offset": 0, "size": b.size}}
                         for i, b in self._pixel.pass_buffers()
                     ]
+                # else scover/scover_cover: uniforms only, no physics
                 bind = self.device.create_bind_group(layout=layout, entries=entries)
             self._pipes[key] = (pipe, bind)
         return self._pipes[key]
@@ -712,27 +711,20 @@ class Raster:
         edge_width,
     ):
         """Record the triangle passes and, when the scene has spheres, the
-        three sphere passes around the per-pixel AO/shadow dispatch: the
-        G-buffer pass (which sphere won each pixel, its coverage and
-        depth), the compute dispatch (the exact pair math at the pixel's
-        shading point) and the color pass (Tachyon shading blended by the
-        exact analytic coverage).  The triangles never resolve the color
-        target while spheres are present -- the sphere color pass blends
-        over them and resolves once."""
+        two sphere passes (cover then shade: which sphere won each sample,
+        then the pair physics and Tachyon color for the winners only).  The
+        triangles never resolve the color target while spheres are present
+        -- the shade pass blends over them and resolves once."""
         if not vfov > 0:
             raise ValueError(f"vfov (vertical half-extent) must be > 0, got {vfov!r}")
         if edges and self._E == 0:
             raise ValueError(
                 "edges need the template: construct the Raster with edges=<Facets>"
             )
-        u, cam = self._uniforms(view, vfov, width, height, light, clear, edges, edge_width)
+        u = self._uniforms(view, vfov, width, height, light, clear, edges, edge_width)
         self.device.queue.write_buffer(self._ubuf, 0, u.tobytes())
         att = self._targets(width, height, fmt)
         spheres = self._sprites is not None and self._n_sprites and self._pixel
-        if spheres and self._n_sprites + 1 > 65535:
-            raise ValueError(  # rgba16uint ids: the shade pass's ownership test
-                f"{self._n_sprites} sphere bodies exceed the id target's 65 534"
-            )
         if spheres:
             if "cov_sph" not in att:
                 ra = wgpu.TextureUsage.RENDER_ATTACHMENT
@@ -808,7 +800,7 @@ class Raster:
                 rp.end()
                 tri_ran = True
             self._sphere_passes(
-                enc, fmt, width, height, q_view, clear, cam,
+                enc, fmt, width, height, q_view, clear,
                 depth_load=tri_ran, color_load=tri_ran, resolve_q=True,
             )
             return
@@ -847,7 +839,7 @@ class Raster:
         rp.end()
         if spheres:
             self._sphere_passes(
-                enc, fmt, width, height, None, clear, cam,
+                enc, fmt, width, height, None, clear,
                 depth_load=True, color_load=True, resolve_q=False, cover=True,
             )
             rp = enc.begin_render_pass(  # resolve q after the sphere blend
@@ -939,7 +931,7 @@ class Raster:
             rp.end()
 
     def _sphere_passes(
-        self, enc, fmt, width, height, q_view, clear, cam,
+        self, enc, fmt, width, height, q_view, clear,
         depth_load, color_load, resolve_q, cover=False,
     ):
         """The spheres' two passes.  Pass 1 (cover): every fragment solves
@@ -1066,7 +1058,7 @@ class Raster:
         u[40:44] = [*view[0, :3], width / height]
         u[44:48] = [*view[1, :3], width]
         u[48:52] = [*(-view[2, :3]), height]
-        return u, (u[36:40], u[40:44], u[44:48], u[48:52])
+        return u
 
     def _targets(self, width, height, format):
         key = (width, height, format)
@@ -1082,7 +1074,7 @@ class Raster:
                 "depth": self.device.create_texture(
                     size=(width, height, 1),
                     format=wgpu.TextureFormat.depth24plus,
-                    usage=ra | wgpu.TextureUsage.TEXTURE_BINDING,
+                    usage=ra,  # attachment only: no shader ever binds it
                     sample_count=MSAA,
                 ),
             }

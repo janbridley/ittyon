@@ -357,8 +357,7 @@ struct SCoverOut {  // attachment 0 must be float/unorm: a2c needs it (Metal)
     @location(1) gid : vec4<u32>,        // body id + 1 (the clear value 0 = none)
     @builtin(frag_depth) depth : f32,
 };
-@fragment
-fn fs_scover(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> SCoverOut {
+fn scover_body(in : SpritePayload, frag : vec4<f32>) -> SCoverOut {
     let h = sphere_hit(in, frag, false);
     if (h.cov <= 0.0) { discard; }
     var out : SCoverOut;
@@ -366,6 +365,10 @@ fn fs_scover(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> SCoverO
     out.cover = vec4<f32>(1.0, 1.0, 1.0, h.cov);
     out.depth = (u.view_proj * vec4<f32>(h.p, 1.0)).z;
     return out;
+}
+@fragment
+fn fs_scover(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> SCoverOut {
+    return scover_body(in, frag);
 }
 // the same fragment when translucent geometry exists: also zero the
 // coverage revealage where this opaque sphere covered the sample
@@ -377,14 +380,8 @@ struct SCoverCoverOut {
 };
 @fragment
 fn fs_scover_cover(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> SCoverCoverOut {
-    let h = sphere_hit(in, frag, false);
-    if (h.cov <= 0.0) { discard; }
-    var out : SCoverCoverOut;
-    out.gid = vec4<u32>(in.id + 1u, 0u, 0u, 0u);
-    out.cover = vec4<f32>(1.0, 1.0, 1.0, h.cov);
-    out.zero = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    out.depth = (u.view_proj * vec4<f32>(h.p, 1.0)).z;
-    return out;
+    let b = scover_body(in, frag);
+    return SCoverCoverOut(b.cover, b.gid, vec4<f32>(0.0), b.depth);
 }
 // -- sphere pass 2 (the SHADE pass): a fragment shades (the exact AO and
 // shadow of THIS sphere at THIS pixel's hit point -- the same pair steps
