@@ -240,7 +240,10 @@ def test_viewer_set_scene_offscreen(rng, device):
     fac, fac2 = prism_template(5), cube_template()
     pos, quat, tid = random_scene(rng, 8, fac)
     pos2, quat2, tid2 = random_scene(rng, 5, fac2)  # another count/template
-    colors, colors2 = [(0.85, 0.45, 0.1), (0.15, 0.45, 0.85)], [(0.2, 0.7, 0.3)]
+    # random_scene's tindex spans {0, 1}: each scene needs BOTH type colors
+    # (build_soup indexes colors by tindex -- one entry per type)
+    colors = [(0.85, 0.45, 0.1), (0.15, 0.45, 0.85)]
+    colors2 = [(0.2, 0.7, 0.3), (0.8, 0.6, 0.2)]
     light0 = key_light_dir(OrbitCamera(1.0, 1.0, AZ0, EL0).view())
     soup = build_soup(pos, quat, tid, fac, colors)
     occ, S = compute(pos, quat, fac, light0, device=device)
