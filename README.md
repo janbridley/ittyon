@@ -392,7 +392,9 @@ The standard set (mounted by default, wired to the window's `scene` and `viewer`
 `particles.type_shapes` (the [GSD shape spec](https://gsd.readthedocs.io/en/stable/shapes.html)):
 `ConvexPolyhedron` at rounding radius 0 → `ittyon.extract_facets`, `Sphere` →
 `ittyon.sphere(diameter/2)`, and the spec's undefined shape `{}` → a unit-diameter sphere
-(the fallback the spec leaves to the viewer). Identical shape dicts share one template
+(the fallback the spec leaves to the viewer — a file with **no `type_shapes` chunk at all**
+takes exactly this path for *every* type: gsd materializes a single `{}` as its default,
+whatever the type count). Identical shape dicts share one template
 object (`268.gsd`'s two types are one prism), so the GPU uploads the geometry once; a
 shape ittyon cannot draw (rounded, 2D, ellipsoid, mesh, union) raises naming the type —
 a wrong template would silently render a wrong scene. The whole reader is headless and

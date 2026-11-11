@@ -181,10 +181,16 @@ def read_frame(path, frame: int = -1) -> GSDFrame:
             )
         shapes = list(f.particles.type_shapes or ())
         if len(shapes) < len(names):
-            raise ValueError(
-                f"{path.name} frame {i}: type_shapes covers {len(shapes)} of "
-                f"the {len(names)} types"
-            )
+            if len(shapes) == 1 and not shapes[0]:
+                # gsd materializes ONE {} for a missing type_shapes chunk,
+                # whatever the type count: "undefined", for every type (the
+                # spec's empty shape -- a sphere, as it lets a viewer choose)
+                shapes = shapes * len(names)
+            else:
+                raise ValueError(
+                    f"{path.name} frame {i}: type_shapes covers {len(shapes)} "
+                    f"of the {len(names)} types"
+                )
         templates, shared = [], {}
         for shape, name in zip(shapes, names):  # equal dicts share one object
             key = json.dumps(shape, sort_keys=True, default=str)

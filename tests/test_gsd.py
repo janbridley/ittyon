@@ -149,6 +149,33 @@ def test_read_frame_defaults_orientation_and_typeid(tmp_path):
     assert g.templates[0] == Sphere(0.5)  # no type_shapes at all
 
 
+def test_read_frame_multi_type_without_shapes(tmp_path):
+    """A multi-type file with NO type_shapes chunk: gsd materializes ONE
+    {} (its default, whatever the type count) -- every type takes the
+    spec's undefined shape, a unit-diameter sphere.  Writing [{}, {}]
+    explicitly lands the same way (gsd stores nothing: it matches the
+    default), and a genuinely short list of REAL shapes still raises."""
+    f = gh.Frame()
+    f.particles.N = 4
+    f.particles.position = [[0, 0, 0], [2, 0, 0], [0, 2, 0], [0, 0, 2]]
+    f.particles.types = ["A", "B"]
+    f.particles.typeid = [0, 1, 0, 1]
+    write_gsd(tmp_path / "two.gsd", [f])  # no type_shapes assigned
+    g = read_frame(tmp_path / "two.gsd")
+    assert g.n_types == 2 and len(g.templates) == 2  # one per type, not one
+    assert g.templates == [Sphere(0.5), Sphere(0.5)]
+    f.particles.type_shapes = [{}, {}]  # explicit empties: gsd stores none
+    write_gsd(tmp_path / "explicit.gsd", [f])
+    assert read_frame(tmp_path / "explicit.gsd").templates == g.templates
+    f.particles.type_shapes = [  # a real shape for A, nothing for B
+        {"type": "Sphere", "diameter": 2.0}, {}
+    ]
+    f.particles.types = ["A", "B", "C"]  # now short by one, and not empty
+    write_gsd(tmp_path / "short.gsd", [f])
+    with pytest.raises(ValueError, match="covers 2"):
+        read_frame(tmp_path / "short.gsd")
+
+
 def test_read_frame_frame_indexing(tmp_path):
     p = two_frame_file(tmp_path / "two.gsd")
     assert read_frame(p, 0).pos[0][0] == 0.0
