@@ -158,6 +158,16 @@ _COVER = {
     "color": {"src_factor": "one", "dst_factor": "zero", "operation": "add"},
     "alpha": {"src_factor": "one", "dst_factor": "zero", "operation": "add"},
 }
+# the cover pass's write into the COLOR target's alpha channel: rgb stays
+# (src factor zero), alpha becomes 1 at the samples the sphere's a2c mask
+# covers.  The channel is only ever 0 or 1 per sample (the clear value, the
+# opaque triangles' 1, this pass's 1), so replace IS the union -- and the
+# MSAA resolve then averages the exact per-sample opaque coverage instead
+# of a composition of two independently averaged coverages
+_UNION = {
+    "color": {"src_factor": "zero", "dst_factor": "one", "operation": "add"},
+    "alpha": {"src_factor": "one", "dst_factor": "zero", "operation": "add"},
+}
 # the revealage target of scover_cover is written by the raw 0 REPLACE (no
 # blend: the fragment's own vec4(0) zeroes it at the masked samples)
 COV_FMT = wgpu.TextureFormat.rgba8unorm  # the sphere coverage, 0..1 per sample
@@ -165,7 +175,6 @@ GID_FMT = wgpu.TextureFormat.rgba16uint  # per-sample sphere winner ids
 # (r32uint cannot be multisampled; rgba16uint caps the winning body id at
 # 65 534, checked in set_sprites -- body ids, so a mixed scene's spheres
 # can sit past many polyhedron bodies)
-# (rgba, not r8: the shared _read_pixels readback path assumes 4 channels)
 
 
 # (device, color format, kind) -> render pipeline.  A pipeline is immutable
@@ -196,10 +205,12 @@ def _build_pipeline(device, fmt, kind):
     composite: the fullscreen WBOIT composite (on-screen draws).
     scover: the spheres' pass 1: every fragment solves its exact hit and
             writes its per-sample depth, the coverage target (+ the
-            coverage revealage, scover_cover) and its body id -- no color,
-            no physics.  The id write rides the same depth test and
-            alpha-to-coverage mask the color write rides, so the target
-            holds the sphere that WON each MSAA sample.
+            coverage revealage, scover_cover), its body id and a 1 into
+            the color target's alpha (_UNION: the opaque layer's exact
+            per-sample coverage union) -- no shaded color, no physics.
+            The id write rides the same depth test and alpha-to-coverage
+            mask the color write rides, so the target holds the sphere
+            that WON each MSAA sample.
     sshade: the spheres' pass 2: the sprites redrawn in REVERSE instance
             order, depth-tested less-EQUAL without write, each fragment
             running the shared pair physics ONLY when its body owns a
@@ -250,6 +261,7 @@ def _build_pipeline(device, fmt, kind):
                    {"format": GID_FMT}]                     # 1: winner ids
         if kind == "scover_cover":
             targets.append({"format": WBOIT_FMT})  # rcov := 0 (the raw write)
+        targets.append({"format": fmt, "blend": _UNION})  # the union alpha
         return device.create_render_pipeline(
             layout="auto",
             vertex={
@@ -404,10 +416,11 @@ class Raster:
     ) -> None:
         """`edges` is the soup's Facets template: passing it uploads the
         template facets' edge-line table for the facet-outline ink
-        (`draw(edges=True, ...)`; None = outlines unavailable).  `sprites`
-        is build_sprites' array -- the scene's analytic spheres, drawn as
-        exact orthographic disks with per-pixel AO/shadows from `pixel`,
-        the matching ao_gpu.PixelScene (None = no spheres)."""
+        (`draw(edges=True, ...)`; None = `draw` refuses `edges=True`).
+        `sprites` is build_sprites' array -- the scene's analytic spheres,
+        drawn as exact orthographic disks with per-pixel AO/shadows from
+        `pixel`, the matching ao_gpu.PixelScene (sprites without it: the
+        draw refuses them; None + None = no spheres)."""
 
         self.device = device = device or get_device()
         self._p_soup = soup["p"] if len(soup) else np.zeros((0, 3))
@@ -432,7 +445,7 @@ class Raster:
             if edges is not None
             else np.full(4, -1e30, np.float32)
         )
-        self._E = int(edges.E) if edges is not None else 1
+        self._E = int(edges.E) if edges is not None else 0  # 0: no template
         self._ebuf = _buf(device, etab.tobytes(), wgpu.BufferUsage.STORAGE)
         # the analytic spheres (SPRITE_DTYPE; None/empty = none) and the
         # PixelScene whose shade pass computes their AO/shadows per pixel
@@ -731,22 +744,24 @@ class Raster:
             raise ValueError(
                 "edges need the template: construct the Raster with edges=<Facets>"
             )
+        if self._n_sprites and self._pixel is None:
+            raise ValueError(
+                "sprites need their PixelScene (pixel=): without it no sphere "
+                "would draw.  Pass ao_gpu.PixelScene built from the same scene "
+                "at the draw's light (see render_rgba)."
+            )
         u = self._uniforms(view, vfov, width, height, light, clear, edges, edge_width)
         self.device.queue.write_buffer(self._ubuf, 0, u.tobytes())
         att = self._targets(width, height, fmt)
-        spheres = self._sprites is not None and self._n_sprites and self._pixel
+        spheres = bool(self._n_sprites)
         if spheres:
             if "cov_sph" not in att:
                 ra = wgpu.TextureUsage.RENDER_ATTACHMENT
-                att["cov_sph"] = self.device.create_texture(  # per-sample cover
+                # attachment 0 of the cover pass: the a2c mask source, never
+                # read back (the color target's alpha carries the union)
+                att["cov_sph"] = self.device.create_texture(
                     size=(width, height, 1), format=COV_FMT, usage=ra,
                     sample_count=MSAA,
-                )
-                att["cov_sph_res"] = self.device.create_texture(
-                    size=(width, height, 1), format=COV_FMT,
-                    usage=ra
-                    | wgpu.TextureUsage.COPY_SRC
-                    | wgpu.TextureUsage.TEXTURE_BINDING,
                 )
                 # the per-sample WINNER IDS (cover pass writes, shade pass
                 # reads: body id + 1, 0 = no sphere)
@@ -811,7 +826,7 @@ class Raster:
                 tri_ran = True
             self._sphere_passes(
                 enc, fmt, width, height, q_view, clear,
-                depth_load=tri_ran, color_load=tri_ran, resolve_q=True,
+                load=tri_ran, resolve_q=True,
             )
             return
         # translucent geometry present: the cover pass (opaque triangles,
@@ -850,7 +865,7 @@ class Raster:
         if spheres:
             self._sphere_passes(
                 enc, fmt, width, height, None, clear,
-                depth_load=True, color_load=True, resolve_q=False, cover=True,
+                load=True, resolve_q=False, cover=True,
             )
             rp = enc.begin_render_pass(  # resolve q after the sphere blend
                 color_attachments=[
@@ -942,26 +957,31 @@ class Raster:
 
     def _sphere_passes(
         self, enc, fmt, width, height, q_view, clear,
-        depth_load, color_load, resolve_q, cover=False,
+        load, resolve_q, cover=False,
     ):
         """The spheres' two passes.  Pass 1 (cover): every fragment solves
         its exact orthographic hit once and writes its per-sample depth,
-        the coverage target (+ the coverage revealage, trans scenes) and
-        its body id into a multisampled u32 target -- no color, no
-        physics.  Pass 2 (shade): the sprites redrawn from the REVERSED
-        buffer, depth-tested less-equal without write; a fragment runs the
-        pair physics at its exact hit point only when its body owns a
-        sample of the pixel (the ids from pass 1), then blends its
+        the coverage target, a 1 into the color target's alpha (the exact
+        per-sample UNION with the triangles' coverage: both are plain 0/1,
+        so the masked replace ORs in), the coverage revealage (trans
+        scenes) and its body id into a multisampled u32 target -- no shaded
+        color, no physics.  Pass 2 (shade): the sprites redrawn from the
+        REVERSED buffer, depth-tested less-equal without write; a fragment
+        runs the pair physics at its exact hit point only when its body
+        owns a sample of the pixel (the ids from pass 1), then blends its
         Tachyon color by the E30 alpha-to-coverage mask -- an MSAA
-        triangle's exact semantics, unchanged (see raster.wgsl)."""
+        triangle's exact semantics, unchanged (see raster.wgsl).  LOAD: an
+        earlier pass already wrote the depth and color attachments (the
+        triangles', or the trans path's cover pass clearing them), so the
+        cover pass loads them where it must and the shade pass always loads
+        the union alpha the cover pass stored."""
         att = self._att[(width, height, fmt)]
         n_op = self._n_s_opaque // 6
         pipe, bind = self._pipe("scover_cover" if cover else "scover", fmt)
         cover_att = [
-            {  # the per-sample sphere coverage (resolves to cov_sph_res);
-               # attachment 0 must be float/unorm for alpha-to-coverage
+            {  # the per-sample sphere coverage: attachment 0 must be
+               # float/unorm for alpha-to-coverage; scratch, never read back
                 "view": att["cov_sph"].create_view(),
-                "resolve_target": att["cov_sph_res"].create_view(),
                 "clear_value": (0.0, 0.0, 0.0, 0.0),
                 "load_op": "clear",
                 "store_op": "discard",
@@ -981,12 +1001,21 @@ class Raster:
                     "store_op": "store",
                 }
             )
+        # the union alpha rides the color target the shade pass blends over
+        cover_att.append(
+            {
+                "view": att["msaa"].create_view(),
+                "clear_value": clear,
+                "load_op": "load" if load else "clear",
+                "store_op": "store",
+            }
+        )
         rp = enc.begin_render_pass(
             color_attachments=cover_att,
             depth_stencil_attachment={
                 "view": att["depth"].create_view(),
                 "depth_clear_value": 1.0,
-                "depth_load_op": "load" if depth_load else "clear",
+                "depth_load_op": "load" if load else "clear",
                 "depth_store_op": "store",  # the shade pass tests against it
             },
         )
@@ -998,8 +1027,8 @@ class Raster:
         pipe, bind = self._pipe("sshade", fmt)
         color = {
             "view": att["msaa"].create_view(),
-            "clear_value": clear,
-            "load_op": "load" if color_load else "clear",
+            # always loaded: the cover pass stored the union alpha here
+            "load_op": "load",
             # resolving here (the opaque path) or storing for the later
             # resolve pass (the translucent path) -- never discard the
             # tile the q resolve still needs
@@ -1114,7 +1143,12 @@ class Raster:
                 sample_count=sample_count,
             )
 
-        bundle["q_res"] = tex(wgpu.TextureFormat.rgba8unorm, 1, ex)
+        # q resolves the DRAW's format (a WebGPU resolve must match its
+        # msaa source): rgba8unorm offscreen, but bgra8unorm on a canvas
+        # surface.  fs_full's textureLoad decodes either, and render_rgba
+        # -- the only reader that takes the bytes -- always passes
+        # rgba8unorm, so nothing downstream sees a channel swap.
+        bundle["q_res"] = tex(format, 1, ex)
         for name in ("accum", "rtl", "rcov"):
             bundle[name + "_msaa"] = tex(WBOIT_FMT, MSAA, ra)
             bundle[name + "_res"] = tex(WBOIT_FMT, 1, ex)
@@ -1125,18 +1159,6 @@ class Raster:
         it reads (a resize drops both together)."""
         bundle = self._att[(width, height, fmt)]
         if "comp_bind" not in bundle:
-            if "cov_sph_res" not in bundle:  # no spheres: a zero coverage
-                bundle["cov_sph_res"] = self.device.create_texture(
-                    size=(1, 1, 1), format=COV_FMT,
-                    usage=wgpu.TextureUsage.TEXTURE_BINDING
-                    | wgpu.TextureUsage.COPY_DST,
-                )
-                self.device.queue.write_texture(
-                    {"texture": bundle["cov_sph_res"]},
-                    bytes(4),
-                    {"bytes_per_row": 4, "rows_per_image": 1},
-                    (1, 1, 1),
-                )
             pipe, _ = self._pipe("composite", fmt)
             bundle["comp_bind"] = self.device.create_bind_group(
                 layout=pipe.get_bind_group_layout(0),
@@ -1153,8 +1175,7 @@ class Raster:
                 + [
                     {"binding": i, "resource": bundle[n].create_view()}
                     for i, n in enumerate(
-                        ["q_res", "accum_res", "rtl_res", "rcov_res",
-                         "cov_sph_res"], 1
+                        ["q_res", "accum_res", "rtl_res", "rcov_res"], 1
                     )
                 ],
             )
@@ -1186,7 +1207,7 @@ def _read_pixels(device, texture, width, height, dtype):
     return img
 
 
-def _composite(q_img, accum, rtl, rcov, opaque_bg, q_cov=None):
+def _composite(q_img, accum, rtl, rcov, opaque_bg):
     """The WBOIT composite on the CPU, in float64:
 
         chat = accum.rgb / accum.a      alpha-weighted average layer color
@@ -1198,13 +1219,13 @@ def _composite(q_img, accum, rtl, rcov, opaque_bg, q_cov=None):
     test, so both the alpha and the opaque color's weight are exact per
     MSAA sample: compositing from one independently averaged revealage
     errs by up to 64/255 where an opaque MSAA edge overlaps translucent
-    geometry behind it.  Quantization is floor(255 c + 1/2), not tachyon's
+    geometry behind it.  q.alpha is the opaque layer's coverage straight
+    from the resolve -- the triangles' and the opaque spheres' per-sample
+    masks OR'd in the msaa target by the cover pass, not composed from two
+    independently averaged coverages -- so the q recovery divides by the
+    same exact union.  Quantization is floor(255 c + 1/2), not tachyon's
     trunc: these pixels have no trunc'd counterpart."""
-    a_tri = q_img[..., 3:4].astype(np.float64) / 255.0
-    if q_cov is None:
-        cov = a_tri
-    else:  # the opaque spheres' per-sample coverage rides on the triangles'
-        cov = q_cov[..., None] + (1.0 - q_cov[..., None]) * a_tri
+    cov = q_img[..., 3:4].astype(np.float64) / 255.0
     q = np.where(
         cov > 0.0,
         q_img[..., :3].astype(np.float64) / 255.0 / np.maximum(cov, 1.0 / 255.0),
@@ -1310,29 +1331,21 @@ def render_rgba(
             edge_width=edge_width,
         )
         img = _read_pixels(device, qtex, width, height, np.uint8)
-        if sprites is not None and len(sprites):
-            # the spheres' per-sample coverage: the opaque layer's total is
-            # cs + (1 - cs) * a_tri (the alpha channel holds a_tri; the
-            # spheres write only colors at their masked samples)
-            cov_tex = r._att[(width, height, fmt)]["cov_sph_res"]
-            cs = (
-                _read_pixels(device, cov_tex, width, height, np.uint8)
-                [..., 0].astype(np.float64)
-                / 255.0
-            )
-            a = cs[..., None] + (1.0 - cs[..., None]) * (
-                img[..., 3:4].astype(np.float64) / 255.0
-            )
-            img[..., 3] = np.clip(np.floor(a[..., 0] * 255.0 + 0.5), 0, 255).astype(
-                np.uint8
-            )
-        else:
-            a = img[..., 3:4].astype(np.float64) / 255.0
-        # resolved pixels are premultiplied by MSAA coverage (alpha = k/4);
-        # recover straight RGB exactly, as tachyon would have written it
+        # resolved pixels are premultiplied by MSAA coverage: alpha is k/4,
+        # the triangles' and any spheres' per-sample masks OR'd in the msaa
+        # target by the cover pass (the exact union, not a composition of
+        # two independently averaged coverages).  Recover straight RGB, as
+        # tachyon would have written it; the clip only guards resolve
+        # rounding at the quantization boundary (each covered sample's
+        # color is already <= 255, so the quotient never exceeds it).
+        a = img[..., 3:4].astype(np.float64) / 255.0
         img[..., :3] = np.where(
             a > 0,
-            np.rint(img[..., :3].astype(np.float64) / np.maximum(a, 1.0 / 255.0)),
+            np.clip(
+                np.rint(img[..., :3].astype(np.float64) / np.maximum(a, 1.0 / 255.0)),
+                0,
+                255,
+            ),
             0,
         ).astype(np.uint8)
         return img
@@ -1356,18 +1369,10 @@ def render_rgba(
     accum = _read_pixels(device, att["accum_res"], width, height, np.float16)
     rtl = _read_pixels(device, att["rtl_res"], width, height, np.float16)
     rcov = _read_pixels(device, att["rcov_res"], width, height, np.float16)
-    q_cov = None
-    if sprites is not None and len(sprites):
-        q_cov = (
-            _read_pixels(device, att["cov_sph_res"], width, height, np.uint8)
-            [..., 0].astype(np.float64)
-            / 255.0
-        )
     return _composite(
         q_img,
         accum.astype(np.float64),
         rtl.astype(np.float64),
         rcov.astype(np.float64),
         opaque_bg,
-        q_cov,
     )

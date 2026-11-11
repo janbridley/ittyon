@@ -148,9 +148,6 @@ fn fs_trans(in : VSOut, @builtin(front_facing) front : bool) -> TransOut {
 @group(0) @binding(2) var texAccum : texture_2d<f32>;
 @group(0) @binding(3) var texRtl : texture_2d<f32>;
 @group(0) @binding(4) var texRcov : texture_2d<f32>;
-// the per-sample sphere coverage (resolved): the opaque layer's effective
-// coverage is cov + (1 - cov) * q.a (a zero 1x1 texture when no spheres)
-@group(0) @binding(5) var texCov : texture_2d<f32>;
 @vertex
 fn vs_full(@builtin(vertex_index) vi : u32) -> @builtin(position) vec4<f32> {
     var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
@@ -163,8 +160,10 @@ fn fs_full(@builtin(position) frag : vec4<f32>) -> @location(0) vec4<f32> {
     let acc = textureLoad(texAccum, xy, 0);  // (sum w*alpha*c, sum w*alpha)
     let rtl = textureLoad(texRtl, xy, 0).x;  // translucent-only transmittance
     let rcov = textureLoad(texRcov, xy, 0).x;  // rtl * (1 - opaque coverage)
-    let cs = textureLoad(texCov, xy, 0).x;   // the opaque spheres' coverage
-    let cov = cs + (1.0 - cs) * q.a;         // the opaque layer's coverage
+    // q.a is the exact per-sample UNION of the opaque layer (the triangle
+    // alpha OR the sphere coverage the cover pass wrote, sample by sample --
+    // not a composition of two independently averaged coverages)
+    let cov = q.a;
     var qs = vec3<f32>(0.0);
     if (cov > 0.0) { qs = q.rgb / max(cov, 1.0 / 255.0); }  // straight opaque color
     var chat = vec3<f32>(0.0);
@@ -189,10 +188,13 @@ fn fs_full(@builtin(position) frag : vec4<f32>) -> @location(0) vec4<f32> {
 // runs only for the surface that won each MSAA sample:
 //   pass 1 (cover): every fragment solves its exact hit ONCE and writes
 //     its per-sample depth, the coverage target, the coverage revealage
-//     (trans scenes) and its BODY ID into a multisampled u32 target --
-//     no color, no physics.  The id write is depth-gated and
-//     alpha-to-coverage masked exactly like the color write it stands in
-//     for, so the target holds, per sample, the sphere that won it.
+//     (trans scenes), its BODY ID into a multisampled u32 target and a 1
+//     into the color target's alpha -- no shaded color, no physics.  The
+//     id write is depth-gated and alpha-to-coverage masked exactly like
+//     the color write it stands in for, so the target holds, per sample,
+//     the sphere that won it; the alpha write ORs the sphere's coverage
+//     into the triangles' (both plain 0/1 per sample), so the resolved
+//     alpha is the opaque layer's exact per-sample union.
 //   pass 2 (shade): the sprites are redrawn in REVERSE instance order,
 //     depth-tested less-EQUAL without write (each winner compares against
 //     the depth it stored in pass 1), and a fragment runs the exact pair
@@ -345,16 +347,26 @@ fn sphere_hit(in : SpritePayload, frag : vec4<f32>, exact_cov : bool) -> Hit {
     return Hit(p, n, cov);
 }
 // -- sphere pass 1 (the COVER pass): the exact hit, the per-sample depth,
-// the coverage target, the coverage revealage (trans scenes) and the body
-// id -- no color, no physics.  The id write rides the same depth test and
-// alpha-to-coverage mask the color write rides, so the target holds, per
-// MSAA sample, the sphere that WON that sample (0 = no sphere).
+// the coverage target, the coverage revealage (trans scenes), the body id
+// and a 1 into the COLOR target's alpha -- no shaded color, no physics.
+// The id and alpha-1 writes ride the same depth test and alpha-to-coverage
+// mask a color write would, so per MSAA sample the targets hold the sphere
+// that WON it (gid, 0 = none) and the exact UNION of the opaque layer's
+// coverage: the triangles wrote alpha 1 at their samples, this pass writes
+// 1 (replace; dst is only ever 0 or 1, so replace == OR) at the spheres',
+// and the MSAA resolve averages the per-sample truth.  Composing two
+// independently averaged coverages instead (cs + (1 - cs) * a_tri) errs by
+// up to one sample wherever a sphere rim covers the samples a triangle
+// edge misses.
 struct SCoverOut {  // attachment 0 must be float/unorm: a2c needs it (Metal)
     // cover.rgb = 1 per covered sample; cover.a = the E30 coverage, the
     // ALPHA-TO-COVERAGE mask source (the a2c alpha comes from attachment
     // 0's output, which in this pass is the coverage target, not a color)
     @location(0) cover : vec4<f32>,
     @location(1) gid : vec4<u32>,        // body id + 1 (the clear value 0 = none)
+    // alpha := 1 at the covered samples, rgb unused (src factor zero):
+    // the opaque layer's per-sample UNION, OR'd with the triangles' 1s
+    @location(2) uni : vec4<f32>,
     @builtin(frag_depth) depth : f32,
 };
 fn scover_body(in : SpritePayload, frag : vec4<f32>) -> SCoverOut {
@@ -363,6 +375,7 @@ fn scover_body(in : SpritePayload, frag : vec4<f32>) -> SCoverOut {
     var out : SCoverOut;
     out.gid = vec4<u32>(in.id + 1u, 0u, 0u, 0u);
     out.cover = vec4<f32>(1.0, 1.0, 1.0, h.cov);
+    out.uni = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     out.depth = (u.view_proj * vec4<f32>(h.p, 1.0)).z;
     return out;
 }
@@ -376,12 +389,13 @@ struct SCoverCoverOut {
     @location(0) cover : vec4<f32>,
     @location(1) gid : vec4<u32>,
     @location(2) zero : vec4<f32>,       // rcov := 0 where the sphere is opaque
+    @location(3) uni : vec4<f32>,        // alpha := 1: the union's sphere half
     @builtin(frag_depth) depth : f32,
 };
 @fragment
 fn fs_scover_cover(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> SCoverCoverOut {
     let b = scover_body(in, frag);
-    return SCoverCoverOut(b.cover, b.gid, vec4<f32>(0.0), b.depth);
+    return SCoverCoverOut(b.cover, b.gid, vec4<f32>(0.0), b.uni, b.depth);
 }
 // -- sphere pass 2 (the SHADE pass): a fragment shades (the exact AO and
 // shadow of THIS sphere at THIS pixel's hit point -- the same pair steps

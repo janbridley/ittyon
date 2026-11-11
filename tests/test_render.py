@@ -2,8 +2,9 @@
 math, soup wiring and the end-to-end pipeline."""
 
 import numpy as np
-import rowan
 import pytest
+import rowan
+import wgpu
 
 import ittyon
 from ittyon.geometry import Facets, SOUP_DTYPE
@@ -418,3 +419,41 @@ def test_end_to_end_with_analytic_ao(rng, device):
     d = flat[fg, :3].astype(int) - lit[fg, :3].astype(int)
     assert d.mean() > 2 and d.max() > 15  # AO darkens
     assert (S == 0).any() and (occ > 0.1).any()  # both terms active
+
+
+def test_sprites_need_their_pixel_scene(device):
+    """Sprites without their PixelScene would silently draw nothing (every
+    sphere pass gates on it): both entry points must refuse the draw."""
+    sph = ittyon.sphere(0.5)
+    pos, quat, tid = np.zeros((1, 3)), np.array([[1.0, 0, 0, 0]]), np.zeros(1, int)
+    sprites = ittyon.build_sprites(pos, tid, sph, [(1.0, 0.2, 0.1)])
+    empty = np.zeros(0, SOUP_DTYPE)
+    with pytest.raises(ValueError, match="PixelScene"):
+        ittyon.render_rgba(empty, np.zeros(0), np.zeros(0), 8, 8, VIEW, 1.0,
+                           LZ, sprites=sprites, device=device)
+    r = ittyon.Raster(empty, np.zeros(0), np.zeros(0), sprites=sprites,
+                      device=device)
+    view = device.create_texture(
+        size=(8, 8, 1), format=wgpu.TextureFormat.rgba8unorm,
+        usage=wgpu.TextureUsage.RENDER_ATTACHMENT,
+    ).create_view()
+    with pytest.raises(ValueError, match="PixelScene"):
+        r.draw(view, 8, 8, VIEW, 1.0, LZ)
+
+
+def test_edges_need_the_template(device):
+    """draw(edges=True) on a Raster built without the template must raise,
+    not stride the 4-float padding table out of bounds (_E == 0 marks the
+    missing template; edges=False renders fine)."""
+    fac = cube_template()
+    soup = ittyon.build_soup(np.zeros((1, 3)), np.array([[1.0, 0, 0, 0]]),
+                             np.zeros(1, int), fac, [(1.0, 0.2, 0.1)])
+    n = len(soup) // 3
+    r = ittyon.Raster(soup, np.zeros(n), np.ones(n), device=device)
+    view = device.create_texture(
+        size=(8, 8, 1), format=wgpu.TextureFormat.rgba8unorm,
+        usage=wgpu.TextureUsage.RENDER_ATTACHMENT,
+    ).create_view()
+    with pytest.raises(ValueError, match="edges need the template"):
+        r.draw(view, 8, 8, VIEW, 1.0, LZ, edges=True)
+    r.draw(view, 8, 8, VIEW, 1.0, LZ, edges=False)  # renders fine

@@ -170,9 +170,14 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
     physics (the expensive part) runs only for the surfaces that won each MSAA sample.
     Pass 1 (cover) solves each fragment's exact orthographic hit (E27/E28) ONCE and
     writes its per-sample depth, the E30 coverage (the alpha-to-coverage mask source),
-    the coverage revealage (trans scenes) and its BODY ID into a multisampled u32 target
-    -- no color, no physics; the id write rides the same depth test and mask the color
-    write would, so the target holds, per sample, the sphere that WON it. Pass 2 (shade)
+    the coverage revealage (trans scenes), its BODY ID into a multisampled u32 target
+    and a 1 into the color target's alpha channel -- no shaded color, no physics; the
+    id write rides the same depth test and mask the color
+    write would, so the target holds, per sample, the sphere that WON it, and the
+    alpha write ORs the sphere's coverage into the triangles' (both plain 0/1 per
+    sample), so the resolved alpha is the opaque layer's exact per-sample union --
+    never a composition of two independently averaged coverages, which errs by up to
+    64/255 wherever a sphere rim covers the MSAA samples a triangle edge misses. Pass 2 (shade)
     redraws the sprites in REVERSE instance order, depth-tested less-equal without write
     (the test value relaxed a few ulps: the two entry points compile the depth
     expression independently, and a 1-ulp difference would make a winner fail against

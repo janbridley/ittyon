@@ -254,6 +254,48 @@ def test_sphere_coverage_is_per_sample(device):
     assert area == pytest.approx(math.pi * radius_px**2, rel=0.02)
 
 
+def test_mixed_rim_union_coverage(device):
+    """The opaque layer's alpha at a sphere-rim / triangle-edge pixel is
+    the exact per-sample UNION (the cover pass ORs the sphere's coverage
+    into the color target's alpha), never a composition of two
+    independently averaged coverages: an all-white scene shows no dark
+    wrapped rim pixels and every partial alpha stays on the k/4 ladder."""
+    # a white box whose right silhouette edge is the CENTER of pixel column
+    # 50 (W = 101, vfov = 0.5), a white sphere in front, rim swept across it
+    box = ittyon.extract_facets(
+        np.array([[x, y, z] for x in (-0.5, 0.0) for y in (-0.5, 0.5)
+                  for z in (-1.0, 0.0)])
+    )
+    sph = ittyon.sphere(0.2)
+    view = ittyon.look_at(np.array([0.0, 0.0, 4.0]), [0, 0, 0], (0, 1, 0))
+    light = ittyon.key_light_dir(view)
+    quat = np.tile([1.0, 0, 0, 0], (2, 1))
+    tindex = np.array([0, 1])
+    white = [(1.0, 1.0, 1.0), (1.0, 1.0, 1.0)]
+    for dx in np.linspace(-0.006, 0.006, 7):
+        pos = np.array([[0.0, 0, -0.5], [0.2 + dx, 0.0, 0.1]])
+        soup = ittyon.build_soup(pos, quat, tindex, [box, sph], white)
+        sprites = ittyon.build_sprites(pos, tindex, [box, sph], white)
+        occ, S = ittyon.compute(pos, quat, [box, sph], light, tindex=tindex,
+                                device=device)
+        px = ittyon.PixelScene(pos, quat, [box, sph], tindex, None, light,
+                               device=device)
+        img = ittyon.render_rgba(
+            soup, occ, S, 101, 101, view, 0.5, light,
+            light_scale=ittyon.AO_LIGHT_SCALE, sky=ittyon.AO_SKY,
+            sprites=sprites, pixel=px, device=device,
+        )
+        # no wrapped rgb: every well-covered pixel of a white scene is bright
+        # (the old composite-by-independence wrote ~26 here and a uint8
+        # wrap in the straight-rgb recovery made it stick)
+        assert not ((img[..., 3] > 180) & (img[..., :3].min(-1) < 150)).any(), dx
+        # the alpha ladder: k/4 steps only -- 0.875 (223) and 0.627 (160)
+        # were the composition's tell and can no longer appear
+        partial = img[(img[..., 3] > 0) & (img[..., 3] < 255), 3]
+        assert set(partial.tolist()) <= {64, 128, 191}, dx
+    assert (img[..., 3] == 255).any()  # the union covers pixels fully
+
+
 def test_sphere_occludes_and_is_occluded_by_triangles(device):
     """Depth compositing across kinds: an opaque triangle hides a sphere
     behind it; a sphere hides a triangle behind it; both leave the
