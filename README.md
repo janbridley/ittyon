@@ -41,6 +41,11 @@ img = ittyon.render_rgba(  # (H, W, 4) uint8, straight alpha
 — a 95%-transparent ghost pile seen through the opaque one, ortho camera framed by
 `zoomToBox`'s rule) and writing a PNG.
 
+`docs/examples/gsd_read.py` is that same frame through the GUI's GSD reader (`gui.gsd`,
+see *Interactive view*): `--pick` chooses the trajectory with the NATIVE OS file dialog,
+`--frame` the frame, `--alpha 1=0.05` ghosts a type, and the colors come from the type
+palette — or `--view`/`--view --pick` to open it live.
+
 `docs/examples/fcc.py` is the analytic-sphere counterpart: a 7x7x7 conventional-cell FCC
 supercell (1 688 spheres on the even-sum lattice, nearest neighbors exactly a/sqrt(2)
 apart, so the spheres of radius a/(2 sqrt 2) TOUCH — the tight packing that makes every
@@ -358,6 +363,13 @@ win.sidebar.replace(win.sidebar.tiles[0], HelloTile())  # swap in place
 
 The standard set (mounted by default, wired to the window's `scene` and `viewer`):
 
+- **`GSDTile`** (from `gui.gsd`) — the **file-picker tile**, two text rows high: a read-only
+  field with the loaded file's name (full path and frame in its tooltip) beside an *Open…*
+  button that opens the **native OS file dialog**, and one status line with the body counts
+  or the read error. The chosen frame swaps into the **live window** (`MainWindow.load` → a
+  new `Raster` at any vertex count, the camera keeping its vantage and re-framing on the new
+  extent, the OpacityTile rebuilt for the new types — nothing closes); a read error stays on
+  the status line.
 - **`RenderTile`** — two text boxes for the resolution and a *Render PNG…* button that
   renders through `scene.render` at the **current camera** (`render_rgba`'s exact path,
   fresh shadows for the view's key light) and saves it where an OS save dialog says
@@ -372,6 +384,38 @@ The standard set (mounted by default, wired to the window's `scene` and `viewer`
   transmitting `1 − alpha` of the shadow light — matches the display again. The
   transient is the same deal as the window's frozen shadows while orbiting: exact at
   settle.
+
+### GSD trajectories (`gui.gsd`, `uv sync --group view`)
+
+`read_frame` maps one `gsd.hoomd` frame onto the arrays `gui.view` takes — `pos`, `quat`
+(w, x, y, z), `tindex` — plus **one template per type** from the frame's
+`particles.type_shapes` (the [GSD shape spec](https://gsd.readthedocs.io/en/stable/shapes.html)):
+`ConvexPolyhedron` at rounding radius 0 → `ittyon.extract_facets`, `Sphere` →
+`ittyon.sphere(diameter/2)`, and the spec's undefined shape `{}` → a unit-diameter sphere
+(the fallback the spec leaves to the viewer). Identical shape dicts share one template
+object (`268.gsd`'s two types are one prism), so the GPU uploads the geometry once; a
+shape ittyon cannot draw (rounded, 2D, ellipsoid, mesh, union) raises naming the type —
+a wrong template would silently render a wrong scene. The whole reader is headless and
+renderer-agnostic; `gsd` itself is imported lazily with a message that names the fix.
+
+```python
+from gui import pick_gsd, read_frame, scene_from, view_gsd, GSDFrame
+
+g = read_frame("268.gsd")                 # the last frame: pos/quat/tindex/templates
+g.summary()                               # "268.gsd: frame 1/1, 13824 bodies (A 7116, B 6708)"
+view_gsd()                                # OS file dialog -> read -> interactive window
+view_gsd("traj.gsd", frame=3, alphas=[1.0, 0.05])
+path = pick_gsd()                         # the dialog alone: a Path, or None on cancel
+scene_from(g, alphas=[1.0, 0.05])         # a gui.Scene, for MainWindow embedding
+```
+
+Colors default to a golden-angle palette (`type_colors`: type *i*'s color depends only
+on *i*, so types keep their colors across frames and reloads); `MainWindow.load` is the
+live swap behind the tile and works for any `Scene`, not only GSD ones.
+`docs/examples/gsd_read.py` is the reader's tour: `--pick` chooses the file with the OS
+dialog, `--view` opens the interactive window, and the default renders a PNG offscreen
+through `scene_from` + `Scene.render` (`--alpha 1=0.05` ghosts a type, `--frame 3`
+picks a frame, `--edges` inks facets).
 
 ## Validation (`.venv/bin/python -m pytest`)
 

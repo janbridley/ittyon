@@ -14,6 +14,15 @@ swappable tiles themselves -- subclass `Tile` to add your own panel.
 """
 
 from .camera import AZ0, EL0, WHEEL_RATE, OrbitCamera
+from .gsd import (
+    GSDFrame,
+    GSDTile,
+    pick_gsd,
+    read_frame,
+    scene_from,
+    type_colors,
+    view_gsd,
+)
 from .scene import Scene
 from .sidebar import Sidebar, TileFrame, Units
 from .tiles import OpacityTile, RenderTile, TextTile, Tile
@@ -25,6 +34,8 @@ __all__ = [
     "MODE",
     "SETTLE",
     "WHEEL_RATE",
+    "GSDFrame",
+    "GSDTile",
     "MainWindow",
     "OpacityTile",
     "OrbitCamera",
@@ -37,5 +48,10 @@ __all__ = [
     "Units",
     "Viewer",
     "ensure_app",
+    "pick_gsd",
+    "read_frame",
+    "scene_from",
+    "type_colors",
     "view",
+    "view_gsd",
 ]

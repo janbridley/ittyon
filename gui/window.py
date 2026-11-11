@@ -37,6 +37,29 @@ from .tiles import OpacityTile, RenderTile
 
 SETTLE = 0.15  # s without navigation before shadows are refreshed
 
+
+def _scene_extent(soup, sprites):
+    """(corners, center, diag) of the scene's bounding box: the soup
+    vertices plus the sprite centers grown by their radii (the box a scene
+    bounding box would carry).  `sprites` None/empty = no spheres."""
+    n_sprites = 0 if sprites is None else len(sprites)
+    pts = [soup["p"]] if len(soup) else []
+    if n_sprites:
+        pts.append(np.asarray(sprites["p"], np.float64))
+    allp = np.vstack(pts) if pts else np.zeros((1, 3))
+    pad = float(sprites["r"].max()) if n_sprites else 0.0
+    lo, hi = allp.min(0) - pad, allp.max(0) + pad
+    corners = np.array(
+        [
+            [x, y, z]
+            for x in (lo[0], hi[0])
+            for y in (lo[1], hi[1])
+            for z in (lo[2], hi[2])
+        ]
+    )
+    return corners, 0.5 * (lo + hi), float(np.linalg.norm(hi - lo))
+
+
 # The process-wide wx application.  wxPhoenix does NOT keep the Python
 # App object alive: dropping the last reference garbage-collects it (the
 # C++ wxTheApp with it), and the next wx.Timer or guarded call raises
@@ -101,30 +124,19 @@ class Viewer:
         # scenes, e.g. the FCC block in [0, 7]^3, frame centered): park the
         # image plane in front of the whole scene -- the soup vertices and
         # the sprite centers (grown by their radii) carry the extent
-        pts = [soup["p"]] if len(soup) else []
-        if n_sprites:
-            pts.append(np.asarray(sprites["p"], np.float64))
-        allp = np.vstack(pts) if pts else np.zeros((1, 3))
-        pad = float(sprites["r"].max()) if n_sprites else 0.0
-        lo, hi = allp.min(0) - pad, allp.max(0) + pad
-        corners = np.array(
-            [
-                [x, y, z]
-                for x in (lo[0], hi[0])
-                for y in (lo[1], hi[1])
-                for z in (lo[2], hi[2])
-            ]
-        )
+        corners, center, diag = _scene_extent(soup, sprites)
         self.cam = OrbitCamera(
             vfov=1.0,
-            dist=2.0 * float(np.linalg.norm(hi - lo)),
+            dist=2.0 * diag,
             az=az,
             el=el,
-            center=0.5 * (lo + hi),  # orbit and frame the SCENE, not the origin
+            center=center,  # orbit and frame the SCENE, not the origin
         )
         self._shadows = shadows
         self._pixels = pixels  # -> PixelScene at the light (sphere scenes)
         self._edges = (edges is not None, edge_width)
+        self._edge_tmpl = edges  # the ink's template (set_scene rebuilds)
+        self._light_scale, self._sky = light_scale, sky
         self.raster = Raster(
             soup, occ, S, light_scale=light_scale, sky=sky, edges=edges,
             device=device, sprites=sprites if n_sprites else None,
@@ -211,6 +223,55 @@ class Viewer:
             self.raster.set_shadows(S)
         if sprites is not None:
             self.raster.set_sprites(sprites)
+        self.canvas.request_draw()
+
+    def set_scene(
+        self,
+        soup,
+        occ,
+        S,
+        *,
+        shadows=None,
+        sprites=None,
+        pixels=None,
+        edges=None,
+        edge_width=None,
+    ):
+        """Swap the WHOLE scene: a new Raster at the new buffers -- any
+        vertex count, unlike `set_buffers`, which may only rewrite the
+        current one's contents.  The camera keeps its vantage (az/el) and
+        is re-framed on the new extent (center, distance, vfov), so pass
+        `occ`/`S` at the CURRENT light (the re-frame does not turn it);
+        `shadows`/`pixels` re-bind to the new scene, and one defensive
+        shadow refresh still runs at the next frame.  `edges` re-binds the
+        ink exactly like the constructor (a Facets turns it on for that
+        template, None turns it off); `edge_width` overrides the width.
+        The next frame draws the new scene."""
+        n_sprites = 0 if sprites is None else len(sprites)
+        if not len(soup) and not n_sprites:
+            raise ValueError("empty scene: no bodies to view")
+        self._shadows = shadows
+        self._pixels = pixels
+        self._edge_tmpl = edges
+        width = self._edges[1] if edge_width is None else edge_width
+        self._edges = (edges is not None, width)
+        corners, center, diag = _scene_extent(soup, sprites)
+        self.cam.center, self.cam.dist = center, 2.0 * diag
+        self.raster = Raster(
+            soup,
+            occ,
+            S,
+            light_scale=self._light_scale,
+            sky=self._sky,
+            edges=edges,
+            device=self.device,
+            sprites=sprites if n_sprites else None,
+            pixel=pixels(key_light_dir(self.cam.view())) if pixels else None,
+        )
+        cw, ch = self.canvas.get_logical_size()
+        self.cam.vfov = self._frame(corners, cw / ch if ch else 1.0)
+        self._stale = shadows is not None  # one defensive refresh next frame
+        self._dragging = False  # a drag across a swap would fight the camera
         self.canvas.request_draw()
 
     def _handle(self, ev):
@@ -329,8 +390,13 @@ class MainWindow(wx.Frame):
 
     def default_tiles(self):
         """The standard sidebar, wired to this window's scene and viewer:
-        the render controls on top, the per-type opacity sliders below."""
+        the GSD loader on top (OS open dialog -> `load` swaps the scene in
+        the live window), the render controls below, then the per-type
+        opacity sliders."""
+        from .gsd import GSDTile  # late: gsd imports this module
+
         return [
+            GSDTile(self._load_gsd, title="GSD"),
             RenderTile(
                 lambda w, h: self.scene.render(
                     self.viewer.cam.view(), self.viewer.cam.vfov, w, h
@@ -344,6 +410,54 @@ class MainWindow(wx.Frame):
                 title="Opacity",
             ),
         ]
+
+    # ------------------------------------------------------------ the loads
+    def load(self, scene, *, title=None):
+        """Swap `scene` into the LIVE window: the Viewer gets a new Raster
+        (any vertex count), the camera keeps its vantage and re-frames on
+        the new extent, and the standard OpacityTile is rebuilt for the new
+        types -- no window is closed, the canvas keeps its event surface.
+        `title` (optional) renames the frame, e.g. to the loaded file's
+        name.  The sidebar's tiles read this window's scene/viewer
+        dynamically, so every mounted tile follows the swap."""
+        light = self.viewer.light  # az/el survive the re-frame, so the
+        occ, S = scene.compute(light)  # buffers are computed at the light
+        sprites = scene.sprites()  # the set_scene call re-frames under
+        self.viewer.set_scene(
+            scene.soup(),
+            occ,
+            S,
+            shadows=scene.shadows,
+            pixels=scene.pixel,
+            sprites=sprites if len(sprites) else None,
+            edges=scene.edge_template,
+            edge_width=scene.edge_width,
+        )
+        self.scene = scene
+        if title is not None:
+            self.SetTitle(str(title))
+        for tile in self.sidebar.tiles:  # the per-type sliders: new types
+            if isinstance(tile, OpacityTile):
+                self.sidebar.replace(
+                    tile,
+                    OpacityTile(
+                        scene.alphas,
+                        on_change=self._set_alphas,
+                        colors=scene.colors,
+                        title=tile.title,
+                    ),
+                )
+                break
+
+    def _load_gsd(self, frame):
+        """The GSDTile's callback: a GSDFrame -> the Scene it describes
+        (the type palette, all opaque) swapped into the live window, the
+        file's name in the title bar."""
+        from .gsd import scene_from  # late: gsd imports this module
+
+        self.load(
+            scene_from(frame, device=self.scene.device), title=frame.path.name
+        )
 
     def _set_alphas(self, alphas, settled):
         """The OpacityTile's callback.  Transient ticks rewrite only the

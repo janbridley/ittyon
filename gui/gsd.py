@@ -1,0 +1,366 @@
+"""The GSD reader: pick a trajectory with the OS file dialog, read a frame.
+
+`read_frame(path, frame)` is the headless half: one `gsd.hoomd` frame ->
+the arrays `gui.view` takes (pos, quat, tindex) plus ONE TEMPLATE PER TYPE,
+built from the frame's `particles.type_shapes` (the GSD shape spec):
+`ConvexPolyhedron` -> `ittyon.extract_facets` (a flat rounding radius, or
+any shape ittyon cannot draw, raises with the type's name), `Sphere` ->
+`ittyon.sphere(diameter / 2)`, and the spec's undefined shape `{}` -> a
+unit-diameter sphere, the fallback the spec leaves to the viewer.
+Identical shape dicts share ONE template object, so `scene_templates`
+uploads the geometry once (268.gsd's two types are one prism).
+
+The interactive half: `pick_gsd` opens the native wx file dialog (open
+mode, `*.gsd`, must exist), `view_gsd` is the one-liner (pick -> read ->
+`gui.view`, the file name in the title bar), and `GSDTile` is the
+file-picker tile -- two text rows: the loaded file's name beside an
+Open... button, one status line -- wired by `MainWindow` to
+`MainWindow.load`, which swaps the scene without closing the window.
+
+Nothing here touches the renderer: like the rest of the gui, only the
+public ittyon API (extract_facets / sphere) and the gui's own Scene.
+"""
+
+import colorsys
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from ittyon import extract_facets, sphere
+
+from .scene import Scene
+from .tiles import Tile
+from .window import ensure_app, view
+
+# the fallback diameter for the spec's undefined shape {} and for a Sphere
+# that carries no diameter: HOOMD's own default sphere diameter is 1.0
+DEFAULT_DIAMETER = 1.0
+WILDCARD = "GSD trajectory (*.gsd)|*.gsd|All files (*.*)|*.*"
+# shapes ittyon cannot draw, with the reason for the message
+_UNDRAWABLE = {
+    "Ellipsoid": "ittyon draws analytic spheres, not ellipsoids",
+    "Polygon": "ittyon draws 3D convex bodies, not 2D polygons",
+    "Mesh": "ittyon draws congruent convex bodies, not free meshes",
+    "SphereUnion": "ittyon draws one sphere per body, not unions",
+}
+
+
+@dataclass(frozen=True)
+class GSDFrame:
+    """One frame of a GSD trajectory, ready for `gui.view` / `Scene`:
+    `pos` (N, 3), `quat` (N, 4) as read (w, x, y, z; identity when the
+    frame carries no orientations), `tindex` (N,) per-body type ids,
+    `templates` one entry per type (`type_names`) with equal shapes
+    sharing one object, and the frame's own `frame` index out of
+    `n_frames`.  `box` is the configuration box [Lx, Ly, Lz, xy, xz, yz]
+    (zeros when absent) -- informational; the renderer frames the bodies."""
+
+    path: Path
+    frame: int
+    n_frames: int
+    type_names: tuple
+    pos: np.ndarray
+    quat: np.ndarray
+    tindex: np.ndarray
+    templates: list
+    box: np.ndarray
+
+    @property
+    def n_types(self) -> int:
+        """Number of particle types (len(type_names))."""
+        return len(self.type_names)
+
+    def counts(self) -> str:
+        """The per-type body counts, one line ("A 7116, B 6708")."""
+        counts = np.bincount(self.tindex, minlength=self.n_types)
+        return ", ".join(
+            f"{name} {count}" for name, count in zip(self.type_names, counts) if count
+        )
+
+    def summary(self) -> str:
+        """The one-line status for the tile and the console: file, frame,
+        body count and the per-type breakdown."""
+        return (
+            f"{self.path.name}: frame {self.frame + 1}/{self.n_frames}, "
+            f"{len(self.pos)} bodies ({self.counts()})"
+        )
+
+
+def _hoomd():
+    """`gsd.hoomd`, with a message that names the fix when it is missing."""
+    try:
+        import gsd.hoomd
+    except ImportError as e:
+        raise ImportError(
+            "reading GSD needs the gsd package (uv add gsd / pip install gsd)"
+        ) from e
+    return gsd.hoomd
+
+
+def shape_template(shape, type_name) -> object:
+    """One GSD shape dict -> an ittyon template (Facets or Sphere).
+
+    `{}` (the spec's undefined shape) and `Sphere` -> `ittyon.sphere`
+    (`diameter / 2`, DEFAULT_DIAMETER when the dict carries none);
+    `ConvexPolyhedron` / `ConvexSpheropolyhedron` at rounding radius 0 ->
+    `ittyon.extract_facets(vertices)`.  Anything else -- a rounded body, a
+    2D polygon, an ellipsoid, a mesh, a union -- raises ValueError naming
+    the type and the reason: ittyon draws congruent convex polyhedra and
+    analytic spheres, and a wrong template would render a wrong scene
+    rather than fail."""
+    kind = shape.get("type")
+    if not kind:  # {} : the spec leaves the fallback to the viewer
+        return sphere(DEFAULT_DIAMETER / 2.0)
+    if kind == "Sphere":
+        return sphere(float(shape.get("diameter", DEFAULT_DIAMETER)) / 2.0)
+    if kind in ("ConvexPolyhedron", "ConvexSpheropolyhedron"):
+        if float(shape.get("rounding_radius") or 0.0) > 0.0:
+            raise ValueError(
+                f"type '{type_name}': ittyon draws flat facets only, not the "
+                f"{kind}'s rounding radius"
+            )
+        try:
+            verts = np.asarray(shape["vertices"], np.float64)
+        except KeyError:
+            raise ValueError(f"type '{type_name}': {kind} carries no vertices") from None
+        if verts.ndim != 2 or verts.shape[1] != 3 or len(verts) < 4:
+            raise ValueError(
+                f"type '{type_name}': {kind} needs >= 4 Nx3 vertices, "
+                f"got {verts.shape}"
+            )
+        return extract_facets(verts)
+    raise ValueError(
+        f"type '{type_name}': {_UNDRAWABLE.get(kind, f'shape {kind!r}')}"
+    )
+
+
+def read_frame(path, frame: int = -1) -> GSDFrame:
+    """Read one frame of the GSD trajectory at `path` (str or Path).
+
+    `frame` indexes like a list (default -1 = the last frame).  Raises
+    ValueError for a file that holds no frames or a frame with no
+    particles, IndexError for an out-of-range frame, and ValueError (from
+    `shape_template`) for a shape ittyon cannot draw.  Orientations and
+    type ids default to identity and 0 when the frame carries none."""
+    path = Path(path)
+    hoomd = _hoomd()
+    with hoomd.open(name=str(path), mode="r") as frames:
+        n = len(frames)
+        if not n:
+            raise ValueError(f"{path.name}: the file holds no frames")
+        i = n + int(frame) if frame < 0 else int(frame)
+        if not 0 <= i < n:
+            raise IndexError(
+                f"{path.name}: frame {frame} out of range, the file holds {n}"
+            )
+        f = frames[i]
+        N = int(f.particles.N)
+        if N <= 0:
+            raise ValueError(f"{path.name} frame {i}: no particles")
+        if f.particles.position is None:
+            raise ValueError(f"{path.name} frame {i}: no particle positions")
+        pos = np.asarray(f.particles.position, np.float64).reshape(N, 3)
+        quat = (
+            np.tile((1.0, 0.0, 0.0, 0.0), (N, 1))
+            if f.particles.orientation is None
+            else np.asarray(f.particles.orientation, np.float64).reshape(N, 4)
+        )
+        names = tuple(str(t) for t in f.particles.types or ())
+        if not names:
+            raise ValueError(f"{path.name} frame {i}: no particle types")
+        tindex = (
+            np.zeros(N, np.int64)
+            if f.particles.typeid is None
+            else np.asarray(f.particles.typeid, np.int64).reshape(N)
+        )
+        if tindex.min(initial=0) < 0 or tindex.max(initial=0) >= len(names):
+            raise ValueError(
+                f"{path.name} frame {i}: type ids outside 0..{len(names) - 1}"
+            )
+        shapes = list(f.particles.type_shapes or ())
+        if len(shapes) < len(names):
+            raise ValueError(
+                f"{path.name} frame {i}: type_shapes covers {len(shapes)} of "
+                f"the {len(names)} types"
+            )
+        templates, shared = [], {}
+        for shape, name in zip(shapes, names):  # equal dicts share one object
+            key = json.dumps(shape, sort_keys=True, default=str)
+            if key not in shared:
+                shared[key] = shape_template(shape, name)
+            templates.append(shared[key])
+        box = (
+            np.zeros(6, np.float64)
+            if f.configuration.box is None
+            else np.asarray(f.configuration.box, np.float64).reshape(6)
+        )
+        return GSDFrame(
+            path, i, n, names, pos, quat, tindex, templates, box
+        )
+
+
+def type_colors(n, *, saturation=0.55, value=0.9) -> list:
+    """`n` per-type RGB triples: the golden-angle hue sweep at fixed
+    saturation and value.  Type i's color depends only on i, so a file's
+    types keep their colors across frames, files and reloads."""
+    return [
+        colorsys.hsv_to_rgb((0.08 + i * 0.6180339887498949) % 1.0, saturation, value)
+        for i in range(int(n))
+    ]
+
+
+def pick_gsd(parent=None, *, default_dir=None, message="Open GSD trajectory"):
+    """The native OS file-open dialog for a GSD file: the chosen Path, or
+    None when cancelled.  `parent` (any wx window) centers the dialog on
+    your window; a wx application is created when none exists yet."""
+    import wx  # the gui's own backend toolkit (uv sync --group view)
+
+    ensure_app()
+    dlg = wx.FileDialog(
+        parent,
+        message,
+        defaultDir=str(default_dir or Path.cwd()),
+        wildcard=WILDCARD,
+        style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+    )
+    try:
+        if dlg.ShowModal() != wx.ID_OK:
+            return None
+        return Path(dlg.GetPath())
+    finally:
+        dlg.Destroy()
+
+
+def scene_from(
+    frame: GSDFrame,
+    *,
+    colors=None,
+    alphas=None,
+    d_cut_diam=None,
+    edges=False,
+    edge_width=0.05,
+    device=None,
+) -> Scene:
+    """A `gui.Scene` over the `GSDFrame`: `colors` defaults to the type
+    palette (`type_colors`), `alphas` to all opaque; the rest are Scene's
+    own keyword arguments (`d_cut_diam` None = the ittyon default)."""
+    n = frame.n_types
+    colors = type_colors(n) if colors is None else colors
+    if len(colors) != n:
+        raise ValueError(f"colors needs one entry per type ({n}), got {len(colors)}")
+    kwargs = {} if d_cut_diam is None else {"d_cut_diam": d_cut_diam}
+    return Scene(
+        frame.pos,
+        frame.quat,
+        frame.tindex,
+        frame.templates,
+        colors,
+        alphas,
+        edges=bool(edges),
+        edge_width=edge_width,
+        device=device,
+        **kwargs,
+    )
+
+
+def view_gsd(path=None, frame: int = -1, *, colors=None, alphas=None, **kwargs):
+    """Pick a GSD file and open it in the interactive window.
+
+    `path` None (the default) opens the native OS file dialog first
+    (`pick_gsd`); a cancelled dialog returns None and opens nothing.
+    Otherwise: read the trajectory's `frame` (default: the last) and hand
+    the scene to `gui.view`, the file name in the title bar.  `colors` /
+    `alphas` override the per-type defaults; every other keyword goes to
+    `gui.view` (edges, tiles, az, el, ...).  Returns the `GSDFrame` shown."""
+    if path is None and (path := pick_gsd()) is None:
+        return None
+    g = read_frame(path, frame)
+    colors = type_colors(g.n_types) if colors is None else colors
+    view(
+        g.pos,
+        g.quat,
+        g.tindex,
+        g.templates,
+        colors,
+        alphas=alphas,
+        title=g.path.name,
+        **kwargs,
+    )
+    return g
+
+
+class GSDTile(Tile):
+    """The file-picker tile, two text rows high: the picker row -- a
+    read-only field with the loaded file's name (the full path and frame
+    in its tooltip) beside an *Open...* button that opens the OS file
+    dialog -- and one clipped status line with the body counts
+    (`GSDFrame.counts`) or the read error.  A read error stays on that
+    line: a bad file never closes the window (`MainWindow` wires
+    `on_load` to `MainWindow.load`, which swaps the scene into the live
+    window).  `frame` is the frame a newly opened file loads (default -1,
+    the last; a multi-frame file says so in the tooltip -- `view_gsd
+    (frame=k)` or a custom tile steps them).
+    """
+
+    rows = 2  # the picker row + the status line (gui.sidebar.Tile.rows)
+
+    def __init__(self, on_load, *, frame: int = -1, title="GSD"):
+        super().__init__(title)
+        self._on_load = on_load
+        self._frame = int(frame)  # the frame a NEWLY opened file loads
+        self._path = None  # the loaded file (Path)
+        self._last_dir = None  # where the last Open started
+
+    def build(self, parent):
+        import wx
+
+        u = self.sidebar.units
+        box = wx.Panel(parent)
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        self._field = wx.TextCtrl(box, value="no file loaded",
+                                  style=wx.TE_READONLY)
+        self._field.SetMinSize((1, -1))  # shrink with the column (never push it)
+        row.Add(self._field, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, u.cw(0.5))
+        self._button = wx.Button(box, label="Open...")
+        self._button.Bind(wx.EVT_BUTTON, lambda _e: self.open_dialog())
+        row.Add(self._button, 0, wx.ALIGN_CENTER_VERTICAL)
+        s = wx.BoxSizer(wx.VERTICAL)
+        s.Add(row, 0, wx.EXPAND)
+        self._note = wx.StaticText(box, label="")
+        self._note.SetMinSize((1, -1))  # one clipped line, never wider
+        s.Add(self._note, 0, wx.EXPAND | wx.TOP, u.rh(0.2))
+        box.SetSizer(s)
+        self.window = box
+        return box
+
+    def close(self):
+        self._note = self._button = self._field = None
+
+    # ------------------------------------------------------------------ act
+    def open_dialog(self):
+        """The Open button: the OS dialog, then `_load` on the choice."""
+        path = pick_gsd(self.window, default_dir=self._last_dir)
+        if path is None:
+            return
+        self._last_dir = str(path.parent)
+        self._load(path)
+
+    def _load(self, path, frame=None):
+        """Read `path` (at `frame`; None = the constructor's default, the
+        last frame) and announce the GSDFrame; every failure lands on the
+        status line."""
+        try:
+            g = read_frame(path, self._frame if frame is None else frame)
+        except Exception as e:  # a bad file is content, not a crash
+            self._field.ChangeValue(f"cannot read {Path(path).name}")
+            self._field.SetToolTip("")
+            self._note.SetLabel(str(e)[:120])
+            return
+        self._path, self._frame = g.path, g.frame
+        self._field.ChangeValue(g.path.name)
+        self._field.SetToolTip(f"{g.path} -- frame {g.frame + 1}/{g.n_frames}")
+        self._note.SetLabel(f"{len(g.pos)} bodies: {g.counts()}")
+        if self._on_load is not None:
+            self._on_load(g)
