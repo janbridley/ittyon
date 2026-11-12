@@ -19,6 +19,7 @@ from ittyon import (
     AO_CUTOFF_DIAM,
     AO_LIGHT_SCALE,
     AO_SKY,
+    CAPSULE_DTYPE,
     Facets,
     PixelScene,
     build_soup,
@@ -48,15 +49,18 @@ class Scene:
         d_cut_diam=AO_CUTOFF_DIAM,
         edges=False,
         edge_width=0.05,
+        capsules=None,
         device=None,
     ):
         """Same scene arguments as `ittyon.build_soup` (`facets` one
         template or one per type; `alphas` per type like `colors`;
         None = all opaque), plus the AO cutoff in template diameters, the
-        facet-ink toggle/width and a wgpu device to reuse (None = the
-        process-wide one, on first use).  Sphere templates render and
-        shade analytically: the Scene carries their sprites and the
-        per-pixel PixelScene alongside the triangle soup."""
+        facet-ink toggle/width, the scene's CAPSULES (build_capsules' array
+        -- bonds or the cell outline, drawn analytically with no physics;
+        None = none) and a wgpu device to reuse (None = the process-wide
+        one, on first use).  Sphere templates render and shade analytically:
+        the Scene carries their sprites and the per-pixel PixelScene
+        alongside the triangle soup."""
         self.pos = np.asarray(pos, np.float64)
         self.quat = np.asarray(quat, np.float64)
         self.tindex = np.asarray(tindex, np.int64)
@@ -65,6 +69,9 @@ class Scene:
         self.device = device
         self._d_cut, self._ink = float(d_cut_diam), bool(edges)
         self.edge_width = float(edge_width)
+        # the analytic capsules: pure overlay geometry (bonds, the cell
+        # outline), never a physics buffer -- nothing to refresh per light
+        self.capsules = np.zeros(0, CAPSULE_DTYPE) if capsules is None else capsules
         # the scene's template tables: the unique templates and each
         # type's.  A mixed scene's bodies contribute DIFFERENT corner
         # counts to the soup (a sphere none, a polyhedron 3 per its own
@@ -217,7 +224,9 @@ class Scene:
         Shadows are dispatched fresh for `view`'s camera-locked key light
         (the exact values the settled window shows), and occ comes from
         the cache (computed with the buffers, or on demand here).  A fresh
-        Raster runs the draw: no pipeline sharing with the live window."""
+        Raster runs the draw: no pipeline sharing with the live window.
+        The scene's capsules ride along as the analytic overlay they are
+        (no physics, no dispatch)."""
         light = key_light_dir(view)
         occ = self.occ if self.occ is not None else self.compute(light)[0]
         sprites = self.sprites()
@@ -237,5 +246,6 @@ class Scene:
             edge_width=self.edge_width,
             device=self.device,
             sprites=sprites if len(sprites) else None,
+            capsules=self.capsules if len(self.capsules) else None,
             pixel=self.pixel(light) if len(sprites) else None,
         )

@@ -4,8 +4,11 @@ README.md and SPHERES.md)."""
 
 from .ao_gpu import PixelScene, compute, shadows
 from .geometry import (
+    CAPSULE_DTYPE,
     Facets,
     Sphere,
+    box_capsules,
+    build_capsules,
     build_soup,
     build_sprites,
     extract_facets,

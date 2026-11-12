@@ -28,7 +28,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ittyon import extract_facets, sphere
+from ittyon import CAPSULE_DTYPE, box_capsules, extract_facets, sphere
 
 from .scene import Scene
 from .tiles import Tile
@@ -55,7 +55,9 @@ class GSDFrame:
     `templates` one entry per type (`type_names`) with equal shapes
     sharing one object, and the frame's own `frame` index out of
     `n_frames`.  `box` is the configuration box [Lx, Ly, Lz, xy, xz, yz]
-    (zeros when absent) -- informational; the renderer frames the bodies."""
+    (zeros when absent) -- the CELL the reader draws as a capsule outline
+    by default (`scene_from(box=True)`): decoration around the bodies the
+    renderer still frames."""
 
     path: Path
     frame: int
@@ -247,16 +249,25 @@ def scene_from(
     d_cut_diam=None,
     edges=False,
     edge_width=0.05,
+    box=True,
     device=None,
 ) -> Scene:
     """A `gui.Scene` over the `GSDFrame`: `colors` defaults to the type
     palette (`type_colors`), `alphas` to all opaque; the rest are Scene's
-    own keyword arguments (`d_cut_diam` None = the ittyon default)."""
+    own keyword arguments (`d_cut_diam` None = the ittyon default).  `box`
+    draws the frame's cell as a capsule outline (the default radius is
+    geometry.BOX_RADIUS_FRAC of the space diagonal) -- skipped for a flat
+    or absent box (a 2D frame carries Lz = 0)."""
     n = frame.n_types
     colors = type_colors(n) if colors is None else colors
     if len(colors) != n:
         raise ValueError(f"colors needs one entry per type ({n}), got {len(colors)}")
     kwargs = {} if d_cut_diam is None else {"d_cut_diam": d_cut_diam}
+    capsules = (
+        box_capsules(frame.box)
+        if box and (frame.box[:3] > 0.0).all()
+        else np.zeros(0, CAPSULE_DTYPE)
+    )
     return Scene(
         frame.pos,
         frame.quat,
@@ -266,24 +277,29 @@ def scene_from(
         alphas,
         edges=bool(edges),
         edge_width=edge_width,
+        capsules=capsules,
         device=device,
         **kwargs,
     )
 
 
-def view_gsd(path=None, frame: int = -1, *, colors=None, alphas=None, **kwargs):
+def view_gsd(path=None, frame: int = -1, *, colors=None, alphas=None,
+             box=True, **kwargs):
     """Pick a GSD file and open it in the interactive window.
 
     `path` None (the default) opens the native OS file dialog first
     (`pick_gsd`); a cancelled dialog returns None and opens nothing.
     Otherwise: read the trajectory's `frame` (default: the last) and hand
     the scene to `gui.view`, the file name in the title bar.  `colors` /
-    `alphas` override the per-type defaults; every other keyword goes to
-    `gui.view` (edges, tiles, az, el, ...).  Returns the `GSDFrame` shown."""
+    `alphas` override the per-type defaults; `box` draws the frame's cell
+    as a capsule outline (the default radius; skipped for a flat or absent
+    box); every other keyword goes to `gui.view` (edges, tiles, az, el,
+    ...).  Returns the `GSDFrame` shown."""
     if path is None and (path := pick_gsd()) is None:
         return None
     g = read_frame(path, frame)
     colors = type_colors(g.n_types) if colors is None else colors
+    capsules = box_capsules(g.box) if box and (g.box[:3] > 0.0).all() else None
     view(
         g.pos,
         g.quat,
@@ -291,6 +307,7 @@ def view_gsd(path=None, frame: int = -1, *, colors=None, alphas=None, **kwargs):
         g.templates,
         colors,
         alphas=alphas,
+        capsules=capsules,
         title=g.path.name,
         **kwargs,
     )

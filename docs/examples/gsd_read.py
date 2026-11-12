@@ -25,7 +25,8 @@ This example is the reader's whole surface:
 Colors come from the type palette (gui.gsd.type_colors: type i's color
 depends only on i); `--alpha T=A` ghosts one type (the one-alpha
 principle: display and physics share the alpha), `--edges W` inks the
-facet boundaries.
+facet boundaries, and the frame's own cell draws as a black capsule
+outline (0.15% of the space diagonal, `scene_from(box=False)` to omit).
 
 Usage (wx and gsd live in the `view` dependency group):
     uv sync --group view
@@ -158,7 +159,6 @@ def main(argv=None):
     g = read_frame(path, args.frame)
     print(g.summary())
     alphas = parse_alphas(args.alpha, g.n_types, p)
-
     if args.view:  # the interactive window: drag to orbit, scroll to zoom
         view_gsd(
             path,

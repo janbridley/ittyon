@@ -33,6 +33,7 @@ Usage:
     python ... --alpha-b 0.2                             # ghost opacity
     python ... --edges                                   # facet ink, default width
     python ... --edges 0.22                              # ~4 px: bold
+    python ... --box-radius 0.2                          # a bolder outline
     python ... --view                                    # interactive window
     python ... --view --no-sidebar                       # ... without the sidebar
 
@@ -78,8 +79,10 @@ def hex_rgb(code):
 
 
 def load_frame(path, rng, subset=None):
-    """(pos, quat, typeid, facets) of the last frame; falls back to a small
-    jittered lattice of the same prism when gsd or the file is missing."""
+    """(pos, quat, typeid, facets, box) of the last frame; `box` is the
+    frame's `configuration.box` as [Lx, Ly, Lz, xy, xz, yz] (None when the
+    frame carries none).  Falls back to a small jittered lattice of the
+    same prism (box None) when gsd or the file is missing."""
     try:
         import gsd.hoomd
 
@@ -96,6 +99,11 @@ def load_frame(path, rng, subset=None):
             )
             if not same:  # ittyon shades ONE template per scene
                 raise ValueError("the frame mixes several body shapes")
+            box = (
+                None
+                if frame.configuration.box is None
+                else np.asarray(frame.configuration.box, np.float64).reshape(6)
+            )
     except (
         ImportError,
         KeyError,
@@ -109,11 +117,12 @@ def load_frame(path, rng, subset=None):
     if subset and subset < len(pos):
         pick = rng.choice(len(pos), subset, replace=False)
         pos, quat, tindex = pos[pick], quat[pick], tindex[pick]
-    return pos, quat, tindex, ittyon.extract_facets(verts)
+    return pos, quat, tindex, ittyon.extract_facets(verts), box
 
 
 def synthetic_scene(rng, n=256):
-    """A small jittered lattice of unit-volume pentagonal prisms."""
+    """A small jittered lattice of unit-volume pentagonal prisms (no box:
+    the outline falls back to the scene's own extent)."""
     a = np.pi / 2 + np.arange(5) * (2 * np.pi / 5)
     r, h = 0.709907, 0.417273
     ring = r * np.stack([np.cos(a), np.sin(a)], 1)
@@ -122,7 +131,14 @@ def synthetic_scene(rng, n=256):
     grid = np.stack(np.meshgrid(*[np.arange(side)] * 3, indexing="ij"), -1)
     pos = (grid.reshape(-1, 3)[:n] + rng.uniform(0, 0.15, (n, 3))) * 2.2
     quat = rng.normal(size=(n, 4))
-    return pos, quat, np.arange(n) % 2, ittyon.extract_facets(verts)
+    return pos, quat, np.arange(n) % 2, ittyon.extract_facets(verts), None
+
+
+def outline_capsules(box):
+    """The 12 cell edges of the frame's GSD box as black capsules (None or
+    a flat box -- the synthetic fallback -- draws no outline)."""
+    box = None if box is None else np.asarray(box, np.float64)
+    return ittyon.box_capsules(box) if box is not None and (box[:3] > 0).all() else None
 
 
 def camera(pos, radius, width, height):
@@ -207,10 +223,10 @@ def main(argv=None):
 
     scene = load_frame(args.data, rng, args.subset or None)
     if scene is None:
-        pos, quat, tindex, facets = synthetic_scene(rng)
+        pos, quat, tindex, facets, box = synthetic_scene(rng)
         src = "synthetic lattice"
     else:
-        pos, quat, tindex, facets = scene
+        pos, quat, tindex, facets, box = scene
         src = f"{args.data.name}, last frame"
     print(
         f"{len(pos)} bodies ({src}); {facets.T} triangles each "
@@ -221,6 +237,7 @@ def main(argv=None):
             for i in sorted(set(tindex.tolist()))
         )
     )
+    capsules = outline_capsules(box)  # the frame's cell, when it has one
 
     # colors and opacities indexed by typeid (gray fallback for unexpected
     # type ids): type 1 renders at --alpha-b, everything else opaque
@@ -250,6 +267,7 @@ def main(argv=None):
             alphas=alphas,
             edges=ink,
             edge_width=args.edges or 0.11,
+            capsules=capsules,
             title=str(args.data.name),
             tiles=False if args.no_sidebar else None,
         )
@@ -281,6 +299,7 @@ def main(argv=None):
         opaque_bg=args.opaque,
         edges=facets if ink else None,
         edge_width=args.edges or 0.11,
+        capsules=capsules,
     )
     ittyon.write_png(args.out, img)
     covered = (img[..., 3] > 0).mean()

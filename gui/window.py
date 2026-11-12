@@ -38,16 +38,25 @@ from .tiles import OpacityTile, RenderTile
 SETTLE = 0.15  # s without navigation before shadows are refreshed
 
 
-def _scene_extent(soup, sprites):
+def _scene_extent(soup, sprites, capsules=None):
     """(corners, center, diag) of the scene's bounding box: the soup
-    vertices plus the sprite centers grown by their radii (the box a scene
-    bounding box would carry).  `sprites` None/empty = no spheres."""
+    vertices plus the sprite centers grown by their radii, plus BOTH
+    endpoints of every capsule grown by the largest capsule radius (the
+    frame includes the cell outline) -- the box a scene bounding box would
+    carry.  `sprites`/`capsules` None/empty = none of that kind."""
     n_sprites = 0 if sprites is None else len(sprites)
+    n_capsules = 0 if capsules is None else len(capsules)
     pts = [soup["p"]] if len(soup) else []
     if n_sprites:
         pts.append(np.asarray(sprites["p"], np.float64))
+    if n_capsules:
+        pts.append(np.vstack([np.asarray(capsules["p0"], np.float64),
+                              np.asarray(capsules["p1"], np.float64)]))
     allp = np.vstack(pts) if pts else np.zeros((1, 3))
-    pad = float(sprites["r"].max()) if n_sprites else 0.0
+    pad = max(
+        float(sprites["r"].max()) if n_sprites else 0.0,
+        float(capsules["r"].max()) if n_capsules else 0.0,
+    )
     lo, hi = allp.min(0) - pad, allp.max(0) + pad
     corners = np.array(
         [
@@ -93,7 +102,9 @@ MODE = "live"
 class Viewer:
     """An interactive window over one scene: left-drag orbits the scene's
     bounding-box center, the wheel zooms, and every frame rasterizes
-    through the same Raster path as render_rgba."""
+    through the same Raster path as render_rgba.  Capsules (bonds, the
+    cell outline) ride along as analytic overlays -- exact spherocylinders,
+    no physics, no dispatch."""
 
     def __init__(
         self,
@@ -103,6 +114,7 @@ class Viewer:
         *,
         shadows=None,
         sprites=None,
+        capsules=None,
         pixels=None,
         canvas=None,
         title="ittyon",
@@ -122,9 +134,10 @@ class Viewer:
             raise ValueError("empty scene: no bodies to view")
         # the camera orbits the SCENE's bounding-box center (off-center
         # scenes, e.g. the FCC block in [0, 7]^3, frame centered): park the
-        # image plane in front of the whole scene -- the soup vertices and
-        # the sprite centers (grown by their radii) carry the extent
-        corners, center, diag = _scene_extent(soup, sprites)
+        # image plane in front of the whole scene -- the soup vertices, the
+        # sprite centers (grown by their radii) and the capsules' endpoints
+        # (grown by their radius) carry the extent
+        corners, center, diag = _scene_extent(soup, sprites, capsules)
         self.cam = OrbitCamera(
             vfov=1.0,
             dist=2.0 * diag,
@@ -140,6 +153,7 @@ class Viewer:
         self.raster = Raster(
             soup, occ, S, light_scale=light_scale, sky=sky, edges=edges,
             device=device, sprites=sprites if n_sprites else None,
+            capsules=capsules,
             pixel=pixels(light_key := key_light_dir(self.cam.view())) if pixels else None,
         )
         if canvas is None:  # the frontend default: rendercanvas' wx backend
@@ -208,13 +222,15 @@ class Viewer:
         shades with; OVITO's headlight turns with the view)."""
         return key_light_dir(self.cam.view())
 
-    def set_buffers(self, soup=None, occ=None, S=None, sprites=None):
+    def set_buffers(self, soup=None, occ=None, S=None, sprites=None, capsules=None):
         """Swap scene buffers in place: no new Raster, no pipeline or
         attachment churn -- the sidebar tiles' live-update path.  `soup`
         must hold the same vertex count (per-type opacity edits do),
         `occ`/`S` the matching shading arrays, `sprites` the sphere
-        sprites; any argument may be None to keep the current one.  The
-        next frame draws the new buffers."""
+        sprites, `capsules` the capsule array at ANY count (adding or
+        removing bonds live; an empty array removes them -- set_capsules
+        rewrites one buffer); any argument may be None to keep the current
+        one.  The next frame draws the new buffers."""
         if soup is not None:
             self.raster.set_soup(soup)
         if occ is not None:
@@ -223,6 +239,8 @@ class Viewer:
             self.raster.set_shadows(S)
         if sprites is not None:
             self.raster.set_sprites(sprites)
+        if capsules is not None:
+            self.raster.set_capsules(capsules)
         self.canvas.request_draw()
 
     def set_scene(
@@ -233,6 +251,7 @@ class Viewer:
         *,
         shadows=None,
         sprites=None,
+        capsules=None,
         pixels=None,
         edges=None,
         edge_width=None,
@@ -242,11 +261,12 @@ class Viewer:
         current one's contents.  The camera keeps its vantage (az/el) and
         is re-framed on the new extent (center, distance, vfov), so pass
         `occ`/`S` at the CURRENT light (the re-frame does not turn it);
-        `shadows`/`pixels` re-bind to the new scene, and one defensive
-        shadow refresh still runs at the next frame.  `edges` re-binds the
-        ink exactly like the constructor (a Facets turns it on for that
-        template, None turns it off); `edge_width` overrides the width.
-        The next frame draws the new scene."""
+        `shadows`/`pixels` re-bind to the new scene, `capsules` swaps the
+        analytic overlay (no physics), and one defensive shadow refresh
+        still runs at the next frame.  `edges` re-binds the ink exactly
+        like the constructor (a Facets turns it on for that template, None
+        turns it off); `edge_width` overrides the width.  The next frame
+        draws the new scene."""
         n_sprites = 0 if sprites is None else len(sprites)
         if not len(soup) and not n_sprites:
             raise ValueError("empty scene: no bodies to view")
@@ -255,7 +275,7 @@ class Viewer:
         self._edge_tmpl = edges
         width = self._edges[1] if edge_width is None else edge_width
         self._edges = (edges is not None, width)
-        corners, center, diag = _scene_extent(soup, sprites)
+        corners, center, diag = _scene_extent(soup, sprites, capsules)
         self.cam.center, self.cam.dist = center, 2.0 * diag
         self.raster = Raster(
             soup,
@@ -266,6 +286,7 @@ class Viewer:
             edges=edges,
             device=self.device,
             sprites=sprites if n_sprites else None,
+            capsules=capsules,
             pixel=pixels(key_light_dir(self.cam.view())) if pixels else None,
         )
         cw, ch = self.canvas.get_logical_size()
@@ -348,6 +369,9 @@ class MainWindow(wx.Frame):
         viewer_kwargs.setdefault("edges", scene.edge_template)
         viewer_kwargs.setdefault("edge_width", scene.edge_width)
         sprites = scene.sprites()
+        viewer_kwargs.setdefault(
+            "capsules", scene.capsules if len(scene.capsules) else None
+        )
         self.viewer = Viewer(
             scene.soup(),
             occ,
@@ -430,6 +454,7 @@ class MainWindow(wx.Frame):
             shadows=scene.shadows,
             pixels=scene.pixel,
             sprites=sprites if len(sprites) else None,
+            capsules=scene.capsules if len(scene.capsules) else None,
             edges=scene.edge_template,
             edge_width=scene.edge_width,
         )
@@ -496,6 +521,7 @@ def view(
     colors,
     alphas=None,
     edges=None,
+    capsules=None,
     tiles=None,
     **kwargs,
 ):
@@ -510,7 +536,9 @@ def view(
     type) -- a list of gui.Tile objects is mounted as given (tiles that
     need the viewer want their own MainWindow), and `tiles=False` opens
     the plain view-only window, no sidebar.  `edges=True` turns on the
-    facet-boundary ink for this template at `edge_width` scene units."""
+    facet-boundary ink for this template at `edge_width` scene units.
+    `capsules` (build_capsules' array) rides along as the analytic overlay
+    it is: exact spherocylinders, no physics, framed with the scene."""
     from rendercanvas.wx import loop
 
     device = kwargs.pop("device", None)
@@ -526,6 +554,7 @@ def view(
         d_cut_diam=d_cut_diam,
         edges=bool(edges),
         edge_width=edge_width,
+        capsules=capsules,
         device=device,
     )
     if tiles is False:  # the plain view-only window
@@ -537,7 +566,9 @@ def view(
         kwargs.setdefault("edge_width", scene.edge_width)  # overridable
         sprites = scene.sprites()
         Viewer(scene.soup(), occ, S, shadows=scene.shadows, pixels=scene.pixel,
-               sprites=sprites if len(sprites) else None, **kwargs)
+               sprites=sprites if len(sprites) else None,
+               capsules=scene.capsules if len(scene.capsules) else None,
+               **kwargs)
     else:
         MainWindow(scene, tiles=tiles, **kwargs)
     loop.run()

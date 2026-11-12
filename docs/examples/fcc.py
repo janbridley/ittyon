@@ -112,7 +112,6 @@ def main(argv=None):
     args = p.parse_args(argv)
     if not 0.0 < args.alpha_b <= 1.0:
         p.error(f"--alpha-b must lie in (0, 1], got {args.alpha_b}")
-
     pos, tindex, radius = fcc_crystal(args.repeats, args.a)
     quat = np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (len(pos), 1))
     sphere = ittyon.sphere(radius)  # ONE template, aliased by both types
@@ -125,7 +124,6 @@ def main(argv=None):
         f"cells, a = {args.a:g}, r = {radius:.6g}); {n_corner} corners + "
         f"{len(pos) - n_corner} face centers"
     )
-
     view, vfov = camera(pos, radius, args.width, args.height)
     light = ittyon.key_light_dir(view)
     t0 = time.perf_counter()
@@ -144,11 +142,18 @@ def main(argv=None):
         f"{time.perf_counter() - t0:.2f} s setup"
     )
 
+    # the block's own bounding box as the outline (there is no GSD box
+    # here): an untilted cell about the block's extent
+    lo, hi = pos.min(0) - radius, pos.max(0) + radius
+    block_capsules = ittyon.box_capsules(
+        np.r_[hi - lo, 0.0, 0.0, 0.0], center=0.5 * (lo + hi)
+    )
+
     if args.view:
         from gui import view
 
         view(pos, quat, tindex, templates, colors, alphas,
-             title="fcc -- exact analytic spheres",
+             capsules=block_capsules, title="fcc -- exact analytic spheres",
              tiles=False if args.no_sidebar else None)
         return 0
 
@@ -165,6 +170,7 @@ def main(argv=None):
         light_scale=ittyon.AO_LIGHT_SCALE,
         sky=ittyon.AO_SKY,
         opaque_bg=args.opaque,
+        capsules=block_capsules,
         sprites=sprites,
         pixel=pixel,
     )

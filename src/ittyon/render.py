@@ -25,7 +25,7 @@ import numpy as np
 import wgpu
 from numpy.typing import ArrayLike
 
-from .geometry import SOUP_DTYPE, SPRITE_DTYPE, Facets, facet_edge_table
+from .geometry import CAPSULE_DTYPE, SOUP_DTYPE, SPRITE_DTYPE, Facets, facet_edge_table
 
 # pinned OVITO/Tachyon constants (sources in the README)
 KEY_LIGHT_LAT, KEY_LIGHT_LON = math.radians(10.0), math.radians(-10.0)
@@ -216,7 +216,11 @@ def _build_pipeline(device, fmt, kind):
             running the shared pair physics ONLY when its body owns a
             sample of the pixel (the ids from scover) -- the hidden ~7 of
             8 overlapping fragments discard after four texture loads
-            instead of walking the AO candidate list (SPHERES.md F)."""
+            instead of walking the AO candidate list (SPHERES.md F).
+    capsule / capsule_cover: the capsules' ONE pass (no physics to
+            amortize, so no winner ids; the cover variant also zeroes the
+            coverage revealage raw): the exact hit, its depth, the coverage
+            scratch (the a2c mask source) and the color."""
     attrs = [
         {"shader_location": i, "format": f, "offset": SOUP_DTYPE.fields[n][1]}
         for i, (n, f) in enumerate(
@@ -242,6 +246,11 @@ def _build_pipeline(device, fmt, kind):
                 ("id", "uint32"),
             ]
         )
+    ]
+    capsule_attrs = [
+        {"shader_location": i, "format": f, "offset": CAPSULE_DTYPE.fields[n][1]}
+        for i, (n, f) in enumerate([("p0", "float32x3"), ("p1", "float32x3"),
+                                    ("r", "float32"), ("c", "float32x3")])
     ]
     shader = device.create_shader_module(code=WGSL)
     if kind == "composite":
@@ -334,6 +343,36 @@ def _build_pipeline(device, fmt, kind):
                 ],
             },
         )
+    if kind in ("capsule", "capsule_cover"):
+        # the capsules' one pass: the a2c mask must come from a float/unorm
+        # attachment 0, so the coverage target rides first and the color
+        # target LAST (scover's own arrangement); the cover variant appends
+        # the revealage between them, written raw (no blend)
+        targets = [{"format": COV_FMT, "blend": _COVER}]    # 0: float (a2c)
+        if kind == "capsule_cover":
+            targets.append({"format": WBOIT_FMT})  # rcov := 0 (the raw write)
+        targets.append({"format": fmt, "blend": _COVER})    # the real target
+        return device.create_render_pipeline(
+            layout="auto",
+            vertex={
+                "module": shader,
+                "entry_point": "vs_capsule",
+                "buffers": [{"array_stride": CAPSULE_DTYPE.itemsize, "step_mode": "instance", "attributes": capsule_attrs}],
+            },
+            primitive={"topology": "triangle-list", "cull_mode": "none"},
+            depth_stencil={
+                "format": wgpu.TextureFormat.depth24plus,
+                "depth_write_enabled": True,   # the exact hit's own depth
+                "depth_compare": "less",       # occlusion both ways, exact
+            },
+            multisample={"count": MSAA,
+                         "alpha_to_coverage_enabled": True},  # per SAMPLE
+            fragment={
+                "module": shader,
+                "entry_point": "fs_capsule_cover" if kind == "capsule_cover" else "fs_capsule",
+                "targets": targets,
+            },
+        )
     targets = [{"format": fmt, "blend": None}]
     if kind == "cover":
         targets.append({"format": WBOIT_FMT, "blend": _MUL})  # rcov *= 1 - a
@@ -400,7 +439,10 @@ class Raster:
     Translucent triangles (soup alpha < 1 - 1e-6) are split into an index
     buffer (a stable argsort of the per-triangle mask, opaque first) so
     the two passes draw disjoint index ranges: vertices, shading slots and
-    AO results never move, the ordering is transient."""
+    AO results never move, the ordering is transient.
+
+    Capsules (bonds, cell outlines) are opaque decoration drawn
+    analytically with no physics buffers."""
 
     def __init__(
         self,
@@ -412,6 +454,7 @@ class Raster:
         edges: Facets | None = None,
         device: wgpu.GPUDevice | None = None,
         sprites: np.ndarray | None = None,
+        capsules: np.ndarray | None = None,
         pixel=None,
     ) -> None:
         """`edges` is the soup's Facets template: passing it uploads the
@@ -420,7 +463,9 @@ class Raster:
         `sprites` is build_sprites' array -- the scene's analytic spheres,
         drawn as exact orthographic disks with per-pixel AO/shadows from
         `pixel`, the matching ao_gpu.PixelScene (sprites without it: the
-        draw refuses them; None + None = no spheres)."""
+        draw refuses them; None + None = no spheres).  `capsules` is
+        build_capsules' array: opaque bonds / cell outlines, exact
+        spherocylinders, no physics at all."""
 
         self.device = device = device or get_device()
         self._p_soup = soup["p"] if len(soup) else np.zeros((0, 3))
@@ -456,10 +501,18 @@ class Raster:
         self._n_s_opaque = 0
         self._spr_trans = False
         self._pixel = None
-        self._r_pad = 0.0  # the sprite radii pad for the depth bracket
+        # the analytic capsules (CAPSULE_DTYPE; None/empty = none): opaque
+        # decoration, one pass, no pair physics -- bound once here (nothing
+        # swaps them live, unlike the sprites the opacity tile rewrites)
+        self._capsules = None
+        self._capbuf = None
+        self._n_capsules = 0
+        self._r_pad = 0.0  # the sprite/capsule radii pad for the depth bracket
         self._apply_alphas(soup)  # triangle opacity routing
         if sprites is not None and len(sprites):
             self.set_sprites(sprites)
+        if capsules is not None and len(capsules):
+            self.set_capsules(capsules)
         if pixel is not None:
             self.set_pixel(pixel)
         self._pipes = {}  # (kind, color format) -> (pipeline, raster bind group)
@@ -484,7 +537,6 @@ class Raster:
             )
         # the depth bracket must cover the spheres too (their deepest
         # point sits r_max beyond the center): pad both ends
-        self._r_pad = float(sprites["r"].max()) if len(sprites) else 0.0
         self._rebind_p()
         opaque = np.asarray(sprites["a"], np.float64) >= 1.0 - OPAQUE_EPS
         self._n_s_opaque = 6 * int(opaque.sum())
@@ -511,19 +563,34 @@ class Raster:
         self._route()
         self._ensure_ibuf()
 
+    def set_capsules(self, capsules: np.ndarray) -> None:
+        """Swap the capsules (ANY count -- adding or removing bonds live):
+        one buffer rewrite, a fresh buffer only when the count grew, no
+        other churn."""
+        self._capsules = capsules
+        self._n_capsules = len(capsules)
+        self._rebind_p()
+        data = capsules.tobytes()
+        if not data:
+            return  # the empty set: the count alone removes them (and a
+            # zero-length write_buffer is invalid -- wgpu raises on it)
+        if self._capbuf is not None and self._capbuf.size >= len(data):
+            self.device.queue.write_buffer(self._capbuf, 0, data)
+        else:  # first use, or more capsules than the buffer holds
+            self._capbuf = _buf(self.device, data, wgpu.BufferUsage.VERTEX)
+
     def _rebind_p(self):
-        """The depth-bracket points: soup vertices plus sprite centers."""
-        sp = (
-            np.asarray(self._sprites["p"], np.float64)
-            if self._sprites is not None and len(self._sprites)
-            else None
-        )
-        if sp is None:  # no sprites: the soup alone
-            self._p = self._p_soup
-        elif len(self._p_soup):  # an all-sphere soup has no vertices
-            self._p = np.vstack([self._p_soup, sp])
-        else:
-            self._p = sp
+        """The depth-bracket points (soup vertices, sprite centers, both
+        capsule endpoints) and its radius pad (the largest sphere/capsule
+        radius: each kind's surface sits that far past its points)."""
+        pts = [self._p_soup] if len(self._p_soup) else []
+        pad = 0.0
+        for arr, key in ((self._sprites, "p"), (self._capsules, None)):
+            if arr is not None and len(arr):
+                pts.append(np.asarray(arr[key] if key else
+                                      np.vstack([arr["p0"], arr["p1"]]), np.float64))
+                pad = max(pad, float(arr["r"].max()))
+        self._p, self._r_pad = (np.vstack(pts) if pts else self._p_soup), pad
 
     def set_pixel(self, pixel) -> None:
         """Bind the ao_gpu.PixelScene that shades the spheres' pixels (its
@@ -735,9 +802,11 @@ class Raster:
     ):
         """Record the triangle passes and, when the scene has spheres, the
         two sphere passes (cover then shade: which sphere won each sample,
-        then the pair physics and Tachyon color for the winners only).  The
-        triangles never resolve the color target while spheres are present
-        -- the shade pass blends over them and resolves once."""
+        then the pair physics and Tachyon color for the winners only), and
+        when it has capsules the capsule pass (one draw, no physics).  The
+        triangles never resolve the color target while spheres or capsules
+        are present -- the last analytic pass blends over them and resolves
+        once."""
         if not vfov > 0:
             raise ValueError(f"vfov (vertical half-extent) must be > 0, got {vfov!r}")
         if edges and self._E == 0:
@@ -754,24 +823,26 @@ class Raster:
         self.device.queue.write_buffer(self._ubuf, 0, u.tobytes())
         att = self._targets(width, height, fmt)
         spheres = bool(self._n_sprites)
-        if spheres:
-            if "cov_sph" not in att:
-                ra = wgpu.TextureUsage.RENDER_ATTACHMENT
-                # attachment 0 of the cover pass: the a2c mask source, never
-                # read back (the color target's alpha carries the union)
-                att["cov_sph"] = self.device.create_texture(
-                    size=(width, height, 1), format=COV_FMT, usage=ra,
-                    sample_count=MSAA,
-                )
-                # the per-sample WINNER IDS (cover pass writes, shade pass
-                # reads: body id + 1, 0 = no sphere)
-                att["gid"] = self.device.create_texture(
-                    size=(width, height, 1), format=GID_FMT,
-                    usage=ra | wgpu.TextureUsage.TEXTURE_BINDING,
-                    sample_count=MSAA,
-                )
+        capsules = bool(self._n_capsules)
+        ra = wgpu.TextureUsage.RENDER_ATTACHMENT
+        if (spheres or capsules) and "cov_sph" not in att:
+            # attachment 0 of the sphere AND capsule cover passes: the a2c
+            # mask source, never read back (the color target's alpha
+            # carries the union)
+            att["cov_sph"] = self.device.create_texture(
+                size=(width, height, 1), format=COV_FMT, usage=ra,
+                sample_count=MSAA,
+            )
+        if spheres and "gid" not in att:
+            # the per-sample WINNER IDS (cover pass writes, shade pass
+            # reads: body id + 1, 0 = no sphere)
+            att["gid"] = self.device.create_texture(
+                size=(width, height, 1), format=GID_FMT,
+                usage=ra | wgpu.TextureUsage.TEXTURE_BINDING,
+                sample_count=MSAA,
+            )
         if not self._trans:
-            if not spheres:
+            if not spheres and not capsules:
                 # the unchanged all-opaque path: one quantizing pass, MSAA
                 # resolve directly into the target, depth discarded
                 pipe, bind = self._pipe("opaque", fmt)
@@ -798,7 +869,8 @@ class Raster:
                 rp.draw(self._n_verts, 1, 0, 0)
                 rp.end()
                 return
-            # opaque triangles stored (no resolve), then the sphere passes
+            # opaque triangles stored (no resolve), then the analytic passes
+            # (spheres first: the capsule pass loads and resolves after them)
             tri_ran = False
             if self._n_verts:
                 pipe, bind = self._pipe("opaque", fmt)
@@ -824,22 +896,29 @@ class Raster:
                 rp.draw(self._n_verts, 1, 0, 0)
                 rp.end()
                 tri_ran = True
-            self._sphere_passes(
-                enc, fmt, width, height, q_view, clear,
-                load=tri_ran, resolve_q=True,
-            )
+            if spheres:
+                # capsules after: the capsule pass resolves q instead
+                self._sphere_passes(
+                    enc, fmt, width, height, q_view, clear,
+                    load=tri_ran, resolve_q=not capsules,
+                )
+            if capsules:
+                self._capsule_pass(
+                    enc, fmt, width, height, q_view, clear,
+                    load=tri_ran or spheres, resolve_q=True,
+                )
             return
         # translucent geometry present: the cover pass (opaque triangles,
-        # q stored but resolved only after the spheres blend into it)
+        # q stored but resolved only after the analytic passes blend into it)
         pipe, bind = self._pipe("cover", fmt)
         rp = enc.begin_render_pass(
             color_attachments=[
                 {
                     "view": att["msaa"].create_view(),
-                    **({} if spheres else {"resolve_target": q_view}),
+                    **({} if spheres or capsules else {"resolve_target": q_view}),
                     "clear_value": clear,
                     "load_op": "clear",
-                    "store_op": "store" if spheres else "discard",
+                    "store_op": "store" if spheres or capsules else "discard",
                 },
                 {  # coverage revealage: cleared 1, zeroed per covered sample
                     "view": att["rcov_msaa"].create_view(),
@@ -867,7 +946,13 @@ class Raster:
                 enc, fmt, width, height, None, clear,
                 load=True, resolve_q=False, cover=True,
             )
-            rp = enc.begin_render_pass(  # resolve q after the sphere blend
+        if capsules:
+            self._capsule_pass(
+                enc, fmt, width, height, None, clear,
+                load=True, resolve_q=False, cover=True,
+            )
+        if spheres or capsules:
+            rp = enc.begin_render_pass(  # resolve q after the analytic blend
                 color_attachments=[
                     {
                         "view": att["msaa"].create_view(),
@@ -954,6 +1039,58 @@ class Raster:
             rp.draw(6, self._n_sprites - self._n_s_opaque // 6, 0,
                     self._n_s_opaque // 6)  # the ghosts, by first_instance
             rp.end()
+
+    def _capsule_pass(
+        self, enc, fmt, width, height, q_view, clear,
+        load, resolve_q, cover=False,
+    ):
+        """The capsules' one pass, on _sphere_passes' own attachment
+        plumbing: the exact hit, its depth, the coverage scratch (the a2c
+        mask source), the color (alpha := 1: the union) and, on the trans
+        path, the revealage zeroed raw.  LOAD: an earlier pass already
+        wrote the depth and color attachments."""
+        att = self._att[(width, height, fmt)]
+        pipe, bind = self._pipe("capsule_cover" if cover else "capsule", fmt)
+        cap_att = [
+            {  # attachment 0 must be float/unorm for alpha-to-coverage:
+               # the a2c mask source, scratch, never read back
+                "view": att["cov_sph"].create_view(),
+                "clear_value": (0.0, 0.0, 0.0, 0.0),
+                "load_op": "clear",
+                "store_op": "discard",
+            },
+        ]
+        if cover:  # the revealage is zeroed where the capsule covered
+            cap_att.append(
+                {
+                    "view": att["rcov_msaa"].create_view(),
+                    "load_op": "load",
+                    "store_op": "store",
+                }
+            )
+        color = {  # the real target: rgb replaced, alpha OR'd in as 1
+            "view": att["msaa"].create_view(),
+            "clear_value": clear,
+            "load_op": "load" if load else "clear",
+            "store_op": "store",  # the later q resolve still reads the tile
+        }
+        if resolve_q:
+            color["resolve_target"] = q_view
+        cap_att.append(color)
+        rp = enc.begin_render_pass(
+            color_attachments=cap_att,
+            depth_stencil_attachment={
+                "view": att["depth"].create_view(),
+                "depth_clear_value": 1.0,
+                "depth_load_op": "load" if load else "clear",
+                "depth_store_op": "store",  # the translucent passes load it
+            },
+        )
+        rp.set_pipeline(pipe)
+        rp.set_bind_group(0, bind)
+        rp.set_vertex_buffer(0, self._capbuf)
+        rp.draw(6, self._n_capsules, 0, 0)
+        rp.end()
 
     def _sphere_passes(
         self, enc, fmt, width, height, q_view, clear,
@@ -1261,6 +1398,7 @@ def render_rgba(
     edge_width: float = 0.05,
     device: wgpu.GPUDevice | None = None,
     sprites: np.ndarray | None = None,
+    capsules: np.ndarray | None = None,
     pixel=None,
 ) -> np.ndarray:
     """Orthographic raster of the soup offscreen -> (H, W, 4) uint8,
@@ -1290,11 +1428,17 @@ def render_rgba(
     `outline_width` semantics -- so a line covers the same slice of the
     scene at every render size.
 
+    `capsules` is build_capsules' array (bonds, cell outlines -- e.g.
+    box_capsules of the GSD box): opaque exact spherocylinders at
+    a(p) = S(p) = 1 -- no AO, no shadows, no dispatch; occluded and
+    occluding through the depth test alone.
+
     """
     clear = (*BG, 1.0) if opaque_bg else (0.0, 0.0, 0.0, 0.0)
     n_sprites = 0 if sprites is None else len(sprites)
-    if not len(soup) and not n_sprites:  # nothing at all: pure background
-        img = np.zeros((height, width, 4), np.uint8)
+    n_capsules = 0 if capsules is None else len(capsules)
+    if not len(soup) and not n_sprites and not n_capsules:
+        img = np.zeros((height, width, 4), np.uint8)  # nothing at all
         if opaque_bg:
             img[..., :3] = np.round(np.asarray(BG) * 255).astype(np.uint8)
             img[..., 3] = 255
@@ -1308,6 +1452,7 @@ def render_rgba(
         edges=edges,
         device=device,
         sprites=sprites if n_sprites else None,
+        capsules=capsules if n_capsules else None,
         pixel=pixel if n_sprites else None,
     )
     device = r.device

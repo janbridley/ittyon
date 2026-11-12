@@ -33,6 +33,7 @@ img = ittyon.render_rgba(  # (H, W, 4) uint8, straight alpha
     light_scale=ittyon.AO_LIGHT_SCALE,
     sky=ittyon.AO_SKY,
     opaque_bg=True,
+    capsules=ittyon.box_capsules([8, 8, 8, 0, 0, 0]),  # cell outline (optional)
 )
 ```
 
@@ -65,6 +66,33 @@ and the pair kernels meet both ways — polygon fans and clipped caps occlude ea
 facet, exact quadratics against the cubes' planes and cap pairs shade each sphere
 fragment. `--sphere-frac` loosens the contact, `--alpha-s` ghosts the spheres,
 `--edges` inks the cubes' facets, `--view` opens it live.
+
+Every example also draws its simulation-box outline as black capsules (0.15% of the
+box's space diagonal, `gui.gsd.scene_from(box=False)` to omit): `gsd_read`/
+`pentagonal_prisms` take the cell from the frame's `configuration/box` (`gui.gsd` draws
+it by default too) and `fcc`/`cubes_and_spheres` draw their crystal block's own
+bounding box. `docs/examples/fcc_bonds.py` draws capsule BONDS between the
+nearest-neighbour sites of a shrunk-sphere FCC lattice -- and its `--view` window's
+Bonds checkbox exercises the live add/remove path (`Viewer.set_buffers(capsules=...)`
+-> `Raster.set_capsules`: one buffer rewrite, a fresh buffer only when the count grew).
+
+## Capsules (bonds, cell outlines)
+
+`ittyon.build_capsules(p0, p1, radius, colors)` is a flat array of opaque spherocylinders
+(bonds, the cell's edges) the raster draws analytically — the exact orthographic
+ray-spherocylinder hit and normal, never a mesh (fresnel's
+[`IntersectCylinder.h`](https://raw.githubusercontent.com/glotzerlab/fresnel/0f04c9fc312059665c4f3075be8589b2f952fe08/fresnel/common/IntersectCylinder.h))
+— at `a(p) = S(p) = 1`: no AO, no shadows, no dispatch, occlusion through the depth
+test only, both ways. `ittyon.box_capsules(box, radius)` fills it with a cell's 12
+edges from the GSD `configuration/box` 6-vector `[Lx, Ly, Lz, xy, xz, yz]` ([the GSD
+spec](https://gsd.readthedocs.io/en/v5.0.1/python-module-gsd.hoomd.html)): lattice
+vectors `a1 = (Lx,0,0)`, `a2 = (xy·Ly, Ly, 0)`, `a3 = (xz·Lz, yz·Lz, Lz)`, corners
+`center + (±a1 ±a2 ±a3)/2`, edges the corner pairs differing in one sign. The
+silhouette is antialiased by a distance ramp (no closed form exists for pixel-rect ∩
+stadium): exact interior/exterior shortcuts, the straight-edge box filter on the sides,
+tangent-plane at the cap arcs (< ⅛ MSAA sample past ≈1.3 px projected radius; 2D-MC
+validated, worst ≈0.04 sample). `Raster.set_capsules` swaps them at any count — the
+live add/remove bonds path (`Viewer.set_buffers(capsules=...)`), one buffer rewrite.
 
 ## The shading model
 
@@ -261,6 +289,8 @@ img = ittyon.render_rgba(  # -> (H, W, 4) uint8, straight alpha
     light_scale=ittyon.AO_LIGHT_SCALE,
     sky=ittyon.AO_SKY,
     # edges=fac, edge_width=0.05  <- facet ink (optional, scene units)
+    # capsules=ittyon.box_capsules(box)  <- cell outline / bonds (optional,
+    #                                       no physics: a = S = 1, depth only)
 )
 ```
 
@@ -281,7 +311,7 @@ composed verbatim at import: `src/ittyon/ao.wgsl` (the facet dispatch),
 shadow block walk the facet dispatch runs, plus the per-body AO candidate list the
 sphere fragments iterate — pulled in by a `// #include` line that `ittyon.load_wgsl`
 expands) `src/ittyon/pairs.wgsl` (the pair physics BOTH modules share verbatim) and
-`src/ittyon/raster.wgsl` (the raster shader: triangles and sphere sprites).
+`src/ittyon/raster.wgsl` (the raster shader: triangles, sphere sprites and capsules).
 
 ## Interactive view (`uv sync --group view`)
 
@@ -413,7 +443,8 @@ scene_from(g, alphas=[1.0, 0.05])         # a gui.Scene, for MainWindow embeddin
 
 Colors default to a golden-angle palette (`type_colors`: type *i*'s color depends only
 on *i*, so types keep their colors across frames and reloads); `MainWindow.load` is the
-live swap behind the tile and works for any `Scene`, not only GSD ones.
+live swap behind the tile and works for any `Scene`, not only GSD ones. The frame's cell
+draws as a capsule outline by default (`scene_from(box=False)` omits it).
 `docs/examples/gsd_read.py` is the reader's tour: `--pick` chooses the file with the OS
 dialog, `--view` opens the interactive window, and the default renders a PNG offscreen
 through `scene_from` + `Scene.render` (`--alpha 1=0.05` ghosts a type, `--frame 3`
@@ -447,6 +478,14 @@ picks a frame, `--edges` inks facets).
   touching (every pair closer than a is a cube-sphere contact at a·sqrt(3)/2 = R_cube +
   r), its buffers split by kind (soup vertices and AO slots from the cubes alone,
   sprites from the spheres alone) and its render deterministic.
+- **Analytic capsules** (`tests/test_capsules.py`): the flat array and the cell
+  outlines (orthorhombic and triclinic, against the GSD lattice-vector corner formula);
+  the coverage ramp vs 2D Monte Carlo (shortcuts exact, ramp within an eighth of a
+  sample); the exact hit against the spherocylinder SDF (on the surface, no earlier
+  entry, L = 0 exactly the sphere's t, the end-on axis); and on the GPU the degenerate
+  capsule vs an equal sphere sprite (byte-equal interiors), depth compositing, the
+  outline reading through a ghost prism, determinism, and `scene_from(box=True)`
+  drawing the frame's cell.
 - **Against exact-union MC**: on dense clusters the union stays below the clamped sum
   (Kontkanen–Laine 2005 bound) and the product rule stays within [max term, clamped
   sum]; on sparse scenes the engine matches the union directly.
@@ -481,7 +520,8 @@ Included: the exact AO + shadow kernel for MIXED scenes of convex polyhedra and 
 spheres (one template per TYPE, selected by `tindex`; several types may alias one
 template), the Tachyon raster semantics under one orthographic camera, per-type colors
 and opacities, the multiplicative occluder rule, opaque or translucent bodies,
-transparent or white background, optional facet-edge ink on the polyhedra.
+transparent or white background, optional facet-edge ink on the polyhedra, and analytic
+capsules (bonds, cell outlines) as decoration with no physics.
 
 The pair kernels are specialized by occluder kind (triangle-triangle, sphere-triangle,
 triangle-sphere, sphere-sphere) and the memory layout is triangle-major plus one

@@ -477,3 +477,201 @@ fn fs_strans(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> STransO
     return STransOut(vec4<f32>(w * a * c, w * a), rev, rev);
 }
 
+// ---- analytic capsules (spherocylinders): bonds, cell outlines --------
+// Never meshed, NO physics: a(p) = S(p) = 1 -- no AO, no shadows, no
+// dispatch (occlusion through the depth test alone), ONE pass (the shade
+// is a few ALU ops).  The hit is the orthographic spherocylinder
+// intersection (fresnel's lineage, common/IntersectCylinder.h): the
+// capped lateral quadratic plus the two cap hemispheres, smallest t > 0.
+
+struct CapsuleIn {
+    @location(0) p0 : vec3<f32>,  // world axis endpoints, radius, color
+    @location(1) p1 : vec3<f32>,  // (capsules are opaque)
+    @location(2) r : f32,
+    @location(3) c : vec3<f32>,
+};
+struct CapsuleOut {
+    @builtin(position) clip : vec4<f32>,
+    @location(0) @interpolate(flat) p0 : vec3<f32>,
+    @location(1) @interpolate(flat) p1 : vec3<f32>,
+    @location(2) @interpolate(flat) radius : f32,
+    @location(3) @interpolate(flat) color : vec3<f32>,
+};
+// the same payload as the fragments' input (SpritePayload's arrangement)
+struct CapsulePayload {
+    @location(0) @interpolate(flat) p0 : vec3<f32>,
+    @location(1) @interpolate(flat) p1 : vec3<f32>,
+    @location(2) @interpolate(flat) radius : f32,
+    @location(3) @interpolate(flat) color : vec3<f32>,
+};
+@vertex
+fn vs_capsule(in : CapsuleIn, @builtin(vertex_index) vi : u32,
+              @builtin(instance_index) ii : u32) -> CapsuleOut {
+    var quad = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+    // the quad: the NDC AABB of the projected stadium, padded a pixel like
+    // vs_sprite; z is the NEARER endpoint's depth (frag_depth overwrites)
+    let hx = in.r / (u.cam0.w * u.cam1.w) + 1.5 / u.cam2.w;
+    let hy = in.r / u.cam0.w + 1.5 / u.cam3.w;
+    let c0 = u.view_proj * vec4<f32>(in.p0, 1.0);
+    let c1 = u.view_proj * vec4<f32>(in.p1, 1.0);
+    let lo = min(c0.xy, c1.xy) - vec2<f32>(hx, hy);
+    let hi = max(c0.xy, c1.xy) + vec2<f32>(hx, hy);
+    var out : CapsuleOut;
+    out.clip = vec4<f32>(0.5 * (lo + hi) + quad[vi] * (0.5 * (hi - lo)),
+                         min(c0.z, c1.z), 1.0);
+    out.p0 = in.p0; out.p1 = in.p1; out.radius = in.r; out.color = in.c;
+    return out;
+}
+// the pixel square's box-filtered coverage by the silhouette, in px.  No
+// closed form exists for rect n stadium: the shortcuts are exact (distance
+// is 1-Lipschitz; the square's half-diagonal is 0.70711 px), the ramp is
+// the straight-edge box filter -- exact on the straight sides, the tangent
+// plane at the cap arcs (< 1/(6 rp); MC-validated in tests)
+fn capsule_cov(in : CapsulePayload, frag : vec4<f32>) -> f32 {
+    let inv = u.cam3.w / (2.0 * u.cam0.w);   // pixels per world unit
+    let r0 = in.p0 - u.cam0.xyz;
+    let r1 = in.p1 - u.cam0.xyz;
+    let a = vec2<f32>(0.5 * u.cam2.w + dot(r0, u.cam1.xyz) * inv,
+                      0.5 * u.cam3.w - dot(r0, u.cam2.xyz) * inv);
+    let b = vec2<f32>(0.5 * u.cam2.w + dot(r1, u.cam1.xyz) * inv,
+                      0.5 * u.cam3.w - dot(r1, u.cam2.xyz) * inv);
+    let ab = b - a;   // a zero-length axis degenerates to the disk below
+    let t = clamp(dot(frag.xy - a, ab) / max(dot(ab, ab), 1e-30), 0.0, 1.0);
+    let d = distance(frag.xy, a + t * ab);
+    let rp = in.radius * inv;
+    if (d <= rp - 0.70711) { return 1.0; }   // the whole square is inside
+    if (d >= rp + 0.70711) { return 0.0; }   // the whole square is outside
+    return clamp(rp - d + 0.5, 0.0, 1.0);
+}
+// the exact hit (or the nearest silhouette point on a miss) and the
+// coverage: ONE solve serves the depth, the shading and the mask
+struct CapsHit {
+    p   : vec3<f32>,   // the hit point, or the silhouette point on a miss
+    n   : vec3<f32>,   // its outward unit normal (toward the camera)
+    cov : f32,         // the silhouette's pixel-square coverage
+};
+fn capsule_hit(in : CapsulePayload, frag : vec4<f32>) -> CapsHit {
+    let o = pixel_origin(frag);
+    let fwd = u.cam3.xyz;
+    let C = in.p1 - in.p0;
+    let L = length(C);
+    var ax = vec3<f32>(0.0, 0.0, 1.0);  // L = 0 degenerates to a sphere
+    if (L > 1e-12) { ax = C / max(L, 1e-30); }
+    let e = o - in.p0;
+    let cd = dot(ax, fwd);
+    let ea = dot(e, ax);
+    var best : f32 = 1e30;
+    var p = vec3<f32>(0.0);
+    var n = vec3<f32>(0.0, 0.0, 1.0);
+    // the lateral cylinder: qa t^2 + 2 b t + c = 0 (b HALF the linear
+    // coefficient), skipped end-on (qa ~ 0) where the caps carry it all
+    let qa = 1.0 - cd * cd;
+    if (qa > 1e-7) {
+        let b = dot(e, fwd) - ea * cd;
+        let c = dot(e, e) - ea * ea - in.radius * in.radius;
+        let disc = b * b - qa * c;
+        if (disc >= 0.0) {
+            let sq = sqrt(disc);
+            for (var k = 0; k < 2; k = k + 1) {  // the near root first
+                let t = select((-b - sq) / qa, (-b + sq) / qa, k == 1);
+                if (t > 0.0 && t < best) {
+                    let s = ea + t * cd;         // the hit's axis coordinate
+                    if (s >= 0.0 && s <= L) {
+                        best = t;
+                        p = o + t * fwd;
+                        n = (e + t * fwd - s * ax) / in.radius;
+                    }
+                }
+            }
+        }
+    }
+    // the two cap hemispheres: sphere_hit's quadratic, kept only when the
+    // hit lands in that cap's half of the axis (s <= 0 at p0, s >= L at p1)
+    for (var k = 0; k < 2; k = k + 1) {
+        let pc = select(in.p0, in.p1, k == 1);
+        let m = o - pc;
+        let mv = dot(m, fwd);
+        let q2 = dot(m, m) - mv * mv;
+        if (q2 < in.radius * in.radius) {
+            let t = -mv - sqrt(in.radius * in.radius - q2);
+            if (t > 0.0 && t < best) {
+                let hp = o + t * fwd;
+                let sa = dot(hp - in.p0, ax);
+                if ((k == 0 && sa <= 0.0) || (k == 1 && sa >= L)) {
+                    best = t;
+                    p = hp;
+                    n = (hp - pc) / in.radius;
+                }
+            }
+        }
+    }
+    if (best >= 1e30) {
+        // a rim pixel whose center ray misses: the silhouette point nearest
+        // the ray (s* zeroes the image-plane distance along the axis; the
+        // guard covers the ray crossing the axis itself)
+        var s : f32 = clamp(ea, 0.0, L);
+        if (qa > 1e-7) { s = clamp((ea - cd * dot(e, fwd)) / qa, 0.0, L); }
+        let q = (e - s * ax) - dot(e - s * ax, fwd) * fwd;
+        var nh = vec3<f32>(0.0, 0.0, 1.0);
+        if (dot(q, q) >= 1e-30) {
+            nh = normalize(q);
+        } else {
+            var pick = vec3<f32>(1.0, 0.0, 0.0);   // any unit vector not
+            if (abs(fwd.y) <= abs(fwd.x)) { pick = vec3<f32>(0.0, 1.0, 0.0); }
+            if (abs(fwd.z) <= abs(fwd.y) && abs(fwd.z) <= abs(fwd.x)) {
+                pick = vec3<f32>(0.0, 0.0, 1.0);   // parallel to fwd
+            }
+            nh = normalize(cross(fwd, pick));
+        }
+        p = in.p0 + s * ax + in.radius * nh;
+        n = nh;
+    }
+    return CapsHit(p, n, capsule_cov(in, frag));
+}
+// shaded() itself at a(p) = S(p) = 1: the decoration contract
+fn capsule_shade(in : CapsulePayload, n : vec3<f32>) -> vec3<f32> {
+    let ndl = dot(n, normalize(u.light.xyz));
+    let lam = select(0.0, ndl, ndl > 0.001959);             // MINCONTRIB gate
+    let shade = 0.3 + 0.8 * (u.light.w * 0.9 * lam + u.ao.x);
+    return clamp(in.color * shade, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+// the one capsule pass: attachment 0 is the coverage scratch (the a2c
+// mask's source; attachment 0 must be float/unorm), attachment 1 the real
+// target -- rgb replaced, alpha := 1 at the masked samples IS the opaque
+// layer's per-sample UNION (the channel is only ever 0 or 1)
+struct CapCoverOut {
+    @location(0) mask : vec4<f32>,    // (1, 1, 1, cov)
+    @location(1) color : vec4<f32>,   // (q, 1): tachyon-trunc'd
+    @builtin(frag_depth) depth : f32, // the exact hit's projected depth
+};
+fn cap_cover_body(in : CapsulePayload, frag : vec4<f32>) -> CapCoverOut {
+    let h = capsule_hit(in, frag);
+    if (h.cov <= 0.0) { discard; }
+    var out : CapCoverOut;
+    out.mask = vec4<f32>(1.0, 1.0, 1.0, h.cov);
+    let q = floor(capsule_shade(in, h.n) * 255.0) / 255.0;  // tachyon trunc
+    out.color = vec4<f32>(q, 1.0);
+    out.depth = (u.view_proj * vec4<f32>(h.p, 1.0)).z;
+    return out;
+}
+@fragment
+fn fs_capsule(in : CapsulePayload, @builtin(position) frag : vec4<f32>) -> CapCoverOut {
+    return cap_cover_body(in, frag);
+}
+// the same fragment when translucent geometry exists: also zero the
+// coverage revealage where the capsule covered (color LAST, like
+// scover_cover's own target order)
+struct CapCoverCoverOut {
+    @location(0) mask : vec4<f32>,
+    @location(1) zero : vec4<f32>,    // rcov := 0 where the capsule is
+    @location(2) color : vec4<f32>,
+    @builtin(frag_depth) depth : f32,
+};
+@fragment
+fn fs_capsule_cover(in : CapsulePayload,
+                    @builtin(position) frag : vec4<f32>) -> CapCoverCoverOut {
+    let b = cap_cover_body(in, frag);
+    return CapCoverCoverOut(b.mask, vec4<f32>(0.0), b.color, b.depth);
+}

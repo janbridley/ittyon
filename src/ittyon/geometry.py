@@ -18,9 +18,12 @@ Multi-template scenes (planned, see the README's Scope) hang off this
 type: the kernel's slot indexing assumes one T (slot = body * T + tri),
 and per-template tables would carry their own T_t strides and r_b / d_cut.
 Spheres (also planned) never enter here at all: they shade analytically
-and are never meshed.
+and are never meshed.  Capsules (bonds, cell outlines) never enter here
+either -- each has its own endpoints, so like the sprites they are a flat
+array; and they carry no physics at all, so they are decoration only.
 """
 
+import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
@@ -381,3 +384,76 @@ def build_sprites(
         s["id"] = sel  # the BODY index (not the within-template index)
         sprites = np.concatenate([sprites, s]) if len(sprites) else s
     return sprites
+
+
+# interleaved capsule layout, 40 B: the two world axis ENDPOINTS, the
+# radius and the color.  Capsules are not template copies (each has its
+# own endpoints), so like the sprites they are one flat per-instance
+# array -- and opaque decoration only: no body id, no physics buffers
+CAPSULE_DTYPE = np.dtype(
+    [("p0", "<f4", (3,)), ("p1", "<f4", (3,)), ("r", "<f4"), ("c", "<f4", (3,))]
+)
+
+
+def build_capsules(p0, p1, radius, colors) -> np.ndarray:
+    """The scene's CAPSULES (spherocylinders) as a flat (M,) array in input
+    order: bonds, the simulation cell's outline -- opaque decoration the
+    raster draws analytically (the exact orthographic
+    ray-spherocylinder hit, never a mesh) at a(p) = S(p) = 1: no AO, no
+    shadows, no dispatch, occlusion through the depth test only.  `p0`/`p1`
+    the matching (M, 3) endpoints, `radius` a scalar or (M,) (each > 0),
+    `colors` one RGB triple or (M, 3)."""
+    p0 = np.asarray(p0, np.float64)
+    p1 = np.asarray(p1, np.float64)
+    if p0.ndim != 2 or p0.shape[-1] != 3 or p1.shape != p0.shape:
+        raise ValueError(f"p0/p1 need matching (M, 3) endpoint arrays, "
+                         f"got {p0.shape} and {p1.shape}")
+    M = len(p0)
+    rad = np.asarray(radius, np.float64).reshape(-1)
+    colors = np.asarray(colors, np.float64).reshape(-1, 3)
+    if len(rad) not in (1, M) or not (rad > 0.0).all():
+        raise ValueError(f"radius needs one entry per capsule ({M}) or a "
+                         f"scalar, all > 0, got {rad.tolist()}")
+    if len(colors) not in (1, M):
+        raise ValueError(f"colors needs one RGB triple or one per capsule "
+                         f"({M}), got {len(colors)}")
+    cap = np.zeros(M, CAPSULE_DTYPE)
+    cap["p0"], cap["p1"] = p0, p1
+    cap["r"] = np.broadcast_to(rad, (M,))
+    cap["c"] = np.broadcast_to(colors, (M, 3))
+    return cap
+
+
+# the default cell-outline radius: this fraction of the space diagonal, so
+# the outline keeps its share of the frame at any box size
+BOX_RADIUS_FRAC = 0.0015
+
+
+def box_capsules(box, radius=None, color=(0.0, 0.0, 0.0),
+                 center=(0.0, 0.0, 0.0)) -> np.ndarray:
+    """The 12 cell edges as capsules: `box` the GSD `configuration/box`
+    6-vector [Lx, Ly, Lz, xy, xz, yz] (the spec,
+    https://gsd.readthedocs.io/en/v5.0.1/python-module-gsd.hoomd.html) --
+    the lattice vectors a1 = (Lx, 0, 0), a2 = (xy Ly, Ly, 0),
+    a3 = (xz Lz, yz Lz, Lz), the corners center + (+-a1 +-a2 +-a3)/2
+    (corner index bit i set = the + sign of a_{i+1}) and the edges the
+    corner pairs differing in exactly one sign.  `radius` None defaults to
+    BOX_RADIUS_FRAC times the space diagonal; `center` shifts the cell."""
+    box = np.asarray(box, np.float64).reshape(-1)
+    if box.shape != (6,) or not (box[:3] > 0.0).all():
+        raise ValueError(f"the GSD box is the 6-vector [Lx, Ly, Lz, xy, xz, yz] "
+                         f"with positive lengths (a 2D frame carries Lz = 0), "
+                         f"got {box}")
+    a1 = np.array([box[0], 0.0, 0.0])
+    a2 = np.array([box[3] * box[1], box[1], 0.0])
+    a3 = np.array([box[4] * box[2], box[5] * box[2], box[2]])
+    signs = np.array(list(itertools.product((-1.0, 1.0), repeat=3)))[:, ::-1]
+    corners = np.asarray(center, np.float64) + signs @ np.array([a1, a2, a3]) / 2.0
+    radius = BOX_RADIUS_FRAC * float(np.linalg.norm(a1 + a2 + a3)) \
+        if radius is None else float(radius)
+    if not radius > 0.0:
+        raise ValueError(f"the box-outline radius must be > 0, got {radius!r}")
+    edges = [(i, i | (1 << j)) for i in range(8) for j in range(3)
+             if not i & (1 << j)]  # the pairs differing in exactly one sign
+    return build_capsules(corners[[i for i, _ in edges]],
+                          corners[[j for _, j in edges]], radius, color)

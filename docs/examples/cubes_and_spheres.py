@@ -173,16 +173,24 @@ def main(argv=None):
         f"{len(pos) - n_cube} analytic spheres (r = {r:.6g}), {contact}"
     )
 
+    r_body = np.where(tindex == 0, cube.r_b, r)  # each body's own bound
+    lo, hi = (pos - r_body[:, None]).min(0), (pos + r_body[:, None]).max(0)
+    # the block's own bounding box as the outline (there is no GSD box
+    # here): an untilted cell about the per-body extent
+    capsules = ittyon.box_capsules(
+        np.r_[hi - lo, 0.0, 0.0, 0.0], center=0.5 * (lo + hi)
+    )
+
     if args.view:  # interactive: drag to orbit, scroll to zoom
         from gui import view
 
         view(pos, quat, tindex, templates, colors, alphas=alphas,
              edges=ink, edge_width=args.edges or 0.06,
+             capsules=capsules,
              title="cubes + spheres -- mixed templates",
              tiles=False if args.no_sidebar else None)
         return 0
 
-    r_body = np.where(tindex == 0, cube.r_b, r)  # each body's own bound
     view, vfov = camera(pos, r_body, args.width, args.height)
     light = ittyon.key_light_dir(view)
     t0 = time.perf_counter()
@@ -216,6 +224,7 @@ def main(argv=None):
         edges=cube if ink else None,
         edge_width=args.edges or 0.06,
         sprites=sprites,
+        capsules=capsules,
         pixel=pixel,
     )
     ittyon.write_png(args.out, img)
