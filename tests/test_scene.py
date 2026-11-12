@@ -5,7 +5,12 @@ what a fresh render_rgba draws at the same camera and alphas."""
 
 import numpy as np
 import pytest
-from conftest import cube_template, prism_template, random_scene
+from conftest import (
+    cube_template,
+    prism_template,
+    random_scene,
+    ref_scene_multi,
+)
 
 import ittyon
 from gui import Scene, Viewer
@@ -220,6 +225,74 @@ def test_ink_spans_every_polyhedron_template(rng):
     with pytest.raises(ValueError, match="polyhedron template"):  # spheres only
         Scene(scene.pos, scene.quat, np.zeros(9, int), ittyon.sphere(0.4),
               [(1, 1, 1)], edges=True)
+
+
+def scaled_neighbor(shift=0.8, dist=2.8):
+    """Two cubes: body 0 shaded at the origin, body 1 the OCCLUDER off to
+    the side of the light axis at `dist` -- placed so growing its scale
+    deepens body 0's AO and widens its shadow GRADUALLY (2 -> 4 facets
+    across the sweep, not a knife-edge all-or-nothing)."""
+    light = np.array([0.5, 0.5, 0.72])
+    light /= np.linalg.norm(light)
+    perp = np.cross(light, [0.0, 0.0, 1.0])
+    pos = np.array([[0.0, 0.0, 0.0], light * dist + shift * perp / np.linalg.norm(perp)])
+    return pos, light
+
+
+def test_scaled_bodies_occlude_and_shadow():
+    """YES, scaled bodies still occlude and shadow -- and more the bigger
+    they are: the float64 reference (headless) over a sweep of the
+    neighbor's scale, the AO on body 0's facets deepening monotonically
+    and the shadowed facet count growing; alpha = 0 turns the neighbor off
+    EXACTLY (the one-alpha physics)."""
+    cube = cube_template()
+    pos, light = scaled_neighbor()
+    quat = np.tile((1.0, 0.0, 0.0, 0.0), (2, 1))
+    tindex = np.array([0, 1])
+
+    def facets0(scale, alpha=None):
+        templates = [cube, ittyon.scale_template(cube, scale)]
+        kw = {} if alpha is None else {"alpha": np.array([1.0, alpha])}
+        occ, S = ref_scene_multi(pos, quat, tindex, templates, light, **kw)
+        return occ[: cube.T : 2], S[: cube.T : 2]  # one per facet
+
+    alone = ref_scene_multi(pos[:1], quat[:1], None, cube, light)
+    occs, counts = [], []
+    for scale in (0.6, 0.9, 1.2):
+        occ, S = facets0(scale)
+        occs.append(occ.mean())
+        counts.append(int((S < 1 - 1e-9).sum()))
+    assert occs[0] < occs[1] < occs[2], "the bigger neighbor occludes more"
+    assert counts[0] <= counts[1] <= counts[2] and counts[0] < counts[2], (
+        "the bigger neighbor shadows more facets"
+    )
+    # a fully transparent neighbor contributes exactly nothing, at any size
+    occ_t, S_t = facets0(1.2, 0.0)
+    assert np.allclose(occ_t, alone[0][::2]) and np.allclose(S_t, alone[1][::2])
+
+
+def test_scaled_scene_matches_the_reference(rng, device):
+    """The engine dispatch through the GUI's own encoding -- Scene(scales=)
+    with its (type, scale) template split -- equals the float64 reference
+    built with the hand-scaled template: the scaled neighbor occludes and
+    shadows at its TRUE size, value for value like any template
+    (test_ao_gpu's tolerances: accessibility << 8-bit, exact shadows)."""
+    cube = cube_template()
+    pos, light = scaled_neighbor()
+    quat = np.tile((1.0, 0.0, 0.0, 0.0), (2, 1))
+    for scale in (0.6, 1.2):
+        scales = np.array([1.0, scale])
+        scene = Scene(pos, quat, np.array([0, 1]), cube,
+                      [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)], scales=scales)
+        occ_g, S_g = scene.compute(light)
+        occ_n, S_n = ref_scene_multi(
+            pos, quat, np.array([0, 1]),
+            [cube, ittyon.scale_template(cube, scale)], light,
+        )
+        assert occ_g.shape == occ_n.shape
+        acc = np.abs((1 - np.clip(occ_g, 0, 1)) - (1 - np.clip(occ_n, 0, 1))).max()
+        assert acc < 1e-4, (scale, acc)
+        assert (S_g == S_n).all(), scale
 
 
 def test_scaled_scene_dispatches_exactly(rng, device):
