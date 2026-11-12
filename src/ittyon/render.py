@@ -19,6 +19,7 @@ take the single-pass quantizing path, unchanged, bit for bit."""
 
 import math
 import re
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -427,6 +428,22 @@ def _bind(device, layout, buffers):
     )
 
 
+def _edge_templates(edges):
+    """`edges` normalized to a tuple of Facets: one template as itself, a
+    sequence taken in order (uniq order, the soup's global facet ids), None
+    or empty as ().  Anything else is a TypeError -- the ink reads these
+    tables verbatim."""
+    if edges is None:
+        return ()
+    if isinstance(edges, Facets):
+        return (edges,)
+    seq = tuple(edges)
+    for t in seq:
+        if not isinstance(t, Facets):
+            raise TypeError(f"edges are Facets templates, got {t!r}")
+    return seq
+
+
 class Raster:
     """A flat-shaded soup bound for repeated orthographic rasterization.
 
@@ -451,15 +468,16 @@ class Raster:
         S: ArrayLike,
         light_scale: float = 1.0,
         sky: float = 0.0,
-        edges: Facets | None = None,
+        edges: "Facets | Sequence[Facets] | None" = None,
         device: wgpu.GPUDevice | None = None,
         sprites: np.ndarray | None = None,
         capsules: np.ndarray | None = None,
         pixel=None,
     ) -> None:
-        """`edges` is the soup's Facets template: passing it uploads the
-        template facets' edge-line table for the facet-outline ink
-        (`draw(edges=True, ...)`; None = `draw` refuses `edges=True`).
+        """`edges` is the soup's polyhedron template(s) for the facet
+        outline ink: ONE Facets or a SEQUENCE in uniq order (the soup's
+        global facet ids already run over several -- per-type scaled copies
+        are exactly that), None = `draw` refuses `edges=True`.
         `sprites` is build_sprites' array -- the scene's analytic spheres,
         drawn as exact orthographic disks with per-pixel AO/shadows from
         `pixel`, the matching ao_gpu.PixelScene (sprites without it: the
@@ -483,14 +501,18 @@ class Raster:
             wgpu.BufferUsage.STORAGE,
         )
         self._ubuf = _buf(device, b"\0" * 208, wgpu.BufferUsage.UNIFORM)
-        # the template facets' edge lines (a 16 B all-padding table when the
-        # outlines are off: the shader gate returns before any read)
+        # the templates' facet edge lines, concatenated in uniq order (the
+        # soup's global facet ids run over the templates in the same order;
+        # each table padded to the shared stride E -- a 16 B all-padding
+        # table when the outlines are off: the shader gate returns before
+        # any read)
+        etmpl = _edge_templates(edges)
+        self._E = max((t.E for t in etmpl), default=0)  # 0: no template
         etab = (
-            facet_edge_table(edges)
-            if edges is not None
+            np.concatenate([facet_edge_table(t, self._E) for t in etmpl])
+            if etmpl
             else np.full(4, -1e30, np.float32)
         )
-        self._E = int(edges.E) if edges is not None else 0  # 0: no template
         self._ebuf = _buf(device, etab.tobytes(), wgpu.BufferUsage.STORAGE)
         # the analytic spheres (SPRITE_DTYPE; None/empty = none) and the
         # PixelScene whose shade pass computes their AO/shadows per pixel
@@ -625,7 +647,8 @@ class Raster:
         every facet boundary of the opaque bodies -- half the strip on each
         side, so shared facet junctions ink once, not twice; resolution
         independent, like fresnel's `outline_width`; color only.  The
-        Raster needs the template (`edges=` at construction) for the ink."""
+        Raster needs the template(s) (`edges=` at construction) for the
+        ink."""
         enc = self.device.create_command_encoder()
         q_view = (
             target_view
@@ -811,7 +834,8 @@ class Raster:
             raise ValueError(f"vfov (vertical half-extent) must be > 0, got {vfov!r}")
         if edges and self._E == 0:
             raise ValueError(
-                "edges need the template: construct the Raster with edges=<Facets>"
+                "edges need the template(s): construct the Raster with "
+                "edges=<Facets or a sequence of them>"
             )
         if self._n_sprites and self._pixel is None:
             raise ValueError(
@@ -1394,7 +1418,7 @@ def render_rgba(
     light_scale: float = 1.0,
     sky: float = 0.0,
     opaque_bg: bool = False,
-    edges: Facets | None = None,
+    edges: "Facets | Sequence[Facets] | None" = None,
     edge_width: float = 0.05,
     device: wgpu.GPUDevice | None = None,
     sprites: np.ndarray | None = None,
@@ -1418,8 +1442,10 @@ def render_rgba(
     Any body with soup alpha < 1 (build_soup alphas) renders through the
     weighted-blended-OIT path and composites on the CPU; all-opaque soups
     take the single-pass quantizing path, bit for bit.  `edges` is the
-    soup's Facets template: passing it draws an `edge_width` SCENE-UNIT
-    wide black line centered on every facet boundary of the OPAQUE bodies
+    soup's polyhedron template -- ONE Facets or a SEQUENCE in uniq order
+    (the soup's global facet ids run over several; per-type scaled copies
+    of one template are exactly that): passing it draws an `edge_width`
+    SCENE-UNIT wide black line centered on every facet boundary of the OPAQUE bodies
     (an analytic per-fragment distance to the ORIGINAL hull polygon's edge
     lines in facet-plane coordinates, which the soup's fan triangles share;
     the pixel-area coverage is exact; color only).  A facet's own fan

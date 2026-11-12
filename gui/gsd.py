@@ -57,7 +57,11 @@ class GSDFrame:
     `n_frames`.  `box` is the configuration box [Lx, Ly, Lz, xy, xz, yz]
     (zeros when absent) -- the CELL the reader draws as a capsule outline
     by default (`scene_from(box=True)`): decoration around the bodies the
-    renderer still frames."""
+    renderer still frames.  `gsd_frame` is the frame's own `gsd.hoomd.Frame`
+    -- the WHOLE loaded frame (every `particles.*` property, the `log`
+    dict, `configuration`), materialized at read time so it stays readable
+    after the file closes: the expression-selection binding (`frame` in a
+    cell, see gui.edit) and any future frame stepping read it."""
 
     path: Path
     frame: int
@@ -68,6 +72,7 @@ class GSDFrame:
     tindex: np.ndarray
     templates: list
     box: np.ndarray
+    gsd_frame: object = None
 
     @property
     def n_types(self) -> int:
@@ -99,6 +104,15 @@ def _hoomd():
             "reading GSD needs the gsd package (uv add gsd / pip install gsd)"
         ) from e
     return gsd.hoomd
+
+
+# every per-particle property the HOOMD schema defines -- the reader draws
+# from position/orientation/typeid and materializes the rest at read time
+# so `GSDFrame.gsd_frame` stays fully readable after the file closes
+_PARTICLE_PROPERTIES = (
+    "position", "orientation", "typeid", "mass", "charge", "diameter",
+    "body", "moment_inertia", "velocity", "angmom", "image",
+)
 
 
 def shape_template(shape, type_name) -> object:
@@ -145,7 +159,9 @@ def read_frame(path, frame: int = -1) -> GSDFrame:
     ValueError for a file that holds no frames or a frame with no
     particles, IndexError for an out-of-range frame, and ValueError (from
     `shape_template`) for a shape ittyon cannot draw.  Orientations and
-    type ids default to identity and 0 when the frame carries none."""
+    type ids default to identity and 0 when the frame carries none.  The
+    file opens READ-ONLY (mode="r") and closes before returning; the
+    frame's data stays readable through `GSDFrame.gsd_frame`."""
     path = Path(path)
     hoomd = _hoomd()
     with hoomd.open(name=str(path), mode="r") as frames:
@@ -204,8 +220,14 @@ def read_frame(path, frame: int = -1) -> GSDFrame:
             if f.configuration.box is None
             else np.asarray(f.configuration.box, np.float64).reshape(6)
         )
+        # materialize every per-particle property and the log once, inside
+        # the open file: gsd caches each attribute's arrays on the Frame,
+        # so `gsd_frame` never re-reads the closed file
+        for name in _PARTICLE_PROPERTIES:
+            getattr(f.particles, name)
+        f.log  # noqa: B018 -- the read materializes the whole dict
         return GSDFrame(
-            path, i, n, names, pos, quat, tindex, templates, box
+            path, i, n, names, pos, quat, tindex, templates, box, f
         )
 
 
@@ -246,6 +268,8 @@ def scene_from(
     *,
     colors=None,
     alphas=None,
+    scales=None,
+    body_alphas=None,
     d_cut_diam=None,
     edges=False,
     edge_width=0.05,
@@ -253,11 +277,13 @@ def scene_from(
     device=None,
 ) -> Scene:
     """A `gui.Scene` over the `GSDFrame`: `colors` defaults to the type
-    palette (`type_colors`), `alphas` to all opaque; the rest are Scene's
-    own keyword arguments (`d_cut_diam` None = the ittyon default).  `box`
-    draws the frame's cell as a capsule outline (the default radius is
-    geometry.BOX_RADIUS_FRAC of the space diagonal) -- skipped for a flat
-    or absent box (a 2D frame carries Lz = 0)."""
+    palette (`type_colors`), `alphas` to all opaque; `scales`/`body_alphas`
+    are per-BODY overrides (one entry per particle -- the expression-edit
+    path: Scene scales each body's template and fixes its opacity); the
+    rest are Scene's own keyword arguments (`d_cut_diam` None = the ittyon
+    default).  `box` draws the frame's cell as a capsule outline (the
+    default radius is geometry.BOX_RADIUS_FRAC of the space diagonal) --
+    skipped for a flat or absent box (a 2D frame carries Lz = 0)."""
     n = frame.n_types
     colors = type_colors(n) if colors is None else colors
     if len(colors) != n:
@@ -275,6 +301,8 @@ def scene_from(
         frame.templates,
         colors,
         alphas,
+        scales=scales,
+        body_alphas=body_alphas,
         edges=bool(edges),
         edge_width=edge_width,
         capsules=capsules,
@@ -290,7 +318,9 @@ def view_gsd(path=None, frame: int = -1, *, colors=None, alphas=None,
     `path` None (the default) opens the native OS file dialog first
     (`pick_gsd`); a cancelled dialog returns None and opens nothing.
     Otherwise: read the trajectory's `frame` (default: the last) and hand
-    the scene to `gui.view`, the file name in the title bar.  `colors` /
+    the scene to `gui.view`, the file name in the title bar -- and the
+    GSDFrame to the window (`gsd_frame=`), so the Expression Selection
+    tile's `frame` binding reads the whole loaded frame.  `colors` /
     `alphas` override the per-type defaults; `box` draws the frame's cell
     as a capsule outline (the default radius; skipped for a flat or absent
     box); every other keyword goes to `gui.view` (edges, tiles, az, el,
@@ -309,6 +339,7 @@ def view_gsd(path=None, frame: int = -1, *, colors=None, alphas=None,
         alphas=alphas,
         capsules=capsules,
         title=g.path.name,
+        gsd_frame=g,
         **kwargs,
     )
     return g

@@ -127,6 +127,38 @@ def sphere(r: float) -> Sphere:
     return Sphere(r)
 
 
+def scale_template(t: "Facets | Sphere", s: float) -> "Facets | Sphere":
+    """`t` grown (or shrunk) by the factor `s` about its LOCAL ORIGIN -- the
+    rotation center, so a body at `pos` keeps its center: every surface
+    point moves along its own ray from the origin.  A scaled copy is again
+    one congruent template (its bodies one family), so the exact pair
+    physics needs no kernel changes: a Facets keeps its combinatorics
+    (faces, corner counts, unit normals -- offsets, centroids and r_b
+    scale) and a Sphere becomes `sphere(r * s)`; scaling is exact, not a
+    re-hull, though the two agree (tests assert it field for field).  This
+    is the whole mechanism behind per-BODY scale: split the bodies into
+    (template, scale) groups, one such copy each, and the scene stays
+    congruent-body exact at every size."""
+    s = float(s)
+    if not s > 0.0 or not np.isfinite(s):
+        raise ValueError(f"the scale factor must be a finite > 0 number, got {s!r}")
+    if isinstance(t, Sphere):
+        return Sphere(t.r * s)
+    if isinstance(t, Facets):
+        return Facets(
+            t.verts * s,
+            t.count,
+            t.normal,  # unit normals: unchanged by a similarity about the origin
+            t.offset * s,
+            t.centroid * s,
+            t.v * s,
+            t.faces,
+            t.tri_facet,
+            t.r_b * s,
+        )
+    raise TypeError(f"templates are Facets or Sphere, got {t!r}")
+
+
 def scene_templates(templates, tindex=None, n_types=None):
     """Normalize a scene's template argument: (uniq, type_tmpl).
 
@@ -250,16 +282,26 @@ def facet_corner_uv(fac: Facets) -> np.ndarray:
     return uv
 
 
-def facet_edge_table(fac: Facets) -> np.ndarray:
-    """The template facets' edge lines for the raster's facet outlines:
-    per facet E_max rows of (nx, ny, support, -) -- the unit INWARD in-plane
-    normal and support n.vertex of each polygon edge -- padding slots
-    carrying support = -1e30 (the shader strides by E_max; short tables
-    would read garbage).  Flat float32 (K * E_max * 4,) for the storage
-    buffer.  Rigid facet-plane coordinates: distances in (u, v) are world
-    distances on the facet, and the shader's screen gradient of the
-    interpolated uv turns them into exact perpendicular pixel distances."""
-    et = np.full((fac.K, fac.E, 4), -1e30, np.float32)
+def facet_edge_table(fac: Facets, E: int | None = None) -> np.ndarray:
+    """Facet-plane edge lines for the raster's facet outlines: per facet
+    `E` rows of (nx, ny, support, -) -- the unit INWARD in-plane normal and
+    support n.vertex of each polygon edge -- padding slots carrying support
+    = -1e30 (the shader strides by E; short tables, and the padding columns
+    a template with fewer corners than E adds, would read garbage; the
+    shader skips any row whose support is < -1e29).  `E` None is the
+    template's own `fac.E`; pass a wider stride to lay several templates'
+    tables end to end (one `edge_tab`, the soup's global facet ids already
+    running over templates in uniq order).  Flat float32 (K * E * 4,) for
+    the storage buffer.  Rigid facet-plane coordinates: distances in (u, v)
+    are world distances on the facet, and the shader's screen gradient of
+    the interpolated uv turns them into exact perpendicular pixel
+    distances."""
+    if E is None:
+        E = fac.E
+    E = int(E)
+    if E < fac.E:
+        raise ValueError(f"the edge-table stride E must be >= {fac.E}, got {E}")
+    et = np.full((fac.K, E, 4), -1e30, np.float32)
     for k in range(fac.K):
         P = (fac.verts[k, : fac.count[k]] - fac.centroid[k]) @ _basis(fac.normal[k]).T
         d = np.roll(P, -1, 0) - P  # CCW polygon edges

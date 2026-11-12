@@ -98,7 +98,7 @@ def main(argv=None):
 
     if args.view:
         from gui.scene import Scene
-        from gui.tiles import OpacityTile, RenderTile, Tile
+        from gui.tiles import RenderTile, Tile
         from gui.window import MainWindow
 
         class BondsTile(Tile):
@@ -191,8 +191,6 @@ def main(argv=None):
                     BondsTile(self._set_bonds, self._show, self._radius),
                     RenderTile(lambda w, h: self.scene.render(
                         self.viewer.cam.view(), self.viewer.cam.vfov, w, h)),
-                    OpacityTile(self.scene.alphas, on_change=self._set_alphas,
-                                colors=self.scene.colors),
                 ]
 
             def _set_bonds(self, on, radius):

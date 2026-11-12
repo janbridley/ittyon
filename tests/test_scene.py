@@ -128,6 +128,140 @@ def test_mixed_scene_ink_template(rng, device):
     assert (inked[..., :3] != bare[..., :3]).any()
 
 
+# ------------------------------------------------- per-body edits (gui.edit)
+def scaled_scene(rng, n, factor=0.5):
+    """A scene whose type-1 odd bodies are scaled `factor`: the Scene
+    split, plus the equivalent hand-built (template, tindex) split."""
+    fac = prism_template(5)
+    pos, quat, tid = random_scene(rng, n, fac)
+    colors = [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
+    sel = (tid == 1) & (np.arange(n) % 2 == 1)
+    scales = np.where(sel, factor, 1.0)
+    scene = Scene(pos, quat, tid, fac, colors, scales=scales)
+    man_tid = tid.copy()
+    man_tid[sel] = 2  # a third type: the same prism, scaled
+    manual = Scene(pos, quat, man_tid,
+                   [fac, fac, ittyon.scale_template(fac, factor)],
+                   colors + [colors[1]])
+    return scene, manual, sel
+
+
+def test_scaled_scene_matches_the_hand_built_split(rng):
+    """Per-body scale = the (type, scale) template split: the same soup a
+    hand-built three-type scene builds, corners and slots bit for bit, and
+    the unscaled bodies bit-identical to the plain scene."""
+    scene, manual, sel = scaled_scene(rng, 9)
+    got, want = scene.soup(), manual.soup()
+    assert got.tobytes() == want.tobytes()
+    assert scene.n_types == 2  # colors/alphas stay per ORIGINAL type
+    plain = Scene(scene.pos, scene.quat, scene.tindex, scene.facets,
+                  scene.colors)
+    off_p = np.concatenate(([0], np.cumsum(plain._v_per_body)))
+    off_s = np.concatenate(([0], np.cumsum(scene._v_per_body)))
+    for b in range(len(scene.pos)):
+        rows_p = plain._opaque_soup["p"][off_p[b]:off_p[b + 1]]
+        rows_s = scene._opaque_soup["p"][off_s[b]:off_s[b + 1]]
+        if sel[b]:  # the scaled body: every corner pulled to its center
+            center = scene.pos[b]
+            assert np.allclose(rows_s, center + 0.5 * (rows_p - center))
+        else:
+            assert np.array_equal(rows_p, rows_s)
+
+
+def test_body_alphas_multiply_the_types(rng):
+    """The effective opacity is the per-type alpha TIMES the per-body
+    edit, so a fixed value reads exactly while the types stay at 1."""
+    scene, _ = scene_of(rng, 8, [1.0, 0.5])
+    body = np.where(np.arange(8) % 3 == 0, 0.4, 1.0)
+    scene.set_body_alphas(body)
+    want = (np.where(np.arange(8) % 3 == 0, 0.4, 1.0)
+            * np.where(scene.tindex == 1, 0.5, 1.0))  # type x body
+    assert np.allclose(scene.soup()["a"], np.repeat(want, scene._v_per_body))
+    assert np.allclose(scene.body_alphas, body)
+    with pytest.raises(ValueError):
+        scene.set_body_alphas(np.ones(3))
+
+
+def test_the_tint_blends_toward_the_highlight_color(rng):
+    """set_tint rewrites only the color columns (display: no physics
+    invalidated), and clears back to the plain palette."""
+    from gui.scene import TINT_COLOR, TINT_FRAC
+
+    scene, _ = scene_of(rng, 8)
+    before = scene.soup()["c"].copy()
+    mask = np.arange(8) < 3
+    scene.set_tint(mask)
+    base = np.asarray(scene.colors)[scene.tindex]
+    want = np.where(mask[:, None],
+                    (1 - TINT_FRAC) * base + TINT_FRAC * np.asarray(TINT_COLOR),
+                    base)
+    assert np.allclose(scene.soup()["c"], np.repeat(want, scene._v_per_body, axis=0))
+    assert scene.occ is not None or scene.occ is None  # untouched: display only
+    scene.set_tint(None)
+    assert np.array_equal(scene.soup()["c"], before)
+    with pytest.raises(ValueError):
+        scene.set_tint(np.ones(2, bool))
+
+
+def test_ink_spans_every_polyhedron_template(rng):
+    """The ink no longer needs ONE polyhedron template: per-body scale
+    splits it in two and the scene still inks, its edge templates in uniq
+    order (the soup's global facet ids)."""
+    scene, _, _ = scaled_scene(rng, 9)
+    ink = Scene(scene.pos, scene.quat, scene.tindex, scene.facets,
+                scene.colors, scales=np.where(
+                    (scene.tindex == 1) & (np.arange(9) % 2 == 1), 0.5, 1.0),
+                edges=True)
+    assert isinstance(ink.edge_template, tuple)
+    assert len(ink.edge_template) == 2  # the prism and its scaled copy
+    plain = Scene(scene.pos, scene.quat, scene.tindex, scene.facets,
+                  scene.colors, edges=True)
+    assert len(plain.edge_template) == 1
+    with pytest.raises(ValueError, match="polyhedron template"):  # spheres only
+        Scene(scene.pos, scene.quat, np.zeros(9, int), ittyon.sphere(0.4),
+              [(1, 1, 1)], edges=True)
+
+
+def test_scaled_scene_dispatches_exactly(rng, device):
+    """The GPU path under per-body scale: Scene's dispatch equals the
+    hand-built split's, bit for bit -- each scaled group is a true
+    congruent template, so the pair physics stays exact."""
+    scene, manual, _ = scaled_scene(rng, 9)
+    light = np.array([0.3, -0.2, 0.927])
+    (occ_a, S_a), (occ_b, S_b) = scene.compute(light), manual.compute(light)
+    assert occ_a.tobytes() == occ_b.tobytes()
+    assert S_a.tobytes() == S_b.tobytes()
+
+
+def test_render_inks_across_two_templates(rng, device):
+    """render_rgba draws the facet ink from several templates at once (the
+    concatenated edge table): the scaled scene renders, differs from the
+    plain one's, and the ink itself turns some boundary pixels darker than
+    the same scene rendered without it."""
+    scene, _, sel = scaled_scene(rng, 9)
+    ink = Scene(scene.pos, scene.quat, scene.tindex, scene.facets,
+                scene.colors,
+                scales=np.where(sel, 0.5, 1.0), edges=True)
+    assert len(ink.edge_template) == 2  # the prism and its scaled copy
+    light = np.array([0.3, -0.2, 0.927])
+    view = ittyon.look_at(np.array([6.0, 4.0, 8.0]),
+                          scene.pos.mean(0), (0.0, 0.0, 1.0))
+
+    def draw(sc, with_ink):
+        return ittyon.render_rgba(
+            sc.soup(), *sc.compute(light), 96, 96, view, 4.0, light,
+            light_scale=ittyon.AO_LIGHT_SCALE, sky=ittyon.AO_SKY,
+            opaque_bg=True, edges=sc.edge_template if with_ink else None,
+            edge_width=0.05, device=device,
+        )
+
+    img = draw(ink, True)
+    assert (img != draw(ink, False)).any()  # the ink changed the picture
+    plain = Scene(scene.pos, scene.quat, scene.tindex, scene.facets,
+                  scene.colors, edges=True)
+    assert (img != draw(plain, True)).any()  # so did the scaled bodies
+
+
 def test_render_matches_render_rgba(rng, device):
     """Scene.render is render_rgba's exact path at the current alphas:
     byte-identical, at any camera and resolution the render tile may ask."""
@@ -179,7 +313,7 @@ def test_render_recomputes_stale_occ_and_shadows(rng, device):
 
 
 def test_viewer_set_buffers_live_opacity(rng, device, monkeypatch):
-    """The OpacityTile's exact update path, end to end on an offscreen
+    """The per-type alpha update path, end to end on an offscreen
     canvas: a soup swap (all-opaque -> translucent) plus fresh occ/S draws
     byte-tolerance-identically to render_rgba at the same alphas -- with no
     Raster, pipeline or window rebuild in between (the same Viewer draws

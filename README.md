@@ -370,7 +370,7 @@ wide, the sidebar itself defaults to `WIDTH_CHARS` = 30 characters — so the la
 scales with the font and the display.
 
 ```python
-from gui import MainWindow, OpacityTile, RenderTile, Scene, TextTile, Tile, view
+from gui import MainWindow, RenderTile, Scene, TextTile, Tile, view
 import wx
 
 view(pos, quat, typeid, fac, colors, tiles=False)  # plain view-only window
@@ -378,7 +378,8 @@ view(pos, quat, typeid, fac, colors)  # canvas + standard sidebar
 
 scene = Scene(pos, quat, typeid, fac, colors, alphas)  # the window's scene binding
 win = MainWindow(scene, tiles=[TextTile("drag orbits; the wheel zooms")])
-win.sidebar.add(OpacityTile(scene.alphas, on_change=my_handler, colors=colors))
+win.sidebar.add(RenderTile(lambda w, h: scene.render(win.viewer.cam.view(),
+                                                     win.viewer.cam.vfov, w, h)))
 win.run()
 
 
@@ -398,22 +399,50 @@ The standard set (mounted by default, wired to the window's `scene` and `viewer`
   button that opens the **native OS file dialog**, and one status line with the body counts
   or the read error. The chosen frame swaps into the **live window** (`MainWindow.load` → a
   new `Raster` at any vertex count, the camera keeping its vantage and re-framing on the new
-  extent, the OpacityTile rebuilt for the new types — nothing closes); a read error stays on
-  the status line.
+  extent — nothing closes; the per-body edits and the selection reset, the cell text stays);
+  a read error stays on the status line. The reader opens every trajectory **read-only**
+  (`mode="r"`, pinned by a test) and keeps the frame's own `gsd.hoomd.Frame` object
+  (`GSDFrame.gsd_frame`, every `particles.*` property and the `log` dict materialized at
+  read time) — the expression cell's `frame` binding, never a re-read.
 - **`RenderTile`** — two text boxes for the resolution and a *Render PNG…* button that
   renders through `scene.render` at the **current camera** (`render_rgba`'s exact path,
   fresh shadows for the view's key light) and saves it where an OS save dialog says
   (`ittyon.write_png`, stdlib; a cancelled dialog cancels the render; the outcome is
   reported inside the tile). `fov` stays the vertical half-extent, so a render whose
   aspect differs from the window shows more or less sideways, as OVITO renders.
-- **`OpacityTile`** — one slider per particle type (a color swatch each), the per-type
-  `alphas` of `build_soup`/`compute`. While a slider drags, only the soup's display
-  alphas are re-uploaded (`Raster.set_soup`: one buffer write, no pipeline churn); when
-  the gesture settles, the AO + shadow dispatch re-runs so the one-alpha physics —
+- **`ExpressionSelectionTile`** (from `gui.edit`) — a multi-line **cell of Python**
+  whose *last expression* is the selection: one boolean per particle, evaluated by
+  `gui.expr.evaluate` with `frame` (the whole loaded `gsd.hoomd.Frame` —
+  `frame.particles.typeid`, `frame.particles.mass`, `frame.log['grain/polar_deg']`,
+  whatever the file holds), `np` and `N` bound. The cell runs **live**: once at mount,
+  again 0.35 s after every burst of typing (Ctrl+Enter or the *Run now* button runs it
+  immediately; plain Enter makes a newline), the status line saying `n / N selected` or
+  the error — and while a half-typed cell errors, the **last good selection stays in
+  force**. A *highlight* checkbox (on by default) tints the selection 65 % toward
+  `#F9F871` — display only, one color-column upload, no physics. The cell is **real
+  Python in process**: statements may precede the selecting expression, and the trust
+  model is the same as running any script on your own data.
+- **`ModifyPropertyTile`** (from `gui.edit`) — one **fixed value** for one property,
+  made **live** on the current selection by an explicit Apply: *scale* (a factor of the
+  body size) or *opacity* (0…1). From then on the edit **follows the selection** — the
+  OVITO pipeline behavior: every new mask the cell selects re-derives the live value
+  onto it (`gui.edit.SceneEdits`), the selection that lost it gives it back, values
+  never compound, and Reset clears the live state. Values are typed and validated on
+  Apply — no sliders. **Scale keeps the physics exact**: each (type, scale) group
+  becomes its own congruent template (`ittyon.scale_template` — the scaled copy of a
+  template is a template), so the AO/shadow pair kernels meet true geometry at true
+  sizes; the edit rebuilds the scene once through the same live-swap path a file load
+  takes, holding the framing (`Viewer.set_scene(reframe=False)`). **Opacity is a fixed
+  per-particle value**: the per-type alphas stay at 1, the edit writes the per-body
+  array (`Scene.set_body_alphas`), and one re-dispatch makes the one-alpha physics —
   translucent occluders weighting the occlusion product, translucent blockers
-  transmitting `1 − alpha` of the shadow light — matches the display again. The
-  transient is the same deal as the window's frozen shadows while orbiting: exact at
-  settle.
+  transmitting `1 − alpha` of the shadow light — match the display again.
+
+The pair rides in **every window with a sidebar** — custom `tiles=[...]` lists and
+subclass overrides of `default_tiles` included (`MainWindow._install` appends it when
+the list omits it, never duplicating; `sidebar.remove` opts a window out), and a file
+load re-runs the whole standing pipeline on the new frame: the cell re-selects, the
+live edits re-derive onto that selection, one scene build carries both.
 
 ### GSD trajectories (`gui.gsd`, `uv sync --group view`)
 

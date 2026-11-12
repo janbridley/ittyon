@@ -1,13 +1,11 @@
 """The sidebar and its tiles: the swappable-tile API on a real wx window
-(add/insert/remove/replace/move/clear, the two shipped widgets), plus the
+(add/insert/remove/replace/move/clear, the shipped widgets), plus the
 pure helpers, which run without a display.
 
 wx widgets need a window server; on headless machines wx.App raises
 SystemExit at creation, and every widget test skips.  The pure-logic
-tests below it (resolution parsing, slider mapping, callback protocol)
+tests below it (resolution and value parsing, callback protocols)
 run everywhere and drive the same code paths."""
-
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -15,7 +13,6 @@ import pytest
 wx = pytest.importorskip("wx")
 
 from gui import (  # noqa: E402
-    OpacityTile,
     RenderTile,
     Sidebar,
     TextTile,
@@ -52,41 +49,6 @@ def test_parse_resolution_accepts_dirty_ints():
             RenderTile.parse_resolution(*bad)
 
 
-def test_slider_mapping_round_trips():
-    for alpha in (0.0, 0.05, 0.5, 0.999, 1.0):
-        assert OpacityTile.from_slider(OpacityTile.to_slider(alpha)) == alpha
-    assert OpacityTile.to_slider(2.0) == OpacityTile.STEPS  # clamped in
-    assert OpacityTile.from_slider(10**7) == 1.0
-
-
-def test_opacity_tile_protocol_without_widgets():
-    """The callback protocol, driven straight through the handlers: every
-    drag tick announces settled=False, the settle timer (or a thumb
-    release) announces settled=True once, and a gesture that ends where it
-    started announces no redundant settle."""
-    heard = []
-    tile = OpacityTile([1.0, 0.05], on_change=lambda a, s: heard.append((a, s)))
-    tile._sliders = [SimpleNamespace(GetValue=lambda v=v: v) for v in (1000, 500)]
-    tile._values = [SimpleNamespace(SetLabel=lambda lbl, i=i: None)
-                    for i in range(2)]
-    tile._on_slider(None)  # a drag tick: type 1 slid to 0.5
-    assert heard == [([1.0, 0.5], False)]
-    tile._release(None)  # the thumb released: one settled announcement
-    assert heard[-1] == ([1.0, 0.5], True)
-    tile._on_slider(None)  # slid again, to the same values: the tick is
-    tile._release(None)  # still transient, but no second settled echo
-    assert heard == [([1.0, 0.5], False), ([1.0, 0.5], True), ([1.0, 0.5], False)]
-    assert tile.alphas == [1.0, 0.5]
-
-
-def test_opacity_tile_without_callback_stays_silent():
-    tile = OpacityTile([1.0, 1.0])  # display-only: on_change is None
-    tile._sliders = [SimpleNamespace(GetValue=lambda: 400)]
-    tile._values = [SimpleNamespace(SetLabel=lambda lbl: None)]
-    tile._on_slider(None)
-    tile._release(None)  # must not raise
-
-
 # ---------------------------------------------------------- widget-level wx
 def test_sidebar_measures_and_never_scrolls_sideways(sidebar):
     """The typographic ruler is real (char and row in device pixels) and
@@ -108,7 +70,7 @@ def test_nothing_overhangs_the_right_edge(sidebar):
     of tiles, nothing is wider than the client area."""
     sidebar.add(TextTile("x" * 120))
     sidebar.add(RenderTile(lambda w, h: None))
-    sidebar.add(OpacityTile([1.0, 0.05, 0.5, 0.9]))
+    sidebar.add(TextTile("y" * 90, rows=3))
     sidebar._relayout()
     assert sidebar.GetVirtualSize().width <= sidebar.GetClientSize().width + 1
     for tile in sidebar.tiles:
@@ -132,7 +94,7 @@ def test_tile_rides_in_a_rounded_frame(sidebar):
     """The tile rides in a drawn TileFrame under a bold heading: the
     heading the Sidebar builds is the frame's FIRST child, the content
     window it returned the second (TextTile(text, title): content first,
-    title second -- RenderTile and OpacityTile take theirs the same way)."""
+    title second -- RenderTile takes its the same way)."""
     tile = TextTile("hi", "Notes")
     sidebar.add(tile)
     assert isinstance(tile.holder, TileFrame)
@@ -219,22 +181,6 @@ def test_render_tile_builds_controls_and_reports(sidebar):
     assert tile._note.GetLabel().startswith("wrote /tmp/ittyon-test-tile.png")
     with open("/tmp/ittyon-test-tile.png", "rb") as fh:  # a real PNG
         assert fh.read(8) == b"\x89PNG\r\n\x1a\n"
-
-
-def test_opacity_tile_builds_one_slider_per_type(sidebar):
-    heard = []
-    tile = OpacityTile(
-        [1.0, 0.05], on_change=lambda a, s: heard.append((list(a), s)),
-        colors=[(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)],
-    )
-    sidebar.add(tile)
-    assert len(tile._sliders) == 2
-    assert tile._sliders[0].GetValue() == OpacityTile.STEPS  # 1.00
-    assert tile._sliders[1].GetValue() == round(0.05 * OpacityTile.STEPS)
-    tile._sliders[1].SetValue(0)
-    tile._on_slider(None)
-    tile._release(None)
-    assert heard[-1] == ([1.0, 0.0], True)
 
 
 def test_custom_tile_subclass(sidebar):

@@ -223,6 +223,56 @@ def test_scene_from_binds_the_frame(tmp_path):
         scene_from(g, colors=[(1, 0, 0)])
 
 
+def test_the_whole_frame_survives_the_close(tmp_path):
+    """The reader keeps the gsd frame itself: every particle property and
+    the log dict stay readable after the file closed -- the expression
+    tile's `frame` binding, never a re-read."""
+    f = mixed_frame()
+    f.particles.mass = np.linspace(0.5, 2.0, 5)
+    f.log["grain/polar_deg"] = np.linspace(0.0, 90.0, 5)
+    g = read_frame(write_gsd(tmp_path / "logged.gsd", [f]))
+    assert g.gsd_frame is not None
+    assert np.allclose(g.gsd_frame.particles.mass, np.linspace(0.5, 2.0, 5))
+    assert np.allclose(g.gsd_frame.log["grain/polar_deg"], np.linspace(0, 90, 5))
+    assert g.gsd_frame.configuration.box.tolist() == [8.0] * 3 + [0.0] * 3
+    assert g.gsd_frame.particles.typeid.tolist() == g.tindex.tolist()
+
+
+def test_read_frame_opens_the_file_read_only(tmp_path, monkeypatch):
+    """The one mode a viewer may open a trajectory in: read-only, every
+    time (the regression guard for the future trajectory stepping)."""
+    p = write_gsd(tmp_path / "ro.gsd", [mixed_frame()])
+    modes = []
+    opened = gh.open
+
+    def spy(name, mode="rb", **kw):
+        modes.append(mode)
+        return opened(name, mode, **kw)
+
+    monkeypatch.setattr(gh, "open", spy)
+    read_frame(p)
+    assert modes == ["r"]
+
+
+def test_scene_from_carries_the_per_body_edits(tmp_path):
+    """`scales`/`body_alphas` reach the Scene: the scaled body's corners
+    shrink about its center, the fixed opacity lands on its sprite/soup
+    row, and the types stay the ORIGINAL three (colors and the palette
+    never split)."""
+    g = read_frame(write_gsd(tmp_path / "e.gsd", [mixed_frame()]))
+    mask = np.array([True] + [False] * 4)
+    s = scene_from(g, scales=np.where(mask, 0.5, 1.0),
+                   body_alphas=np.where(mask, 0.25, 1.0))
+    assert s.n_types == 3 and len(s.colors) == 3  # the original palette
+    # every body of the sphere types keeps radius 1 (type 0 scaled 0.5 ->
+    # radius 0.5 where selected: body 0 is a sphere, the only one selected)
+    assert np.isclose(s.sprites()["r"][0], 0.5)
+    assert np.allclose(s.body_alphas, np.where(mask, 0.25, 1.0))
+    # the selection edits ride the soup: body 0 has no triangles (sphere),
+    # so compare the ALPHA path through the sprites
+    assert np.isclose(s.sprites()["a"][0], 0.25)
+
+
 def test_scene_from_sphere_scene_has_no_soup(tmp_path):
     f = gh.Frame()
     f.particles.N = 4

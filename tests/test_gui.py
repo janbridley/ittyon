@@ -388,7 +388,7 @@ def test_viewer_mixed_scene_offscreen(rng, device):
     )
     assert ((got[..., 3] > 0) == (want[..., 3] > 0)).mean() > 0.99
     assert np.abs(got.astype(int) - want.astype(int)).max() <= 1
-    # the OpacityTile's round trip: ghosted -> opaque -> ghosted again,
+    # the alpha round trip: ghosted -> opaque -> ghosted again,
     # each settle swapping the buffers in place.  The reversed opaque
     # prefix shrinks to nothing and regrows -- it must survive an empty
     # prefix (no zero-byte writes) and a grown one (a buffer sized for

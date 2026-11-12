@@ -31,9 +31,11 @@ from ittyon import (
 )
 
 from .camera import AZ0, EL0, OrbitCamera
+from .edit import ExpressionSelectionTile, ModifyPropertyTile, SceneEdits
+from .expr import evaluate
 from .scene import Scene
 from .sidebar import Sidebar
-from .tiles import OpacityTile, RenderTile
+from .tiles import RenderTile
 
 SETTLE = 0.15  # s without navigation before shadows are refreshed
 
@@ -255,18 +257,21 @@ class Viewer:
         pixels=None,
         edges=None,
         edge_width=None,
+        reframe=True,
     ):
         """Swap the WHOLE scene: a new Raster at the new buffers -- any
         vertex count, unlike `set_buffers`, which may only rewrite the
         current one's contents.  The camera keeps its vantage (az/el) and
-        is re-framed on the new extent (center, distance, vfov), so pass
-        `occ`/`S` at the CURRENT light (the re-frame does not turn it);
-        `shadows`/`pixels` re-bind to the new scene, `capsules` swaps the
-        analytic overlay (no physics), and one defensive shadow refresh
-        still runs at the next frame.  `edges` re-binds the ink exactly
-        like the constructor (a Facets turns it on for that template, None
-        turns it off); `edge_width` overrides the width.  The next frame
-        draws the new scene."""
+        by default is re-framed on the new extent (center, distance,
+        vfov), so pass `occ`/`S` at the CURRENT light (the re-frame does
+        not turn it); `reframe=False` keeps the framing too -- for edit
+        rebuilds of the SAME data, where a jump would annoy more than a
+        clipped edge.  `shadows`/`pixels` re-bind to the new scene,
+        `capsules` swaps the analytic overlay (no physics), and one
+        defensive shadow refresh still runs at the next frame.  `edges`
+        re-binds the ink exactly like the constructor (a Facets turns it
+        on for that template, None turns it off); `edge_width` overrides
+        the width.  The next frame draws the new scene."""
         n_sprites = 0 if sprites is None else len(sprites)
         if not len(soup) and not n_sprites:
             raise ValueError("empty scene: no bodies to view")
@@ -276,7 +281,8 @@ class Viewer:
         width = self._edges[1] if edge_width is None else edge_width
         self._edges = (edges is not None, width)
         corners, center, diag = _scene_extent(soup, sprites, capsules)
-        self.cam.center, self.cam.dist = center, 2.0 * diag
+        if reframe:
+            self.cam.center, self.cam.dist = center, 2.0 * diag
         self.raster = Raster(
             soup,
             occ,
@@ -289,8 +295,9 @@ class Viewer:
             capsules=capsules,
             pixel=pixels(key_light_dir(self.cam.view())) if pixels else None,
         )
-        cw, ch = self.canvas.get_logical_size()
-        self.cam.vfov = self._frame(corners, cw / ch if ch else 1.0)
+        if reframe:
+            cw, ch = self.canvas.get_logical_size()
+            self.cam.vfov = self._frame(corners, cw / ch if ch else 1.0)
         self._stale = shadows is not None  # one defensive refresh next frame
         self._dragging = False  # a drag across a swap would fight the camera
         self.canvas.request_draw()
@@ -328,19 +335,26 @@ class MainWindow(wx.Frame):
 
     `scene` (gui.scene.Scene) supplies the buffers and dispatches;
     `tiles` picks the sidebar's content: None installs the standard set
-    (RenderTile + OpacityTile, wired to the scene), a list of Tile
-    objects is mounted as given, an empty list leaves the sidebar empty.
-    `sidebar_width` is pixels, or None (default) for the font-derived
-    width (30 monospace characters, gui.sidebar.WIDTH_CHARS).  Extra
-    keyword arguments go to the Viewer (az, el, max_fps, sky, ...).
-    Public and ready for custom tiles: `viewer`, `scene`, `sidebar`,
-    `canvas`."""
+    (GSDTile + RenderTile, wired to the window), a list of Tile objects
+    is mounted as given, an empty list leaves just the pair below.  In
+    EVERY case the Expression Selection / Modify Property pair rides
+    along too (appended when the list omits it -- the standing
+    select-then-edit pipeline; remove it from the sidebar to opt out).
+    `frame` (optional) is the `gui.gsd.GSDFrame` the scene was built from
+    -- the loaded frame the expression cells and edits read (view_gsd
+    passes it; a scene with no GSD data behind it leaves those tiles
+    waiting for a file).  `sidebar_width` is pixels, or None (default)
+    for the font-derived width (30 monospace characters,
+    gui.sidebar.WIDTH_CHARS).  Extra keyword arguments go to the Viewer
+    (az, el, max_fps, sky, ...).  Public and ready for custom tiles:
+    `viewer`, `scene`, `sidebar`, `canvas`."""
 
     def __init__(
         self,
         scene,
         tiles=None,
         *,
+        frame=None,
         title="ittyon",
         size=(1180, 720),
         sidebar_width=None,
@@ -349,6 +363,13 @@ class MainWindow(wx.Frame):
         ensure_app()  # a frame needs an application that STAYS referenced
         super().__init__(None, title=title, size=size)
         self.scene = scene
+        # the loaded GSD frame and the per-body edit state (None until a
+        # GSDFrame arrives: the expression/modify tiles wait for it)
+        self._frame = None
+        self.edits = SceneEdits(len(scene.pos)) if frame is not None else None
+        self._highlight = False
+        if frame is not None:
+            self._frame = frame
         self.sidebar = Sidebar(self, width=sidebar_width)
         from rendercanvas.wx import RenderWidget  # the embeddable canvas
 
@@ -397,7 +418,11 @@ class MainWindow(wx.Frame):
         none (the plain view-only window, as gui.view documents), a list ->
         as given.  Reject anything else with a clear message: a bool other
         than False here used to half-build the frame and crash wx at
-        teardown."""
+        teardown.  Whatever the list holds, the Expression Selection /
+        Modify Property pair rides in EVERY window with a sidebar (the
+        standing select-then-edit pipeline) -- appended when the caller's
+        tiles omit it, never duplicated; remove it from the sidebar to
+        opt a window out."""
         if tiles is None:
             tiles = self.default_tiles()
         elif tiles is False:
@@ -411,12 +436,27 @@ class MainWindow(wx.Frame):
             ) from e
         for tile in tiles:
             self.sidebar.add(tile)
+        for tile in self._missing_pair(tiles):
+            self.sidebar.add(tile)
+
+    def _missing_pair(self, tiles):
+        """The select/edit tiles `tiles` omits (in mount order): the pair
+        every window carries unless the caller brought their own."""
+        pair = []
+        if not any(isinstance(t, ExpressionSelectionTile) for t in tiles):
+            pair.append(ExpressionSelectionTile(
+                self._run_cell, self._on_select, self._on_highlight))
+        if not any(isinstance(t, ModifyPropertyTile) for t in tiles):
+            pair.append(ModifyPropertyTile(self._on_modify, self._on_reset_edits))
+        return pair
 
     def default_tiles(self):
         """The standard sidebar, wired to this window's scene and viewer:
         the GSD loader on top (OS open dialog -> `load` swaps the scene in
-        the live window), the render controls below, then the per-type
-        opacity sliders."""
+        the live window), then the render controls.  The Expression
+        Selection / Modify Property pair (gui.edit) is appended by
+        `_install` to EVERY window -- the standing select-then-edit
+        pipeline -- so subclasses overriding this method get it too."""
         from .gsd import GSDTile  # late: gsd imports this module
 
         return [
@@ -427,23 +467,17 @@ class MainWindow(wx.Frame):
                 ),
                 title="Render",
             ),
-            OpacityTile(
-                self.scene.alphas,
-                on_change=self._set_alphas,
-                colors=self.scene.colors,
-                title="Opacity",
-            ),
         ]
 
     # ------------------------------------------------------------ the loads
-    def load(self, scene, *, title=None):
+    def load(self, scene, *, title=None, reframe=True):
         """Swap `scene` into the LIVE window: the Viewer gets a new Raster
-        (any vertex count), the camera keeps its vantage and re-frames on
-        the new extent, and the standard OpacityTile is rebuilt for the new
-        types -- no window is closed, the canvas keeps its event surface.
-        `title` (optional) renames the frame, e.g. to the loaded file's
-        name.  The sidebar's tiles read this window's scene/viewer
-        dynamically, so every mounted tile follows the swap."""
+        (any vertex count), the camera keeps its vantage and (unless
+        `reframe=False`) re-frames on the new extent -- no window is
+        closed, the canvas keeps its event surface.  `title` (optional)
+        renames the frame, e.g. to the loaded file's name.  The sidebar's
+        tiles read this window's scene/viewer dynamically, so every
+        mounted tile follows the swap."""
         light = self.viewer.light  # az/el survive the re-frame, so the
         occ, S = scene.compute(light)  # buffers are computed at the light
         sprites = scene.sprites()  # the set_scene call re-frames under
@@ -457,53 +491,135 @@ class MainWindow(wx.Frame):
             capsules=scene.capsules if len(scene.capsules) else None,
             edges=scene.edge_template,
             edge_width=scene.edge_width,
+            reframe=reframe,
         )
         self.scene = scene
         if title is not None:
             self.SetTitle(str(title))
-        for tile in self.sidebar.tiles:  # the per-type sliders: new types
-            if isinstance(tile, OpacityTile):
-                self.sidebar.replace(
-                    tile,
-                    OpacityTile(
-                        scene.alphas,
-                        on_change=self._set_alphas,
-                        colors=scene.colors,
-                        title=tile.title,
-                    ),
-                )
-                break
 
     def _load_gsd(self, frame):
         """The GSDTile's callback: a GSDFrame -> the Scene it describes
-        (the type palette, all opaque) swapped into the live window, the
-        file's name in the title bar."""
+        swapped into the live window, the file's name in the title bar.
+        The frame becomes the LOADED frame and the whole pipeline re-runs
+        on it: the cell (already live) re-selects, the LIVE edits
+        re-derive onto that selection (their values survive the file --
+        the pipeline is the same, the data under it is new), and one
+        scene build carries both."""
         from .gsd import scene_from  # late: gsd imports this module
 
+        self._frame = frame
+        live = dict(self.edits.live) if self.edits is not None else {}
+        self.edits = SceneEdits(len(frame.pos))
+        self.edits.live = live
+        mask, self._highlight = None, False
+        for tile in self.sidebar.tiles:
+            if isinstance(tile, ExpressionSelectionTile):
+                mask = tile.evaluate_current()  # the cell, re-run silently
+                self._highlight = tile.highlight and mask is not None
+            elif isinstance(tile, ModifyPropertyTile):
+                tile.say(self.edits.summary())
+        if mask is None:
+            self.edits.clear_selection()  # a failed cell edits nothing
+        else:
+            self.edits.select(mask)  # re-derives the live ops
         self.load(
-            scene_from(frame, device=self.scene.device), title=frame.path.name
+            scene_from(frame, device=self.scene.device, **self.edits.scene_kwargs()),
+            title=frame.path.name,
+        )
+        self._apply_tint()
+
+    # -------------------------------------------------- select and modify
+    def _run_cell(self, code):
+        """The expression tile's evaluator: run one cell of Python against
+        the LOADED frame (gui.expr.evaluate; `frame`, `np`, `N` bound)."""
+        if self._frame is None:
+            raise ValueError("no GSD data: open a trajectory in the GSD tile")
+        return evaluate(code, self._frame.gsd_frame)
+
+    def _on_select(self, mask, highlight):
+        """A cell ran (live, by hand, or Ctrl+Enter): the mask becomes the
+        selection, the LIVE edits re-derive onto it (the pipeline follows
+        the selection), and the highlight follows the checkbox."""
+        if self.edits is None:
+            return
+        self.edits.select(mask)
+        self._highlight = bool(highlight)
+        self._push_edits()
+        self._apply_tint()
+
+    def _on_highlight(self, on):
+        """The highlight checkbox alone: a display change, nothing else."""
+        self._highlight = bool(on)
+        self._apply_tint()
+
+    def _apply_tint(self):
+        """(Re)apply or clear the selection highlight on the current scene
+        and selection: a color-column rewrite, one soup/sprite upload."""
+        mask = self.edits.selection if self.edits is not None else None
+        if self._highlight and mask is not None and mask.any():
+            self.scene.set_tint(mask)
+        else:
+            self.scene.set_tint()
+        sprites = self.scene.sprites()
+        self.viewer.set_buffers(soup=self.scene.soup(),
+                                sprites=sprites if len(sprites) else None)
+
+    def _push_edits(self, reframe=False):
+        """Push the edits to the screen: a live scale rebuilds the scene
+        (each (type, scale) group its own exact template; the framing
+        holds unless `reframe`), a live opacity rewrites the per-body
+        alphas (one dispatch, no rebuild).  The modify tile's status line
+        follows."""
+        kwargs = self.edits.scene_kwargs()
+        if "scales" in kwargs:
+            self.load(self._rebuild_scene(), reframe=reframe)
+            self._apply_tint()
+        elif "body_alphas" in kwargs:
+            self.scene.set_body_alphas(self.edits.alphas)
+            sprites = self.scene.sprites()
+            occ, S = self.scene.compute(self.viewer.light)
+            self.viewer.set_buffers(
+                self.scene.soup(), occ, S,
+                sprites=sprites if len(sprites) else None,
+            )
+        for tile in self.sidebar.tiles:
+            if isinstance(tile, ModifyPropertyTile):
+                tile.say(self.edits.summary())
+
+    def _rebuild_scene(self):
+        """The loaded frame back through `scene_from`, carrying the edits
+        (scale groups become their own exact templates; fixed opacities
+        ride the per-body alphas)."""
+        from .gsd import scene_from  # late: gsd imports this module
+
+        return scene_from(
+            self._frame, device=self.scene.device, **self.edits.scene_kwargs()
         )
 
-    def _set_alphas(self, alphas, settled):
-        """The OpacityTile's callback.  Transient ticks rewrite only the
-        soup's display alphas (one buffer upload); a settled gesture
-        re-runs the dispatch so the one-alpha physics -- translucent
-        occluders weighting the AO product, translucent blockers
-        transmitting 1-alpha of the shadow light -- matches the display
-        again.  The transient is the same deal as the window's frozen
-        shadows while orbiting: exact at settle."""
-        self.scene.set_alphas(alphas)
-        sprites = self.scene.sprites()
-        if not settled:
-            self.viewer.set_buffers(soup=self.scene.soup(),
-                                    sprites=sprites if len(sprites) else None)
-        else:
-            # the PixelScene's per-body alphas went stale with the soup's:
-            # rebuild it at the next refresh (the light has not moved)
-            self.scene._pixel = None
-            occ, S = self.scene.compute(self.viewer.light)
-            self.viewer.set_buffers(self.scene.soup(), occ, S,
-                                    sprites=sprites if len(sprites) else None)
+    def _on_modify(self, op, value):
+        """The modify tile's callback -> the status line it shows: make
+        (`op`, `value`) LIVE on the current selection (Apply), then push.
+        From here on every selection change re-derives it."""
+        if self._frame is None or self.edits is None:
+            return "no GSD data: open a trajectory in the GSD tile"
+        try:
+            count = self.edits.apply(op, value)
+        except ValueError as e:
+            return str(e)
+        self._push_edits()
+        self._apply_tint()
+        unit = "x" if op == "scale" else ""
+        return f"{op} {unit}{value:g} live on {count} of {self.edits.n} bodies"
+
+    def _on_reset_edits(self):
+        """The modify tile's Reset: every live edit gone, the selection
+        and the cell stay, the plain frame back."""
+        if self._frame is None or self.edits is None:
+            return "no GSD data: open a trajectory in the GSD tile"
+        self.edits.reset()
+        self.load(self._rebuild_scene())
+        self._apply_tint()
+        return "cleared every edit"
 
     def _on_close(self, event):
         try:  # stop the canvas' draws before the frame goes
@@ -523,6 +639,7 @@ def view(
     edges=None,
     capsules=None,
     tiles=None,
+    gsd_frame=None,
     **kwargs,
 ):
     """Open the interactive orthographic window (rendercanvas "wx" backend)
@@ -532,16 +649,22 @@ def view(
     arguments).  The window is the render canvas with the tile sidebar on
     its right (gui.Sidebar): `tiles=None` (default) installs the standard
     set -- RenderTile (resolution boxes + a render-to-PNG button with an
-    OS save dialog) and OpacityTile (one opacity slider per particle
-    type) -- a list of gui.Tile objects is mounted as given (tiles that
-    need the viewer want their own MainWindow), and `tiles=False` opens
-    the plain view-only window, no sidebar.  `edges=True` turns on the
-    facet-boundary ink for this template at `edge_width` scene units.
-    `capsules` (build_capsules' array) rides along as the analytic overlay
-    it is: exact spherocylinders, no physics, framed with the scene."""
+    OS save dialog) over the GSD loader -- and EVERY window with a
+    sidebar also carries the Expression Selection and Modify Property
+    tiles (a live cell of Python selects particles as you type; Apply
+    makes a fixed scale or opacity follow that selection); a list of
+    gui.Tile objects is mounted as given with that pair appended, and
+    `tiles=False` opens the plain view-only window, no sidebar.
+    `gsd_frame` (optional) is the `gui.gsd.GSDFrame` behind the scene --
+    pass it (as view_gsd does) and the expression cells have their
+    `frame` binding.  `edges=True` turns on the facet-boundary ink for
+    this template at `edge_width` scene units.  `capsules`
+    (build_capsules' array) rides along as the analytic overlay it is:
+    exact spherocylinders, no physics, framed with the scene."""
     from rendercanvas.wx import loop
 
     device = kwargs.pop("device", None)
+    gsd_frame = kwargs.pop("gsd_frame", None)
     d_cut_diam = kwargs.pop("d_cut_diam", AO_CUTOFF_DIAM)
     edge_width = kwargs.pop("edge_width", 0.05)  # the ink's one source of
     scene = Scene(  # truth: both paths below re-inject it into the Viewer
@@ -570,5 +693,5 @@ def view(
                capsules=scene.capsules if len(scene.capsules) else None,
                **kwargs)
     else:
-        MainWindow(scene, tiles=tiles, **kwargs)
+        MainWindow(scene, tiles=tiles, frame=gsd_frame, **kwargs)
     loop.run()

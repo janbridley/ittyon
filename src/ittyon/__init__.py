@@ -14,6 +14,7 @@ from .geometry import (
     extract_facets,
     facet_corner_uv,
     facet_edge_table,
+    scale_template,
     scene_templates,
     sphere,
 )
