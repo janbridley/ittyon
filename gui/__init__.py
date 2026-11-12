@@ -13,7 +13,7 @@ RenderCanvas), `MainWindow` (canvas + `Sidebar` in one wx frame),
 swappable tiles themselves -- subclass `Tile` to add your own panel.
 """
 
-from .camera import AZ0, EL0, WHEEL_RATE, OrbitCamera
+from .camera import AZ0, EL0, WHEEL_RATE, OrbitCamera, Turntable4D
 from .edit import (
     ExpressionSelectionTile,
     ModifyPropertyTile,
@@ -29,9 +29,10 @@ from .gsd import (
     type_colors,
     view_gsd,
 )
-from .scene import Scene
+from .scene import Scene, Scene4D
 from .sidebar import Sidebar, TileFrame, Units
 from .tiles import RenderTile, TextTile, Tile
+from .versor import DoubleVersor
 from .window import MODE, SETTLE, MainWindow, Viewer, ensure_app, view
 
 __all__ = [
@@ -40,6 +41,7 @@ __all__ = [
     "MODE",
     "SETTLE",
     "WHEEL_RATE",
+    "DoubleVersor",
     "ExpressionSelectionTile",
     "GSDFrame",
     "GSDTile",
@@ -48,11 +50,13 @@ __all__ = [
     "OrbitCamera",
     "RenderTile",
     "Scene",
+    "Scene4D",
     "SceneEdits",
     "Sidebar",
     "TextTile",
     "Tile",
     "TileFrame",
+    "Turntable4D",
     "Units",
     "Viewer",
     "ensure_app",

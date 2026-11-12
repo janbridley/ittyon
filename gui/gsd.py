@@ -2,7 +2,10 @@
 
 `read_frame(path, frame)` is the headless half: one `gsd.hoomd` frame ->
 the arrays `gui.view` takes (pos, quat, tindex) plus ONE TEMPLATE PER TYPE,
-built from the frame's `particles.type_shapes` (the GSD shape spec):
+built from the frame's `particles.type_shapes` (the GSD shape spec).  A
+frame whose `charge` chunk carries data is FOUR-DIMENSIONAL: charge is
+its w coordinate, `angmom` its second orientation (both 4D-only; see
+GSDFrame), and `scene_from` builds a `gui.Scene4D` for it.  The shapes:
 `ConvexPolyhedron` -> `ittyon.extract_facets` (a flat rounding radius, or
 any shape ittyon cannot draw, raises with the type's name), `Sphere` ->
 `ittyon.sphere(diameter / 2)`, and the spec's undefined shape `{}` -> a
@@ -12,10 +15,11 @@ uploads the geometry once (268.gsd's two types are one prism).
 
 The interactive half: `pick_gsd` opens the native wx file dialog (open
 mode, `*.gsd`, must exist), `view_gsd` is the one-liner (pick -> read ->
-`gui.view`, the file name in the title bar), and `GSDTile` is the
-file-picker tile -- two text rows: the loaded file's name beside an
-Open... button, one status line -- wired by `MainWindow` to
-`MainWindow.load`, which swaps the scene without closing the window.
+`gui.view`, or `scene_from` + `MainWindow` for a 4D frame, the file name
+in the title bar), and `GSDTile` is the file-picker tile -- two text
+rows: the loaded file's name beside an Open... button, one status line --
+wired by `MainWindow` to `MainWindow.load`, which swaps the scene without
+closing the window.
 
 Nothing here touches the renderer: like the rest of the gui, only the
 public ittyon API (extract_facets / sphere) and the gui's own Scene.
@@ -28,9 +32,9 @@ from pathlib import Path
 
 import numpy as np
 
-from ittyon import CAPSULE_DTYPE, box_capsules, extract_facets, sphere
+from ittyon import CAPSULE_DTYPE, Sphere, box_capsules, extract_facets, sphere
 
-from .scene import Scene
+from .scene import Scene, Scene4D
 from .tiles import Tile
 from .window import ensure_app, view
 
@@ -57,7 +61,21 @@ class GSDFrame:
     `n_frames`.  `box` is the configuration box [Lx, Ly, Lz, xy, xz, yz]
     (zeros when absent) -- the CELL the reader draws as a capsule outline
     by default (`scene_from(box=True)`): decoration around the bodies the
-    renderer still frames.  `gsd_frame` is the frame's own `gsd.hoomd.Frame`
+    renderer still frames.  A frame whose `particles.charge` chunk
+    carries data is FOUR-DIMENSIONAL (`is4d`): charge IS the w coordinate
+    (the data is unused otherwise), carried here as `w` (N,) alongside
+    the (x, y, z) `pos` -- `pos4` stacks them -- and the cell is
+    hypercubic with L_w = L_x.  "Carries data" means any nonzero entry:
+    gsd materializes the schema's zero default into EVERY file it writes
+    (this repo's own 3D reference files store all-zero charge chunks), so
+    bare chunk presence cannot separate the formats -- a nonzero charge
+    is the marker (`read_frame(four_d=True/False)` overrides it for a
+    zero-w 4D file or a 3D file with real charges).  A 4D frame's
+    `orientation` and `angmom` are the body's two 4D orientation
+    quaternions (the double versor's q_l and q_r); 4D mode draws spheres
+    only, which are orientation-invariant, so both ride along unused
+    (`angmom` through `gsd_frame`).  `gsd_frame` is the frame's own
+    `gsd.hoomd.Frame`
     -- the WHOLE loaded frame (every `particles.*` property, the `log`
     dict, `configuration`), materialized at read time so it stays readable
     after the file closes: the expression-selection binding (`frame` in a
@@ -73,11 +91,26 @@ class GSDFrame:
     templates: list
     box: np.ndarray
     gsd_frame: object = None
+    w: np.ndarray | None = None  # the 4D frame's w (charge); None = 3D
 
     @property
     def n_types(self) -> int:
         """Number of particle types (len(type_names))."""
         return len(self.type_names)
+
+    @property
+    def is4d(self) -> bool:
+        """True when the frame's charge chunk carried data -- the 4D
+        mode's marker: charge is the w coordinate there, and is unused in
+        3D (an all-zero chunk is gsd's materialized default, not data)."""
+        return self.w is not None
+
+    @property
+    def pos4(self) -> np.ndarray | None:
+        """The (N, 4) four-dimensional positions, columns (x, y, z, w):
+        `pos` with the charge column as w (None for a 3D frame).  Builds a
+        fresh array on each call -- callers take it once, at scene build."""
+        return None if self.w is None else np.column_stack([self.pos, self.w])
 
     def counts(self) -> str:
         """The per-type body counts, one line ("A 7116, B 6708")."""
@@ -91,7 +124,8 @@ class GSDFrame:
         body count and the per-type breakdown."""
         return (
             f"{self.path.name}: frame {self.frame + 1}/{self.n_frames}, "
-            f"{len(self.pos)} bodies ({self.counts()})"
+            f"{len(self.pos)} bodies ({self.counts()}"
+            f"{', 4D' if self.is4d else ''})"
         )
 
 
@@ -152,15 +186,24 @@ def shape_template(shape, type_name) -> object:
     )
 
 
-def read_frame(path, frame: int = -1) -> GSDFrame:
+def read_frame(path, frame: int = -1, *, four_d=None) -> GSDFrame:
     """Read one frame of the GSD trajectory at `path` (str or Path).
 
     `frame` indexes like a list (default -1 = the last frame).  Raises
     ValueError for a file that holds no frames or a frame with no
     particles, IndexError for an out-of-range frame, and ValueError (from
     `shape_template`) for a shape ittyon cannot draw.  Orientations and
-    type ids default to identity and 0 when the frame carries none.  The
-    file opens READ-ONLY (mode="r") and closes before returning; the
+    type ids default to identity and 0 when the frame carries none.  A
+    frame is read 4D when its `particles.charge` chunk carries any nonzero
+    value (a NaN counts) AND every type in use is a sphere: gsd writes the
+    schema's zero default into every file, so a present-but-all-zero chunk
+    is not data (the repo's 3D reference files store exactly that), and
+    the 4D format is spheres-only by spec -- a charged frame of polyhedra
+    is an ordinary charged 3D trajectory, read 3D with charge unused,
+    exactly as before this mode existed.  `four_d` overrides the
+    inference: True forces the 4D read (w = the charge, zeros when the
+    chunk is absent) and raises for a non-sphere type; False forces 3D.
+    The file opens READ-ONLY (mode="r") and closes before returning; the
     frame's data stays readable through `GSDFrame.gsd_frame`."""
     path = Path(path)
     hoomd = _hoomd()
@@ -197,6 +240,21 @@ def read_frame(path, frame: int = -1) -> GSDFrame:
             raise ValueError(
                 f"{path.name} frame {i}: type ids outside 0..{len(names) - 1}"
             )
+        # the 4D marker: charge IS w (the data is unused in 3D frames).
+        # gsd materializes the schema's zero default into every file, so
+        # "present" must mean "carries data" (see the docstring); four_d
+        # overrides for a zero-w 4D file or a charged 3D one
+        charge = (
+            None
+            if f.particles.charge is None
+            else np.asarray(f.particles.charge, np.float64).reshape(N)
+        )
+        if four_d is None:
+            w = charge if charge is not None and np.any(charge != 0.0) else None
+        elif four_d:
+            w = np.zeros(N) if charge is None else charge
+        else:
+            w = None
         shapes = list(f.particles.type_shapes or ())
         if len(shapes) < len(names):
             if len(shapes) == 1 and not shapes[0]:
@@ -215,6 +273,24 @@ def read_frame(path, frame: int = -1) -> GSDFrame:
             if key not in shared:
                 shared[key] = shape_template(shape, name)
             templates.append(shared[key])
+        if w is not None:
+            charged = [
+                name
+                for name, tmpl in zip(names, templates)
+                if not isinstance(tmpl, Sphere)
+            ]
+            if charged:
+                if four_d:  # explicit: this 4D frame cannot be drawn
+                    raise ValueError(
+                        f"{path.name} frame {i}: type '{charged[0]}' is not a "
+                        f"sphere, and 4D mode (charge = w) draws spheres only "
+                        f"-- a rotated 4D polyhedron projects to a per-body "
+                        f"hull, not one congruent template"
+                    )
+                # inferred: a charged frame that is not all spheres is not
+                # this 4D format (spheres only, by spec) -- an ordinary
+                # charged 3D trajectory, read as one, charge unused
+                w = None
         box = (
             np.zeros(6, np.float64)
             if f.configuration.box is None
@@ -227,7 +303,7 @@ def read_frame(path, frame: int = -1) -> GSDFrame:
             getattr(f.particles, name)
         f.log  # noqa: B018 -- the read materializes the whole dict
         return GSDFrame(
-            path, i, n, names, pos, quat, tindex, templates, box, f
+            path, i, n, names, pos, quat, tindex, templates, box, f, w=w
         )
 
 
@@ -274,6 +350,7 @@ def scene_from(
     edges=False,
     edge_width=0.05,
     box=True,
+    rotation=None,
     device=None,
 ) -> Scene:
     """A `gui.Scene` over the `GSDFrame`: `colors` defaults to the type
@@ -283,12 +360,41 @@ def scene_from(
     rest are Scene's own keyword arguments (`d_cut_diam` None = the ittyon
     default).  `box` draws the frame's cell as a capsule outline (the
     default radius is geometry.BOX_RADIUS_FRAC of the space diagonal) --
-    skipped for a flat or absent box (a 2D frame carries Lz = 0)."""
+    skipped for a flat or absent box (a 2D frame carries Lz = 0).
+
+    A 4D frame (`frame.is4d`) builds a `gui.Scene4D` instead: the same
+    per-type colors/opacities and per-body edits, the hypercubic cell
+    (L_w = L_x) as the tesseract outline, and `rotation` -- the 4D
+    vantage, a gui.versor.DoubleVersor (None = identity) -- applied
+    before the first projection (`rotation` on a 3D frame raises: there
+    is nothing to turn).  Facet ink needs polyhedra, so `edges` raises
+    for 4D frames."""
     n = frame.n_types
     colors = type_colors(n) if colors is None else colors
     if len(colors) != n:
         raise ValueError(f"colors needs one entry per type ({n}), got {len(colors)}")
     kwargs = {} if d_cut_diam is None else {"d_cut_diam": d_cut_diam}
+    if rotation is not None and not frame.is4d:
+        raise ValueError("rotation is a 4D-mode argument; the frame is 3D")
+    if frame.is4d:
+        if edges:
+            raise ValueError(
+                "facet ink needs a polyhedron template; a 4D frame (charge "
+                "carries w) draws spheres only"
+            )
+        return Scene4D(
+            frame.pos4,
+            frame.tindex,
+            frame.templates,
+            colors,
+            alphas,
+            box=frame.box if box and (frame.box[:3] > 0.0).all() else None,
+            scales=scales,
+            body_alphas=body_alphas,
+            rotation=rotation,
+            device=device,
+            **kwargs,
+        )
     capsules = (
         box_capsules(frame.box)
         if box and (frame.box[:3] > 0.0).all()
@@ -312,7 +418,7 @@ def scene_from(
 
 
 def view_gsd(path=None, frame: int = -1, *, colors=None, alphas=None,
-             box=True, **kwargs):
+             box=True, rotation=None, four_d=None, **kwargs):
     """Pick a GSD file and open it in the interactive window.
 
     `path` None (the default) opens the native OS file dialog first
@@ -324,11 +430,39 @@ def view_gsd(path=None, frame: int = -1, *, colors=None, alphas=None,
     `alphas` override the per-type defaults; `box` draws the frame's cell
     as a capsule outline (the default radius; skipped for a flat or absent
     box); every other keyword goes to `gui.view` (edges, tiles, az, el,
-    ...).  Returns the `GSDFrame` shown."""
+    ...).  Returns the `GSDFrame` shown.
+
+    A 4D frame opens through `scene_from` + `gui.MainWindow` instead (the
+    same window; SHIFT-drag turns it through w in the full window), with
+    `rotation` -- a gui.versor.DoubleVersor, None = identity -- as the
+    starting vantage.  `four_d` is `read_frame`'s dimension override
+    (None = infer; True/False force) for the files the inference cannot
+    know: a zero-w 4D frame, or a charged 3D sphere trajectory."""
     if path is None and (path := pick_gsd()) is None:
         return None
-    g = read_frame(path, frame)
+    g = read_frame(path, frame, four_d=four_d)
+    if rotation is not None and not g.is4d:
+        raise ValueError("rotation is a 4D-mode argument; the frame is 3D")
     colors = type_colors(g.n_types) if colors is None else colors
+    if g.is4d:
+        if kwargs.pop("edges", False):
+            raise ValueError(
+                "facet ink needs a polyhedron template; a 4D frame (charge "
+                "carries w) draws spheres only"
+            )
+        kwargs.pop("edge_width", None)
+        from .window import MainWindow  # late: window imports this module
+
+        scene = scene_from(
+            g,
+            colors=colors,
+            alphas=alphas,
+            box=box,
+            rotation=rotation,
+            device=kwargs.pop("device", None),
+        )
+        MainWindow(scene, frame=g, title=g.path.name, **kwargs).run()
+        return g
     capsules = box_capsules(g.box) if box and (g.box[:3] > 0.0).all() else None
     view(
         g.pos,
@@ -406,7 +540,10 @@ class GSDTile(Tile):
         last frame) and announce the GSDFrame; every failure lands on the
         status line."""
         try:
-            g = read_frame(path, self._frame if frame is None else frame)
+            g = read_frame(
+                path, self._frame if frame is None else frame,
+                four_d=self._four_d,
+            )
         except Exception as e:  # a bad file is content, not a crash
             self._field.ChangeValue(f"cannot read {Path(path).name}")
             self._field.SetToolTip("")
@@ -415,6 +552,8 @@ class GSDTile(Tile):
         self._path, self._frame = g.path, g.frame
         self._field.ChangeValue(g.path.name)
         self._field.SetToolTip(f"{g.path} -- frame {g.frame + 1}/{g.n_frames}")
-        self._note.SetLabel(f"{len(g.pos)} bodies: {g.counts()}")
+        self._note.SetLabel(
+            f"{len(g.pos)} bodies: {g.counts()}{', 4D' if g.is4d else ''}"
+        )
         if self._on_load is not None:
             self._on_load(g)

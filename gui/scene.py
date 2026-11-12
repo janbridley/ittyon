@@ -19,7 +19,15 @@ Per-body SCALE keeps the scene congruent-body exact: each (type, scale)
 group becomes its own template -- `ittyon.scale_template` copies -- so
 the pair kernels meet true templates at true sizes, and a scale edit is a
 rebuild, not an approximation.
+
+`Scene4D` is the 4D mode's binding (gui.versor.DoubleVersor rotations,
+charge = w positions): it owns the fourth dimension and hands its parent
+ordinary projected 3D buffers, because a 4D sphere projects to the
+equal-radius 3D sphere -- the projected view's AO and shadows are the
+parent's exact ones.
 """
+
+import itertools
 
 import numpy as np
 
@@ -27,9 +35,12 @@ from ittyon import (
     AO_CUTOFF_DIAM,
     AO_LIGHT_SCALE,
     AO_SKY,
+    BOX_RADIUS_FRAC,
     CAPSULE_DTYPE,
     Facets,
     PixelScene,
+    Sphere,
+    build_capsules,
     build_soup,
     build_sprites,
     compute,
@@ -39,6 +50,8 @@ from ittyon import (
     scene_templates,
     shadows,
 )
+
+from .versor import DoubleVersor
 
 # the selection highlight: #F9F871 blended over a body's own color
 TINT_COLOR = (0xF9 / 255.0, 0xF8 / 255.0, 0x71 / 255.0)
@@ -113,6 +126,8 @@ class Scene:
         uniq, type_tmpl = scene_templates(
             self._tmpl_eff, self._tindex_eff, len(colors_eff)
         )
+        self._has_polyhedra = any(isinstance(t, Facets) for t in uniq)
+        self._uniq, self._type_tmpl = uniq, type_tmpl  # the EFFECTIVE tables
         t_slots = np.array(
             [t.T if isinstance(t, Facets) else 0 for t in uniq], np.int64
         )
@@ -130,15 +145,25 @@ class Scene:
                     "none (spheres carry no facets)"
                 )
             self._edge_tmpl = poly
-        self._opaque_soup = build_soup(
-            self.pos, self.quat, self._tindex_eff, self._tmpl_eff, colors_eff
-        )  # cached geometry: only the alpha and tint columns ever change
-        self._opaque_sprites = build_sprites(
-            self.pos, self._tindex_eff, self._tmpl_eff, colors_eff
-        )
+        self._colors_eff = colors_eff  # what the cached geometry is built with
+        self._rebuild_buffers()  # cached geometry: only alpha/tint change after
         self._pixel = None  # the cached PixelScene (refreshed per light)
         self.occ = None  # cached occlusion for the current alphas
         self.set_alphas([1.0] * len(self.colors) if alphas is None else alphas)
+
+    def _rebuild_buffers(self) -> None:
+        """(Re)build the cached opaque soup and sprites from `self.pos`
+        and `self.quat` -- the geometry the per-vertex alpha/tint columns
+        are later written onto.  `Scene.__init__` calls it once, and
+        nothing else does: `Scene4D.rotate` refreshes the sprite
+        POSITIONS by a gather instead (an all-sphere scene has no soup,
+        and its sprites' only per-body input is the position)."""
+        self._opaque_soup = build_soup(
+            self.pos, self.quat, self._tindex_eff, self._tmpl_eff, self._colors_eff
+        )
+        self._opaque_sprites = build_sprites(
+            self.pos, self._tindex_eff, self._tmpl_eff, self._colors_eff
+        )
 
     # ---------------------------------------------------------- per-body in
     def _check_per_body(self, value, name):
@@ -326,7 +351,17 @@ class Scene:
     def _dispatch(self, light, ao):
         """compute/shadows' common engine call: the exact pair physics at
         the current per-body alphas (the one-alpha principle).  compute
-        returns the (occ, S) pair, shadows S alone -- their own shapes."""
+        returns the (occ, S) pair, shadows S alone -- their own shapes.
+        An all-sphere scene has no slots at all: `compute`/`shadows`
+        would return empty arrays anyway, but only after building the
+        scene's grids, so they are not called (the spheres' own physics
+        is per pixel, through `pixel`)."""
+        if self._d_cut < 0:  # the engine's own check, kept ahead of the
+            raise ValueError(  # shortcut below
+                f"d_cut_diam must be >= 0, got {self._d_cut!r}"
+            )
+        if not self._has_polyhedra:
+            return (np.zeros(0), np.zeros(0)) if ao else np.zeros(0)
         args = (
             self.pos,
             self.quat,
@@ -390,3 +425,295 @@ class Scene:
             capsules=self.capsules if len(self.capsules) else None,
             pixel=self.pixel(light) if len(sprites) else None,
         )
+
+
+class Scene4D(Scene):
+    """A 4D scene bound for the interactive window: analytic spheres in a
+    hypercubic cell, viewed through the current SO(4) rotation.
+
+    The engine renders 3D, so this scene OWNS the fourth dimension and
+    hands its parent ordinary 3D buffers: the bodies live as 4D points
+    (`pos4`, columns (x, y, z, w)), `rotation` (a
+    gui.versor.DoubleVersor) turns them about the 4D bounding center, and
+    the PROJECTION drops the rotated w column.  A 4D sphere projects to
+    the equal-radius 3D sphere exactly (the 4-ball's orthographic
+    silhouette is the 3-ball), so the projected scene is an ordinary
+    analytic-sphere scene: the per-pixel AO and shadows `Scene` computes
+    ARE the current projected 3D view's exact AO and shadows -- there is
+    no 4D physics, and none is wanted.
+
+    Spheres only, like the reader: a rotated 4D polyhedron projects to a
+    per-body hull, not one congruent template (`pos4` with a Facets raises
+    naming the type).  The `box` (the frame's GSD 6-vector, 4D cell
+    L_w = L_x) draws the tesseract outline -- 32 capsule edges through
+    the same projection, at BOX_RADIUS_FRAC of the 4D space diagonal, so
+    the outline's thickness is rotation-stable.
+
+    `rotate` reprojects in place.  The drag path (`exact=False`) refreshes
+    the display buffers -- positions, sprites, the cell outline -- but
+    keeps the parent's per-pixel tables, so a moving turntable never pays
+    the per-body candidate rebuild: that is the one cost that scales with
+    the projection's DENSITY (a 4D packing collapses into a dense 3D one
+    -- measured ~600 candidates per body, 2.5 s at 10 000 bodies and ~70 s
+    at 100 000), and the drag must stay responsive at 500 000.  The price
+    is a STALE PREVIEW, stronger than freeze-mode shadows: the bodies move
+    while the AO/shadow tables do not, so a long drag shows its shading
+    crawl until the settle refresh replaces it.  The settle path
+    (`exact=True`) drops those caches too, and the next
+    `pixel(light)`/`compute(light)` rebuilds them exactly at the new
+    projection; `render` is always exact.  `frame_corners` is the
+    projection-invariant framing box -- the 4D bounding BALL, which every
+    rotation's projection lies inside -- so turning through w never needs
+    a re-frame (at the price of the ball's bounding cube: up to sqrt(3)
+    looser than a snug fit at diagonal cameras)."""
+
+    def __init__(
+        self,
+        pos4,
+        tindex,
+        templates,
+        colors,
+        alphas=None,
+        *,
+        box=None,
+        scales=None,
+        body_alphas=None,
+        d_cut_diam=AO_CUTOFF_DIAM,
+        rotation=None,
+        device=None,
+    ):
+        """`pos4` (N, 4) columns (x, y, z, w) -- the reader's `pos` with
+        `charge` as w; `tindex`/`templates`/`colors`/`alphas` exactly as
+        `Scene` takes them (every template a Sphere); `box` the GSD
+        6-vector [Lx, Ly, Lz, xy, xz, yz] whose 4D cell is L_w = L_x
+        (None or a flat box draws no outline); `rotation` a DoubleVersor
+        (None = identity, the plain xyz-hyperplane view); the rest as
+        `Scene` (per-body scales/opacities, the AO cutoff, the device)."""
+        pos4 = np.asarray(pos4, np.float64)
+        if pos4.ndim != 2 or pos4.shape[1] != 4:
+            raise ValueError(
+                f"pos4 needs an (N, 4) array with columns (x, y, z, w), "
+                f"got {pos4.shape}"
+            )
+        if len(pos4) == 0:
+            raise ValueError("the scene needs at least one body")
+        tindex = np.asarray(tindex, np.int64)
+        colors = list(colors)
+        uniq, type_tmpl = scene_templates(templates, tindex, len(colors))
+        for t in np.unique(tindex):  # the types bodies actually use
+            tmpl = uniq[type_tmpl[t]]
+            if not isinstance(tmpl, Sphere):
+                raise ValueError(
+                    f"4D mode draws spheres only: type {t} carries a "
+                    f"{type(tmpl).__name__} template, and a rotated 4D "
+                    f"polyhedron projects to a per-body hull, not one "
+                    f"congruent template"
+                )
+        self.pos4 = pos4  # (N, 4) x, y, z, w -- the bodies ONCE, in 4D
+        self.center4 = 0.5 * (pos4.min(0) + pos4.max(0))  # the turn's center
+        # the centered points in rowan order (w, x, y, z): the rotate input
+        self._p4q = np.empty_like(pos4)
+        self._p4q[:, 0] = pos4[:, 3]
+        self._p4q[:, 1:] = pos4[:, :3]
+        self._p4q -= np.r_[self.center4[3], self.center4[:3]]
+        self._rotation = self._as_rotation(rotation)
+        self._box = None
+        if box is not None:
+            box = np.asarray(box, np.float64).reshape(6)
+            if not (box[:3] > 0.0).all():
+                raise ValueError(
+                    f"the GSD box is the 6-vector [Lx, Ly, Lz, xy, xz, yz] "
+                    f"with positive lengths (a 2D frame carries Lz = 0), "
+                    f"got {box}"
+                )
+            self._box = box
+        self._exact = True
+        super().__init__(
+            self._project(),
+            np.tile((1.0, 0.0, 0.0, 0.0), (len(pos4), 1)),  # spheres: unused
+            tindex,
+            templates,
+            colors,
+            alphas,
+            scales=scales,
+            body_alphas=body_alphas,
+            d_cut_diam=d_cut_diam,
+            capsules=self._box_capsules(),
+            device=device,
+        )
+        self._rho = self._bound_radius()  # after the scales resolved
+
+    # ------------------------------------------------------------- the math
+    @staticmethod
+    def _as_rotation(rotation):
+        """`rotation` as a DoubleVersor: None -> identity, a (q_l, q_r)
+        pair -> that versor pair, a DoubleVersor -> itself (renormalized)."""
+        if rotation is None:
+            return DoubleVersor.identity()
+        if isinstance(rotation, DoubleVersor):
+            return rotation.normalized()
+        q_l, q_r = rotation
+        return DoubleVersor(q_l, q_r)
+
+    def _project(self):
+        """The current 3D projection: rotate the centered 4D points about
+        the bounding center and drop the rotated w (the scalar) column.
+        Through the 4x4 matrix -- the bulk path, 4x the pair product at
+        500 000 points and doubleversor.rs's own recommendation -- and
+        exact for all that (tests check both against each other).  A
+        projection of a 4D ball is the 3D ball of the same radius, so the
+        dropped coordinate is exactly the invisible one."""
+        rot = self._p4q @ self._rotation.to_matrix().T
+        return np.ascontiguousarray(rot[:, 1:]) + self.center4[:3]
+
+    def _lattice(self):
+        """The cell's four lattice vectors in (x, y, z, w) columns, GSD
+        order plus the fourth: a1 = (Lx, 0, 0, 0), a2 = (xy Ly, Ly, 0, 0),
+        a3 = (xz Lz, yz Lz, Lz, 0), a4 = (0, 0, 0, L_w) with L_w = L_x
+        (the hypercubic box: only x/y/z carry tilt)."""
+        b = self._box
+        return np.array(
+            [
+                [b[0], 0.0, 0.0, 0.0],
+                [b[3] * b[1], b[1], 0.0, 0.0],
+                [b[4] * b[2], b[5] * b[2], b[2], 0.0],
+                [0.0, 0.0, 0.0, b[0]],
+            ]
+        )
+
+    def _box_corners_q(self):
+        """The 16 tesseract corners as rowan quaternions (w, x, y, z)
+        RELATIVE to the 4D bounding center -- the point every rotation
+        turns about, so the outline and the bodies move as one system."""
+        signs = np.array(list(itertools.product((-1.0, 1.0), repeat=4)))[:, ::-1]
+        corners = signs @ self._lattice() / 2.0  # (16, 4) x, y, z, w, box at origin
+        rel = corners - self.center4[None, :]
+        q = np.empty_like(rel)
+        q[:, 0] = rel[:, 3]
+        q[:, 1:] = rel[:, :3]
+        return q
+
+    def _box_capsules(self):
+        """The cell outline at the current rotation: the tesseract's 32
+        edges (16 corners, the pairs differing in exactly one sign) as
+        capsules between the projected corners, at BOX_RADIUS_FRAC of the
+        4D space diagonal -- box_capsules' own rule, one dimension up.
+        The cell follows the same rotation about the same center as the
+        bodies; at the identity the two w-cells project coincident and
+        the 8 w-edges are degenerate point capsules at the corners."""
+        if self._box is None:
+            return np.zeros(0, CAPSULE_DTYPE)
+        rot = self._rotation.rotate(self._box_corners_q())
+        p3 = rot[:, 1:] + self.center4[:3]  # the projection: drop w
+        edges = [
+            (i, i | (1 << j))
+            for i in range(16)
+            for j in range(4)
+            if not i & (1 << j)  # the pairs differing in exactly one sign
+        ]
+        idx0 = np.array([i for i, _ in edges])
+        idx1 = np.array([j for _, j in edges])
+        diag = float(np.linalg.norm(self._lattice().sum(axis=0)))
+        return build_capsules(
+            p3[idx0], p3[idx1], BOX_RADIUS_FRAC * diag, (0.0, 0.0, 0.0)
+        )
+
+    def _bound_radius(self):
+        """The 4D bounding-ball radius: every body's center distance from
+        the 4D center plus its own (EFFECTIVE -- per-body scales included)
+        radius, and the cell's corner reach plus the outline's -- all
+        rotation-invariant, so `frame_corners` frames every rotation at
+        once."""
+        rho = 0.0
+        if len(self._p4q):
+            rad = np.array([t.r for t in self._uniq], np.float64)[
+                self._type_tmpl[self._tindex_eff]
+            ]
+            rho = float((np.linalg.norm(self._p4q, axis=1) + rad).max())
+        if self._box is not None:
+            reach = float(np.linalg.norm(self._box_corners_q(), axis=1).max())
+            diag = float(np.linalg.norm(self._lattice().sum(axis=0)))
+            rho = max(rho, reach + BOX_RADIUS_FRAC * diag)
+        return rho
+
+    # --------------------------------------------------------------- state
+    @property
+    def rotation(self) -> DoubleVersor:
+        """The current 4D rotation (a gui.versor.DoubleVersor); the window
+        keeps it across loads, so a reborn Scene4D gets the same vantage."""
+        return self._rotation
+
+    def frame_corners(self) -> np.ndarray:
+        """The 8 corners of the projection-invariant framing cube: the 4D
+        bounding ball (radius `rho` about the projected 4D center, the
+        bodies' own radii and the cell outline included) as a box that
+        the Viewer's zoomToBox rule frames once.  Every rotation's
+        projection lies inside it, so turning through w never needs a
+        re-frame."""
+        c, r = self.center4[:3], self._rho
+        return np.array(
+            [
+                [x, y, z]
+                for x in (c[0] - r, c[0] + r)
+                for y in (c[1] - r, c[1] + r)
+                for z in (c[2] - r, c[2] + r)
+            ]
+        )
+
+    @property
+    def stale(self) -> bool:
+        """True when the display sits at a rotation the per-pixel tables
+        were not built for (a drag path's preview): a settle-path `rotate`
+        clears it, and the next `pixel`/`compute` is exact."""
+        return not self._exact
+
+    # ------------------------------------------------------------- turning
+    def rotate(self, rotation, exact: bool = False):
+        """Turn to `rotation` (a DoubleVersor; None KEEPS the current
+        rotation -- the settle idiom, never a rewind to identity) and
+        return the refreshed display buffers
+        `(soup, occ, S, sprites, capsules)`, positional for
+        `Viewer.set_buffers` -- soup and the flat occ/S arrays are None
+        (sphere scenes carry none), so the Viewer keeps its current ones.
+
+        `exact=False` is the drag path: positions, sprites and the cell
+        outline follow the new projection while the parent's cached
+        PixelScene and occ stay STALE (their candidate lists cost seconds
+        at 10^4 bodies once a 4D packing is projected -- a moving
+        turntable must not pay them); `exact=True` is the settle path:
+        the caches drop too, and the next `pixel(light)`/`compute(light)`
+        rebuilds them exactly at the new projection.  `render` is always
+        exact."""
+        self._rotation = (
+            self._rotation if rotation is None else self._as_rotation(rotation)
+        )
+        self.pos = self._project()
+        # spheres only (the constructor's contract), so the sprites' one
+        # per-body input is the position: re-GATHER into the cached sprite
+        # rows instead of rebuilding (the id column maps rows to bodies;
+        # exact -- r/c/a/id are template/type constants -- and ~2x faster
+        # than build_sprites at 500 000 bodies, the drag path's budget)
+        self._opaque_sprites["p"] = self.pos[self._opaque_sprites["id"]]
+        if self._box is not None:
+            self.capsules = self._box_capsules()
+        self._exact = bool(exact)
+        if exact:
+            self.occ = None
+            self._pixel = None
+        return None, None, None, self.sprites(), self.capsules
+
+    def _ensure_exact(self) -> None:
+        """Drop a drag path's stale caches now: the next `pixel(light)`
+        and `compute(light)` rebuild at the current projection."""
+        if not self._exact:
+            self._exact = True
+            self.occ = None
+            self._pixel = None
+
+    # -------------------------------------------------------------- renders
+    def render(self, view, vfov, width, height, opaque_bg=True) -> np.ndarray:
+        """`Scene.render`, but exact: a render never composites the drag
+        path's stale per-pixel tables, so the PNG is the settled image
+        the window shows once the turn settles."""
+        self._ensure_exact()
+        return super().render(view, vfov, width, height, opaque_bg)

@@ -255,9 +255,17 @@ class PixelScene:
     # ------------------------------------------------------------ lights
     def set_light(self, light) -> None:
         """Rewrite the light-dependent tables (the 2D shadow grid, the
-        uniform's light); the geometry and the AO grid never move."""
+        uniform's light); the geometry and the AO grid never move.  The
+        SAME light returns at once, rebuilding nothing -- the interactive
+        view refreshes the tables every frame it navigates, and a 4D drag
+        turns the data without turning the camera-locked key light at all
+        (13 ms of shadow grid at 100 000 bodies, for nothing)."""
         light = np.asarray(light, np.float64)
         light /= np.linalg.norm(light)
+        if getattr(self, "light", None) is not None and np.array_equal(
+            light, self.light
+        ):
+            return
         self.light = light
         pos, rb, d_cut = self._pos, self.rb_max, self.d_cut
         ao_cell = AO_CELL_D_CUT * d_cut
