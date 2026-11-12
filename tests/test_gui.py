@@ -166,10 +166,9 @@ def test_viewer_offscreen_end_to_end(rng, device, monkeypatch, mode):
 
 
 def test_viewer_translucent_offscreen(rng, device):
-    """The on-screen WBOIT path (fullscreen GPU composite) against the
-    readback path (render_rgba's CPU composite): the same image within the
-    1-quantum float32-vs-float64 slack, on pixels the ghosts actually
-    touch (found against an all-opaque render of the same scene)."""
+    """The on-screen WBOIT path against render_rgba's offscreen readback:
+    the same image within a quantum, on pixels the ghosts actually touch
+    (found against an all-opaque render of the same scene)."""
     rendercanvas = pytest.importorskip("rendercanvas.offscreen")
     fac = prism_template(5)
     pos, quat, tid = random_scene(rng, 8, fac)

@@ -279,12 +279,6 @@ class ExpressionSelectionTile(Tile):
         if mask is not None and self._on_select is not None:
             self._on_select(mask, self.highlight)
 
-    def say(self, text):
-        """Put `text` on the tile's status line (clipped to one line).
-        Public: the wiring window reports file loads through it."""
-        self._status = str(text)
-        if self._note is not None:
-            self._note.SetLabel(self._status)
 
 
 class ModifyPropertyTile(Tile):
@@ -421,9 +415,3 @@ class ModifyPropertyTile(Tile):
             return
         self.say(str(message))
 
-    def say(self, text):
-        """Put `text` on the tile's status line (clipped to one line).
-        Public: the wiring window reports file loads through it."""
-        self._status = str(text)
-        if self._note is not None:
-            self._note.SetLabel(self._status)

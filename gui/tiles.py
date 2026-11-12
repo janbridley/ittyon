@@ -64,6 +64,16 @@ class Tile:
         """True while this tile is mounted in a sidebar."""
         return self.window is not None
 
+    _note = None  # subclasses set the wx.StaticText status line to report on
+    _status = ""  # the last status line (kept across a remount)
+
+    def say(self, text):
+        """Put `text` on the tile's status line (clipped to one line).
+        Public: the wiring window reports file loads through it."""
+        self._status = str(text)
+        if self._note is not None:
+            self._note.SetLabel(self._status)
+
 
 class TextTile(Tile):
     """A static-text tile: the plainest content a tile can carry.  The

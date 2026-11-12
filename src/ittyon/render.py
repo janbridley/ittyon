@@ -356,14 +356,18 @@ def _depth(view, load="clear", store=True):
     }
 
 
+def _entry(binding, buf):
+    """One bind-group entry: the whole buffer at `binding`."""
+    return {
+        "binding": binding,
+        "resource": {"buffer": buf, "offset": 0, "size": buf.size},
+    }
+
+
 def _bind(device, layout, buffers):
     """A bind group mapping buffer i to binding i."""
     return device.create_bind_group(
-        layout=layout,
-        entries=[
-            {"binding": i, "resource": {"buffer": b, "offset": 0, "size": b.size}}
-            for i, b in enumerate(buffers)
-        ],
+        layout=layout, entries=[_entry(i, b) for i, b in enumerate(buffers)]
     )
 
 
@@ -631,68 +635,53 @@ class Raster:
         edges: bool = False,
         edge_width: float = 0.05,
     ) -> np.ndarray:
-        """Offscreen raster -> (H, W, 4) uint8, straight alpha: the passes
-        `draw` records, into textures this method owns and reads back
-        (translucent scenes composite on the CPU, _composite).  `clear`
-        with alpha 1 is the opaque-background convention -- the shader's
-        bg.w and the composite's background both key on it."""
+        """Offscreen raster -> (H, W, 4) uint8, straight alpha: `draw`'s
+        passes into a texture this method owns, read back.  ONE path for
+        every scene -- all-opaque scenes resolve into the target directly,
+        translucent ones composite on the GPU (`fs_full`) exactly as the
+        on-screen draws do.  `clear` with alpha 1 is the opaque-background
+        convention (the shader's bg.w keys on it)."""
         device = self.device
         fmt = wgpu.TextureFormat.rgba8unorm
-        qtex = device.create_texture(
+        tex = device.create_texture(
             size=(width, height, 1),
             format=fmt,
             usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.COPY_SRC,
         )
-        if not self._trans:  # the unchanged all-opaque readback
-            self.draw(
-                qtex.create_view(),
-                width,
-                height,
-                view,
-                vfov,
-                light,
-                format=fmt,
-                clear=clear,
-                edges=edges,
-                edge_width=edge_width,
-            )
-            img = _read_pixels(device, qtex, width, height, np.uint8)
-            # resolved pixels are premultiplied by MSAA coverage: alpha is
-            # k/4, the triangles' and any spheres' per-sample masks OR'd in
-            # the msaa target by the cover pass (the exact union, not a
-            # composition of two independently averaged coverages).  Recover
-            # straight RGB, as tachyon would have written it; the clip only
-            # guards resolve rounding at the quantization boundary (each
-            # covered sample's color is already <= 255, so the quotient
-            # never exceeds it).
-            a = img[..., 3:4].astype(np.float64) / 255.0
-            img[..., :3] = np.where(
-                a > 0,
-                np.clip(
-                    np.rint(img[..., :3].astype(np.float64) / np.maximum(a, 1.0 / 255.0)),
-                    0,
-                    255,
-                ),
-                0,
-            ).astype(np.uint8)
+        self.draw(
+            tex.create_view(),
+            width,
+            height,
+            view,
+            vfov,
+            light,
+            format=fmt,
+            clear=clear,
+            edges=edges,
+            edge_width=edge_width,
+        )
+        img = _read_pixels(device, tex, width, height)
+        if self._trans:  # the composite already wrote straight, quantized alpha
             return img
-        att = self._wboit_targets(width, height, fmt)
-        enc = device.create_command_encoder()
-        self._passes(
-            enc, fmt, width, height, view, vfov, light,
-            qtex.create_view(), clear, edges, edge_width,
-        )
-        device.queue.submit([enc.finish()])
-        q_img = _read_pixels(device, qtex, width, height, np.uint8)
-        f16 = [
-            _read_pixels(device, att[f"{n}_res"], width, height, np.float16)
-            for n in ("accum", "rtl", "rcov")
-        ]
-        return _composite(
-            q_img,
-            *(m.astype(np.float64) for m in f16),
-            bool(clear[3] >= 1.0),  # the opaque-background convention
-        )
+        # all-opaque: the resolved pixels are premultiplied by MSAA
+        # coverage -- alpha is k/4, the triangles' and any spheres'
+        # per-sample masks OR'd in the msaa target by the cover pass (the
+        # exact union, not a composition of two independently averaged
+        # coverages).  Recover straight RGB, as tachyon would have written
+        # it; the clip only guards resolve rounding at the quantization
+        # boundary (each covered sample's color is already <= 255, so the
+        # quotient never exceeds it).
+        a = img[..., 3:4].astype(np.float64) / 255.0
+        img[..., :3] = np.where(
+            a > 0,
+            np.clip(
+                np.rint(img[..., :3].astype(np.float64) / np.maximum(a, 1.0 / 255.0)),
+                0,
+                255,
+            ),
+            0,
+        ).astype(np.uint8)
+        return img
 
     def set_shadows(self, S: ArrayLike) -> None:
         """Rewrite the S half of the facet buffer (the key light moved)."""
@@ -779,23 +768,19 @@ class Raster:
             if kind not in ("composite", "sshade"):  # sshade: _shade_bind
                 # the translucent pass no longer reads the edge table, so
                 # its auto layout drops that binding (opaque-only ink)
-                layout = pipe.get_bind_group_layout(0)
-                entries = [{"binding": 0, "resource": {"buffer": self._ubuf, "offset": 0, "size": self._ubuf.size}}]
+                entries = [_entry(0, self._ubuf)]
                 if kind in ("opaque", "cover", "trans"):
                     # the facet slots (13) and the ink's edge table (14):
                     # past pairs.wgsl's 1-3 and the query's 5-9
-                    entries += [
-                        {"binding": 13, "resource": {"buffer": self._fbuf, "offset": 0, "size": self._fbuf.size}},
-                    ]
+                    entries.append(_entry(13, self._fbuf))
                     if kind in ("opaque", "cover"):
-                        entries.append({"binding": 14, "resource": {"buffer": self._ebuf, "offset": 0, "size": self._ebuf.size}})
+                        entries.append(_entry(14, self._ebuf))
                 elif kind == "strans":  # a ghost sphere: the pair physics
-                    entries += [
-                        {"binding": i, "resource": {"buffer": b, "offset": 0, "size": b.size}}
-                        for i, b in self._pixel.pass_buffers()
-                    ]
+                    entries += [_entry(i, b) for i, b in self._pixel.pass_buffers()]
                 # else scover/scover_cover: uniforms only, no physics
-                bind = self.device.create_bind_group(layout=layout, entries=entries)
+                bind = self.device.create_bind_group(
+                    layout=pipe.get_bind_group_layout(0), entries=entries
+                )
             self._pipes[key] = (pipe, bind)
         return self._pipes[key]
 
@@ -806,9 +791,8 @@ class Raster:
         bundle = self._att[(width, height, fmt)]
         if "shade_bind" not in bundle:
             pipe, _ = self._pipe("sshade", fmt)
-            entries = [{"binding": 0, "resource": {"buffer": self._ubuf, "offset": 0, "size": self._ubuf.size}}] + [
-                {"binding": i, "resource": {"buffer": b, "offset": 0, "size": b.size}}
-                for i, b in self._pixel.pass_buffers()
+            entries = [_entry(0, self._ubuf)] + [
+                _entry(i, b) for i, b in self._pixel.pass_buffers()
             ] + [
                 {"binding": 12, "resource": bundle["gid"].create_view()},
             ]
@@ -1187,12 +1171,11 @@ class Raster:
         rgba8unorm (tachyon quantization); everything else rgba16float --
         WebGPU rejects multisampled 32-bit float targets."""
         bundle = self._targets(width, height, format)
-        if "q_res" in bundle:  # idempotent: reused by draw and render_rgba
+        if "q_res" in bundle:  # idempotent: reused by every draw at this size
             return bundle
         ra, ex = (
             wgpu.TextureUsage.RENDER_ATTACHMENT,
             wgpu.TextureUsage.RENDER_ATTACHMENT
-            | wgpu.TextureUsage.COPY_SRC
             | wgpu.TextureUsage.TEXTURE_BINDING,
         )
 
@@ -1223,16 +1206,7 @@ class Raster:
             pipe, _ = self._pipe("composite", fmt)
             bundle["comp_bind"] = self.device.create_bind_group(
                 layout=pipe.get_bind_group_layout(0),
-                entries=[
-                    {
-                        "binding": 0,
-                        "resource": {
-                            "buffer": self._ubuf,
-                            "offset": 0,
-                            "size": self._ubuf.size,
-                        },
-                    }
-                ]
+                entries=[_entry(0, self._ubuf)]
                 + [
                     {"binding": i, "resource": bundle[n].create_view()}
                     for i, n in enumerate(
@@ -1243,12 +1217,12 @@ class Raster:
         return bundle["comp_bind"]
 
 
-def _read_pixels(device, texture, width, height, dtype):
-    """One-shot readback of a resolved 4-channel texture -> (H, W, 4)."""
-    bytes_px = 4 * np.dtype(dtype).itemsize
-    pitch = math.ceil(width * bytes_px / 256) * 256  # bytes_per_row: 256 | pitch
+def _read_pixels(device, texture, width, height):
+    """One-shot readback of a resolved rgba8unorm texture -> (H, W, 4)."""
+    pitch = math.ceil(width * 4 / 256) * 256  # bytes_per_row: 256 | pitch
     rbuf = device.create_buffer(
-        size=pitch * height, usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ
+        size=pitch * height,
+        usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ,
     )
     enc = device.create_command_encoder()
     enc.copy_texture_to_buffer(
@@ -1259,51 +1233,13 @@ def _read_pixels(device, texture, width, height, dtype):
     device.queue.submit([enc.finish()])
     rbuf.map_sync(wgpu.MapMode.READ)
     img = (
-        np.frombuffer(rbuf.read_mapped(), dtype)
-        .reshape(height, pitch // np.dtype(dtype).itemsize)[:, : width * 4]
+        np.frombuffer(rbuf.read_mapped(), np.uint8)
+        .reshape(height, pitch)[:, : width * 4]
         .reshape(height, width, 4)
         .copy()
     )
     rbuf.unmap()
     return img
-
-
-def _composite(q_img, accum, rtl, rcov, opaque_bg):
-    """The WBOIT composite on the CPU, in float64:
-
-        chat = accum.rgb / accum.a      alpha-weighted average layer color
-        a    = 1 - Rcov                 exact total opacity, per sample
-        prem = chat*(1 - Rtl) + (Rtl - Rcov)*q + Rcov*bg
-        straight = prem / a
-
-    Rtl - Rcov counts exactly the samples the opaque body won the depth
-    test, so both the alpha and the opaque color's weight are exact per
-    MSAA sample: compositing from one independently averaged revealage
-    errs by up to 64/255 where an opaque MSAA edge overlaps translucent
-    geometry behind it.  q.alpha is the opaque layer's coverage straight
-    from the resolve -- the triangles' and the opaque spheres' per-sample
-    masks OR'd in the msaa target by the cover pass, not composed from two
-    independently averaged coverages -- so the q recovery divides by the
-    same exact union.  Quantization is floor(255 c + 1/2), not tachyon's
-    trunc: these pixels have no trunc'd counterpart."""
-    cov = q_img[..., 3:4].astype(np.float64) / 255.0
-    q = np.where(
-        cov > 0.0,
-        q_img[..., :3].astype(np.float64) / 255.0 / np.maximum(cov, 1.0 / 255.0),
-        0.0,
-    )
-    aw = accum[..., 3:4]
-    chat = np.where(aw > 0.0, accum[..., :3] / np.maximum(aw, 1e-30), 0.0)
-    rtl_v, rcov_v = rtl[..., 0:1], rcov[..., 0:1]
-    a = np.clip(1.0 - rcov_v, 0.0, 1.0)
-    bg = np.asarray(BG if opaque_bg else (0.0, 0.0, 0.0), np.float64)
-    prem = chat * (1.0 - rtl_v) + (rtl_v - rcov_v) * q + rcov_v * bg
-    af = np.where(opaque_bg, 1.0, a)
-    straight = np.where(af > 0.0, prem / np.maximum(af, 1e-30), 0.0)
-    out = np.zeros(q_img.shape, np.uint8)
-    out[..., :3] = np.clip(np.floor(straight * 255.0 + 0.5), 0, 255).astype(np.uint8)
-    out[..., 3] = np.clip(np.floor(af[..., 0] * 255.0 + 0.5), 0, 255).astype(np.uint8)
-    return out
 
 
 def render_rgba(
@@ -1340,8 +1276,9 @@ def render_rgba(
     the full_shader.  Transparent background unless opaque_bg.
 
     Any body with soup alpha < 1 (build_soup alphas) renders through the
-    weighted-blended-OIT path and composites on the CPU; all-opaque soups
-    take the single-pass quantizing path, bit for bit.  `edges` is the
+    weighted-blended-OIT path, composited by the same fullscreen GPU pass
+    the interactive window uses; all-opaque soups take the single-pass
+    quantizing path.  `edges` is the
     soup's polyhedron template -- ONE Facets or a SEQUENCE in uniq order
     (the soup's global facet ids run over several; per-type scaled copies
     of one template are exactly that): passing it draws an `edge_width`

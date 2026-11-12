@@ -148,7 +148,7 @@ fn fs_trans(in : VSOut, @builtin(front_facing) front : bool) -> TransOut {
     return trans_body(in, front);
 }
 // -- pass 3 (on-screen draws): the fullscreen composite (render_rgba does
-// the same math on the CPU after readback; see _composite there)
+// the one composite every WBOIT draw ends in, on and off screen)
 @group(0) @binding(1) var texQ : texture_2d<f32>;
 @group(0) @binding(2) var texAccum : texture_2d<f32>;
 @group(0) @binding(3) var texRtl : texture_2d<f32>;

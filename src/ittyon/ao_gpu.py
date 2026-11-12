@@ -41,11 +41,12 @@ counters, not the tables."""
 
 import numpy as np
 import rowan
+import wgpu
 from numpy.typing import ArrayLike
 
 from .geometry import Facets, Sphere, _basis, scene_templates
 from ._layout import _packed
-from .render import _bind, _buf, get_device, load_wgsl
+from .render import _buf, _entry, get_device, load_wgsl
 
 WGSL = load_wgsl("ao.wgsl")
 
@@ -179,8 +180,6 @@ class PixelScene:
 
     def __init__(self, pos, quat, templates, tindex, alpha, light,
                  d_cut_diam=3.0, device=None):
-        import wgpu  # noqa: F401 -- fail early on a missing backend
-
         pos = np.asarray(pos, np.float64)
         N = len(pos)
         if N == 0:
@@ -244,8 +243,6 @@ class PixelScene:
         self._rad = rads[body_tmpl]          # per-body cull radius r_i
         self._spheres = bool(is_sph.any())   # any sphere body at all
         self.device = device or get_device()
-        import wgpu
-
         self._bufs = {  # the scene geometry, uploaded once
             "bodies": _buf(self.device, self.bodies.tobytes(), wgpu.BufferUsage.STORAGE),
             "tmpl": _buf(self.device, self.tmpl.tobytes(), wgpu.BufferUsage.STORAGE),
@@ -259,8 +256,6 @@ class PixelScene:
     def set_light(self, light) -> None:
         """Rewrite the light-dependent tables (the 2D shadow grid, the
         uniform's light); the geometry and the AO grid never move."""
-        import wgpu
-
         light = np.asarray(light, np.float64)
         light /= np.linalg.norm(light)
         self.light = light
@@ -315,12 +310,12 @@ class PixelScene:
         if key not in self._binds:
             b = self._bufs
             entries = [
-                {"binding": 1, "resource": {"buffer": b["params"], "offset": 0, "size": b["params"].size}},
-                {"binding": 2, "resource": {"buffer": b["bodies"], "offset": 0, "size": b["bodies"].size}},
-                {"binding": 3, "resource": {"buffer": b["tmpl"], "offset": 0, "size": b["tmpl"].size}},
-                {"binding": 4, "resource": {"buffer": rbuf, "offset": 0, "size": rbuf.size}},
+                _entry(1, b["params"]),
+                _entry(2, b["bodies"]),
+                _entry(3, b["tmpl"]),
+                _entry(4, rbuf),
             ] + [
-                {"binding": 5 + i, "resource": {"buffer": b[n], "offset": 0, "size": b[n].size}}
+                _entry(5 + i, b[n])
                 for i, n in enumerate(
                     ["ao_start", "ao_body", "sh_start", "sh_body", "grids"])
             ]
@@ -344,8 +339,6 @@ class PixelScene:
         frame-independent, so once per scene) and upload it.  `compute`'s
         dispatch -- the polyhedra path -- never asks for it, so a scene
         without sphere fragments pays nothing."""
-        import wgpu
-
         if self._ao_cands is not None:
             return
         _, _, lo, dims, cell, _ = self._ao_grid
@@ -416,8 +409,6 @@ def shadows(
 
 
 def _dispatch(templates, light, d_cut_diam, alpha, ao, *, pos, quat, tindex, device):
-    import wgpu
-
     pos = np.asarray(pos, np.float64)
     N = len(pos)
     if N == 0:  # WebGPU forbids size-0 buffers: no threads, no results

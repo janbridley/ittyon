@@ -529,7 +529,7 @@ picks a frame, `--edges` inks facets).
   float64 reference, single-layer and over-operator exactness, the opaque-MSAA-edge
   regression, order independence and eye-distance invariance to the byte, two-layer
   bounds, scene-scale parity against an exact sorted painter (float64), facet-ink
-  invariants, and the GUI's fullscreen composite vs the CPU composite.
+  invariants, and the on-screen vs offscreen composite parity.
 
 ## Translucency and facet edges
 
