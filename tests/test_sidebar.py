@@ -14,29 +14,10 @@ wx = pytest.importorskip("wx")
 
 from gui import (  # noqa: E402
     RenderTile,
-    Sidebar,
     TextTile,
     Tile,
     TileFrame,
 )
-
-
-@pytest.fixture(scope="module")
-def app():
-    try:
-        a = wx.App(False)
-    except (SystemExit, RuntimeError) as e:  # no display / no gui session
-        pytest.skip(f"no display for wx widgets: {e}")
-    yield a
-
-
-@pytest.fixture
-def sidebar(app):
-    frame = wx.Frame(None, title="t")
-    bar = Sidebar(frame)  # the font-derived default width
-    frame.Show()
-    yield bar
-    frame.Destroy()
 
 
 # ------------------------------------------------------------ pure helpers

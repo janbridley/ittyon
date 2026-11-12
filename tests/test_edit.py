@@ -13,7 +13,6 @@ from gui import (  # noqa: E402
     ExpressionSelectionTile,
     ModifyPropertyTile,
     SceneEdits,
-    Sidebar,
 )
 
 
@@ -199,25 +198,6 @@ def test_every_window_carries_the_pair():
     assert [type(t) for t in win._missing_pair(brought[:1])] == [
         ModifyPropertyTile,
     ]
-
-
-# ---------------------------------------------------------- widget-level wx# ---------------------------------------------------------- widget-level wx
-@pytest.fixture(scope="module")
-def app():
-    try:
-        a = wx.App(False)
-    except (SystemExit, RuntimeError) as e:  # no display / no gui session
-        pytest.skip(f"no display for wx widgets: {e}")
-    yield a
-
-
-@pytest.fixture
-def sidebar(app):
-    frame = wx.Frame(None, title="t")
-    bar = Sidebar(frame)
-    frame.Show()
-    yield bar
-    frame.Destroy()
 
 
 def test_both_tiles_build_in_the_sidebar(sidebar):

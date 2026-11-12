@@ -395,3 +395,29 @@ def device():
         return ittyon.get_device()
     except Exception as e:  # pragma: no cover
         pytest.skip(f"no wgpu adapter/device: {e}")
+
+
+# ---------------------------------------------------------------- wx widgets ---
+@pytest.fixture(scope="module")
+def app():
+    """A module-scoped wx.App, skipped when no window server exists."""
+    wx = pytest.importorskip("wx")
+    try:
+        a = wx.App(False)
+    except (SystemExit, RuntimeError) as e:  # no display / no gui session
+        pytest.skip(f"no display for wx widgets: {e}")
+    yield a
+
+
+@pytest.fixture
+def sidebar(app):
+    """A mounted Sidebar in a throwaway frame."""
+    import wx
+
+    from gui import Sidebar
+
+    frame = wx.Frame(None, title="t")
+    bar = Sidebar(frame)
+    frame.Show()
+    yield bar
+    frame.Destroy()

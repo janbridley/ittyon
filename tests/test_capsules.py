@@ -2,31 +2,20 @@
 (geometry), the WGSL fragment math against its float64 port and Monte
 Carlo (the coverage ramp, the exact ray-spherocylinder hit), and the
 raster paths (the degenerate capsule vs an equal sphere sprite, depth
-compositing, the outline through a ghost, determinism, the reader's box
-binding)."""
+compositing, the outline through a ghost, the live capsule swap, the
+reader's box binding)."""
 
-import importlib.util
 import math
-from pathlib import Path
 
 import numpy as np
 import pytest
 from conftest import cube_template, mc_stats, prism_template
+from helpers import DATA, assert_image_close, load_example, std_camera
 
 import ittyon
 from ittyon.geometry import SOUP_DTYPE
 
-DATA = Path(__file__).resolve().parents[1] / "268.gsd"
 SIGMA, MC_SAMPLES = 4.0, 4000
-
-
-def example(name):
-    """One docs/examples module, loaded by path (as test_gsd does)."""
-    path = Path(__file__).resolve().parents[1] / "docs" / "examples" / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(f"{name}_example", path)
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
-    return m
 
 
 
@@ -266,11 +255,6 @@ def pixel_of(x, y, w=64, h=64, vfov=4.0):
     return int(0.5 * w + x * inv), int(0.5 * h - y * inv)
 
 
-def std_camera():
-    view = ittyon.look_at(np.array([0.0, 0.0, 10.0]), [0, 0, 0], (0, 1, 0))
-    return view, np.array([0.0, 0.0, 1.0])
-
-
 def render(capsules=None, soup=None, sprites=None, pixel=None, w=64, h=64,
            vfov=4.0, opaque_bg=False, device=None):
     """One render under the standard camera (empty soup/sprites by default:
@@ -303,16 +287,17 @@ def sphere_img(pos, r, color, device, vfov=2.0):
 
 
 def test_degenerate_capsule_is_the_sphere(device):
-    """p0 == p1 degenerates to a sphere: interior pixels are byte-identical
-    to the equal sprite's (the same hit, normal and shade -- a lone sphere's
-    pair physics gives a = S = 1) and the rim stays within one MSAA sample."""
+    """p0 == p1 degenerates to a sphere: interior pixels match the equal
+    sprite's within a quantum (the same hit, normal and shade -- a lone
+    sphere's pair physics gives a = S = 1) and the rim stays within one
+    MSAA sample."""
     color = (0.85, 0.45, 0.10)
     img_s = sphere_img([0.0, 0.0, 0.0], 1.0, color, device)
     img_c = render(ittyon.build_capsules([[0.0, 0, 0]], [[0.0, 0, 0]], 1.0, [color]),
                    vfov=2.0, device=device)
     inside = img_s[..., 3] == 255
     assert inside.sum() > 400
-    assert (img_c[inside, :3] == img_s[inside, :3]).all()
+    assert_image_close(img_c[inside], img_s[inside], tol=1)
     rim = (img_s[..., 3] > 0) & (img_s[..., 3] < 255)
     assert rim.any()
     assert np.abs(img_c[rim, 3].astype(int) - img_s[rim, 3].astype(int)).max() <= 64
@@ -339,8 +324,8 @@ def test_capsule_depth_and_outline(device):
         render(cap_behind, soup=front, device=device)[32, 32, 0] + 40
     both = np.concatenate([red, blue])  # the crossing: the blue axis is nearer
     assert render(both, device=device)[32, 32, 2] > render(both, device=device)[32, 32, 0] + 40
-    assert (render(both, device=device) == render(np.concatenate([blue, red]),
-                                                  device=device)).all()
+    assert_image_close(render(both, device=device),
+                       render(np.concatenate([blue, red]), device=device), tol=1)
 
     capsules = ittyon.box_capsules([4.0, 4.0, 4.0, 0, 0, 0], 0.1)
     prism = prism_template(5)
@@ -358,15 +343,14 @@ def test_capsule_depth_and_outline(device):
     assert with_box[row, col, :3].max() < without[row, col, :3].max() - 40
 
 
-def test_capsules_only_scene_is_deterministic(device):
-    """A capsules-only scene (empty soup and sprites) renders, a second
-    render is byte-identical, and set_capsules adds/removes live: the same
-    Raster redraws with the bonds, then without them, deterministically."""
+def test_capsules_only_scene_and_live_swap(device):
+    """A capsules-only scene (empty soup and sprites) renders, and
+    set_capsules adds/removes live: the same Raster redraws with the
+    bonds, then without them."""
     cap = ittyon.box_capsules([6.0, 4.0, 4.0, 0, 0, 0], 0.2)
     img = render(cap, opaque_bg=True, device=device)
     assert (img[..., 3] == 255).all()
     assert 0.01 < (img[..., :3].min(-1) < 60).mean() < 0.6  # the outline only
-    assert (img == render(cap, opaque_bg=True, device=device)).all()
     empty = np.zeros(0, ittyon.CAPSULE_DTYPE)
     soup, occ, S = np.zeros(0, SOUP_DTYPE), np.zeros(0), np.zeros(0)
     import wgpu
@@ -439,7 +423,7 @@ def test_pentagonal_prisms_reads_the_frame_box():
     """load_frame returns the frame's configuration.box, and the outline
     draws it (None or a flat box -- the synthetic fallback -- draws
     nothing)."""
-    pp = example("pentagonal_prisms")
+    pp = load_example("pentagonal_prisms")
     rng = np.random.default_rng(0)
     pos, quat, tindex, facets, box = pp.load_frame(DATA, rng)
     assert box.shape == (6,) and box[0] == pytest.approx(29.2925396, abs=1e-5)

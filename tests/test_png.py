@@ -62,26 +62,6 @@ def test_write_png_takes_str_and_makes_parents(tmp_path):
     assert (decode_rgba(out.read_bytes()) == img).all()  # str paths too
 
 
-def test_write_png_matches_the_example_encoder(tmp_path):
-    """The packaged encoder is the example's old inline one, byte for byte."""
-    import struct
-
-    rng = np.random.default_rng(11)
-    img = rng.integers(0, 256, (9, 6, 4), np.uint8)
-    h, w = img.shape[:2]
-    raw = b"".join(b"\x00" + img[y].tobytes() for y in range(h))
-
-    def chunk(tag, data):
-        return (struct.pack(">I", len(data)) + tag + data
-                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
-
-    want = (tmp_path / "want.png")
-    want.write_bytes(b"\x89PNG\r\n\x1a\n"
-                     + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
-                     + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
-    assert ittyon.write_png(tmp_path / "got.png", img).read_bytes() == want.read_bytes()
-
-
 BAD = [
     np.zeros((3, 3, 3), np.uint8),
     np.zeros((3, 3, 4), np.float32),

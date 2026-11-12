@@ -1,9 +1,14 @@
-"""The WGSL engine: vs the NumPy reference, vs Monte-Carlo unions, and its
-exact invariants (monotonicity in d_cut, no self-occlusion, union bounds)."""
+"""The WGSL engine: vs the float64 reference and Monte-Carlo ground truth,
+plus its invariants (monotonicity in d_cut, no self-occlusion, union bounds).
+
+Physics correctness is the contract: accessibility is compared far below
+8-bit resolution, shadow transmittance to a small tolerance, and binary
+opaque shadow decisions exactly where the predicate itself is exact.
+"""
 
 import numpy as np
-import rowan
 import pytest
+import rowan
 
 import ittyon
 from conftest import (
@@ -14,52 +19,96 @@ from conftest import (
     random_template,
     ref_pair_terms,
     ref_scene,
+    ref_scene_multi,
 )
+from helpers import LIGHT, assert_physics_close
 
 RAYS = 60_000
 SIGMA = 4.0
-LIGHT = np.array([0.3, -0.2, 0.927])  # arbitrary oblique unit light
+LIGHTS = (
+    LIGHT,
+    np.array([0.0, 0.0, 1.0]),  # light || z: degenerate for naive x/y binning
+    np.array([0.0, 1.0, 0.0]),
+)
+
+TEMPLATES = [
+    pytest.param(lambda r: prism_template(5), id="prism"),
+    pytest.param(lambda r: random_template(r, 9), id="hull-9"),
+    pytest.param(lambda r: random_template(r, 12), id="hull-12"),
+]
 
 
 def mc_sigma(p, n):
     return np.sqrt(max(p * (1.0 - p), 0.25 / n) / n)
 
 
-@pytest.mark.parametrize(
-    "tmpl",
-    [
-        lambda r: prism_template(5),
-        lambda r: random_template(r, 9),
-        lambda r: random_template(r, 12),
-    ],
-)
-def test_matches_numpy_reference(rng, device, tmpl):
-    """GPU vs the float64 reference on random dense scenes: the rendered
-    quantity (accessibility) agrees far below 8-bit resolution, exactly for
-    the binary shadow decisions."""
+@pytest.mark.parametrize("tmpl", TEMPLATES)
+@pytest.mark.parametrize("light", LIGHTS, ids=["oblique", "along-z", "along-y"])
+def test_engine_matches_reference(rng, device, tmpl, light):
+    """The dispatch agrees with the float64 reference for both alpha regimes
+    and every light direction, and shadows() is compute()'s S half.  The
+    candidate grids are supersets, so skipped pairs multiply by exactly 1."""
     fac = tmpl(rng)
-    pos, quat, _ = random_scene(rng, 10, fac)
-    occ_g, S_g = ittyon.compute(pos, quat, fac, LIGHT, 2.5, device=device)
-    occ_n, S_n = ref_scene(pos, quat, fac, LIGHT, 2.5)
-    acc = np.abs((1 - np.clip(occ_g, 0, 1)) - (1 - np.clip(occ_n, 0, 1))).max()
-    assert acc < 1e-4
-    assert (S_g == S_n).all()
-    assert (occ_g >= -1e-6).all() and (occ_g <= 1 + 1e-6).all()
+    pos, quat, tid = random_scene(rng, 12, fac)
+    alpha = np.where(tid == 1, 0.05, 1.0)
+    for a in (None, alpha):
+        occ, S = ittyon.compute(pos, quat, fac, light, 2.5, a, device=device)
+        occ_r, S_r = ref_scene(pos, quat, fac, light, 2.5, a)
+        assert_physics_close(occ, S, occ_r, S_r, s=1e-6)
+        S_only = ittyon.shadows(pos, quat, fac, light, 2.5, a, device=device)
+        assert np.allclose(S_only, S, atol=1e-6)
+        if a is None:  # no alpha is the all-opaque path
+            occ1, S1 = ittyon.compute(
+                pos, quat, fac, light, 2.5, np.ones(len(pos)), device=device
+            )
+            assert_physics_close(occ1, S1, occ, S)
+    assert occ.shape == S.shape == (len(pos) * fac.T,)
 
 
-def test_lone_body_has_no_self_occlusion(device):
-    """A lone body neither occludes nor shadows itself (the strict front test
-    and the j != i skip)."""
+@pytest.mark.parametrize("scene", ["prism-cube", "hull-sphere", "four"])
+def test_mixed_templates_match_reference(rng, device, scene):
+    """Mixed template lists: polygon occluders, analytic sphere occluders,
+    fan replication and slot layout all match the float64 reference."""
+    prism, cube, hull = prism_template(5), cube_template(), random_template(rng, 9)
+    big, small = ittyon.sphere(0.8), ittyon.sphere(0.35)
+    tmpls = {
+        "prism-cube": [prism, cube],
+        "hull-sphere": [hull, big],
+        "four": [prism, hull, big, small],
+    }[scene]
+    n = 12
+    tid = rng.integers(0, len(tmpls), n)
+    side = int(np.ceil(n ** (1 / 3)))
+    g = np.stack(
+        np.meshgrid(*[np.arange(side)] * 3, indexing="ij"), -1
+    ).reshape(-1, 3)[:n]
+    pitch = 2.3 * max(t.r_b for t in tmpls)
+    pos = (g + rng.uniform(0, 0.12, (n, 3))) * pitch
+    quat = rng.normal(size=(n, 4))
+    quat /= np.linalg.norm(quat, axis=1, keepdims=True)
+    alpha = np.where(tid % 2 == 1, 0.3, 1.0)
+    occ, S = ittyon.compute(
+        pos, quat, tmpls, LIGHT, 2.5, alpha, tindex=tid, device=device
+    )
+    occ_r, S_r = ref_scene_multi(pos, quat, tid, tmpls, LIGHT, 2.5, alpha)
+    assert occ.shape == occ_r.shape and S.shape == S_r.shape
+    assert_physics_close(occ, S, occ_r, S_r)
+
+
+@pytest.mark.parametrize("alpha", [None, 0.05], ids=["opaque", "translucent"])
+def test_lone_body_has_no_self_effect(device, alpha):
+    """A lone body neither occludes nor shadows itself, at any opacity."""
     fac = cube_template()
     occ, S = ittyon.compute(
         np.zeros((1, 3)),
         np.array([[1.0, 0, 0, 0]]),
         fac,
         LIGHT,
+        alpha=None if alpha is None else [alpha],
         device=device,
     )
-    assert occ == pytest.approx(np.zeros(fac.T), abs=1e-12)
-    assert (S == 1.0).all()
+    assert np.allclose(occ, 0.0, atol=1e-12)
+    assert np.allclose(S, 1.0)
 
 
 def test_empty_scene_dispatches_nothing(device):
@@ -75,19 +124,12 @@ def test_empty_scene_dispatches_nothing(device):
 
 
 def test_offcenter_template_shades_the_same_world(device):
-    """r_b must bound the body about its ROTATION origin (bodies are
-    R @ v + pos, not R @ (v - mean) + pos), so a template may sit anywhere
-    in its own coordinates: the same world geometry placed through a
-    centered template and a far-shifted one (pos - R @ shift) shades
-    identically, because the occluder cull, the neighbor-grid pads and the
-    per-body candidate balls all key on r_b.  The regression: measuring
-    r_b about the centroid underestimated those bounds, facet centroids
-    landed outside the AO grid and occluders were dropped -- occ off by
-    0.49 and 10 flipped shadow decisions on this scene."""
+    """r_b bounds the body about its rotation origin, so a template may sit
+    anywhere in its own coordinates: the same world geometry placed through
+    a centered template and a far-shifted one shades identically."""
     shift = np.array([5.0, -3.0, 2.0])
     cube = cube_template()
     off = ittyon.extract_facets(cube.v + shift)
-    # the bound itself: about the local origin, not the centroid
     assert off.r_b == pytest.approx(np.linalg.norm(cube.v + shift, axis=1).max())
     rng = np.random.default_rng(4)
     q = rng.normal(size=(5, 4))
@@ -99,63 +141,14 @@ def test_offcenter_template_shades_the_same_world(device):
     pos = np.vstack([g[:4] * 1.9 + rng.uniform(0, 0.15, (4, 3)), [[0.9, 0.9, 0.9]]])
     occ_c, S_c = ittyon.compute(pos, quat, cube, LIGHT, device=device)
     occ_o, S_o = ittyon.compute(pos - R @ shift, quat, off, LIGHT, device=device)
-    acc = np.abs((1 - np.clip(occ_c, 0, 1)) - (1 - np.clip(occ_o, 0, 1))).max()
-    assert acc < 1e-4  # only the f32 walk order differs between the grids
-    assert (S_c == S_o).all()  # the binary shadow decisions are exact
-    assert occ_c.max() > 0.05 and S_c.min() < 1.0  # nontrivial: bodies interact
-
-
-@pytest.mark.parametrize(
-    "tmpl",
-    [
-        lambda r: prism_template(5),
-        lambda r: random_template(r, 9),
-        lambda r: random_template(r, 12),
-    ],
-)
-@pytest.mark.parametrize(
-    "light",
-    [
-        np.array([0.3, -0.2, 0.927]),
-        np.array([0.0, 0.0, 1.0]),  # light || z: degenerate for naive x/y binning
-        np.array([0.0, 1.0, 0.0]),
-    ],
-)
-def test_grid_candidates_cover_the_cull_balls(rng, device, tmpl, light):
-    """The cell lists are supersets of the pairs the kernel's own culls
-    keep, and a skipped candidate multiplies the products by exactly 1.0:
-    the dispatch agrees with the float64 reference on every shadow
-    decision (all-opaque; with alpha, S carries only the f32 ulp of the
-    alpha upload) and on accessibility far below the 8-bit bar, for light
-    directions including the ones that degenerate a naive x/y shadow
-    grid.  The j != i self-skip holds in both candidate scans."""
-    fac = tmpl(rng)
-    pos, quat, tid = random_scene(rng, 12, fac)
-    alpha = np.where(tid == 1, 0.05, 1.0)  # translucent occluders exercise
-    for a in (None, alpha):  # both alpha regimes (opaque: S exact)
-        occ_g, S_g = ittyon.compute(pos, quat, fac, light, 2.5, a, device=device)
-        occ_n, S_n = ref_scene(pos, quat, fac, light, 2.5, a)
-        acc = np.abs(
-            (1 - np.clip(occ_g, 0, 1)) - (1 - np.clip(occ_n, 0, 1))
-        ).max()
-        assert acc < 1e-4
-        if a is None:
-            assert (S_g == S_n).all()
-        else:
-            assert np.abs(S_g - S_n).max() < 1e-6
-        assert (  # the shadows-only dispatch is the same computation
-            np.abs(
-                ittyon.shadows(pos, quat, fac, light, 2.5, a, device=device) - S_g
-            ).max()
-            == 0
-        )
+    assert_physics_close(occ_c, S_c, occ_o, S_o)
+    assert occ_c.max() > 0.05 and S_c.min() < 1.0  # bodies really interact
 
 
 def test_shadow_geometry_hand_case(device):
     """Cube A at the origin, cube B up and to the side, light along +z:
-    exactly the facets whose shadow ray hits B are blocked (a ray grazing
-    the closed body's boundary face counts as blocked), and every triangle
-    of a blocked facet is blocked (the fan shares the facet's sample)."""
+    exactly the facets whose shadow ray hits B are blocked, and every
+    triangle of a blocked facet is blocked (the fan shares its sample)."""
     fac = cube_template()
     pos = np.array([[0.0, 0, 0], [0.3, 0.3, 2.0]])
     _, S = ittyon.compute(
@@ -168,35 +161,26 @@ def test_shadow_geometry_hand_case(device):
     S = S.reshape(2, fac.T)[:, fac.tri_base]  # one value per facet
     key = {tuple(np.round(n, 6)): k for k, n in enumerate(fac.normal)}
     assert S[0, key[(0, 0, 1)]] == 0.0  # top/bottom/+x/+y rays hit B
-    assert S[0, key[(0, 0, -1)]] == 0.0  # (their vertical lines pass
-    assert S[0, key[(1, 0, 0)]] == 0.0  #  within half a unit of its
-    assert S[0, key[(0, 1, 0)]] == 0.0  #  center in x-y)
+    assert S[0, key[(0, 0, -1)]] == 0.0
+    assert S[0, key[(1, 0, 0)]] == 0.0
+    assert S[0, key[(0, 1, 0)]] == 0.0
     assert S[0, key[(-1, 0, 0)]] == 1.0  # -x/-y rays pass clear of B
     assert S[0, key[(0, -1, 0)]] == 1.0
     assert (S[1] == 1.0).all()  # B is the topmost body
 
 
-@pytest.mark.parametrize(
-    "tmpl",
-    [
-        lambda r: prism_template(5),
-        lambda r: random_template(r, 9),
-        lambda r: random_template(r, 12),
-    ],
-)
+@pytest.mark.parametrize("tmpl", TEMPLATES)
 def test_fan_shades_uniformly(rng, device, tmpl):
-    """Flat shading's contract: every triangle slot of a facet carries the
-    facet's own (occ, S) -- coplanar simplices never shade differently, the
-    regression guard for the per-triangle-sampling seam (the fan's two
-    triangles of one quad facet otherwise render a visible diagonal)."""
+    """Every triangle slot of a facet carries the facet's own (occ, S):
+    coplanar simplices never shade differently."""
     fac = tmpl(rng)
     pos, quat, _ = random_scene(rng, 8, fac)
     occ, S = ittyon.compute(pos, quat, fac, LIGHT, device=device)
     assert (occ > 0).any() and (S == 0).any()  # varying values to share
     for arr in (occ, S):
         slots = arr.reshape(len(pos), fac.T)
-        facet_vals = slots[:, fac.tri_base]  # one representative per fan
-        assert np.array_equal(slots, facet_vals[:, fac.tri_facet])
+        facet_vals = slots[:, fac.tri_base]
+        assert np.allclose(slots, facet_vals[:, fac.tri_facet], atol=1e-12)
 
 
 def test_larger_cutoff_never_darkens_less(rng, device):
@@ -210,13 +194,12 @@ def test_larger_cutoff_never_darkens_less(rng, device):
 
 def test_union_bounds_and_over_occlusion(rng, device):
     """Against exact-union MC on a dense cluster: the union stays below the
-    clamped sum (Kontkanen & Laine 2005, sec. 4.3), the product rule stays
-    within [max term, clamped sum], and the pack over-occludes on average."""
+    clamped sum, the product rule stays within [max term, clamped sum], and
+    the pack over-occludes on average."""
     r = np.random.default_rng(42)  # deterministic dense-cluster scene
     fac = random_template(r, 8)
     pos, quat, _ = random_scene(r, 6, fac)
     occ_g, _ = ittyon.compute(pos, quat, fac, LIGHT, 6.0, device=device)
-    # the facet values (one representative fan triangle per facet)
     occ_g = occ_g.reshape(len(pos), fac.T)[:, fac.tri_base].ravel()
     R = rowan.to_matrix(rowan.normalize(quat))
     terms = ref_pair_terms(pos, quat, fac, 6.0)

@@ -16,6 +16,7 @@ pytest.importorskip("wx")  # gui imports wx at package load
 gh = pytest.importorskip("gsd.hoomd")  # the reader's own dependency
 
 from conftest import cube_template, prism_template, random_scene  # noqa: E402
+from helpers import DATA, assert_image_close, load_example  # noqa: E402
 from gui import AZ0, EL0, OrbitCamera  # noqa: E402
 from gui.gsd import (  # noqa: E402
     GSDFrame,
@@ -37,7 +38,6 @@ from ittyon import (  # noqa: E402
     render_rgba,
 )
 
-DATA = Path(__file__).resolve().parents[1] / "268.gsd"
 TETRA = [[0.5, 0.5, 0.5], [0.5, -0.5, -0.5], [-0.5, 0.5, -0.5], [-0.5, -0.5, 0.5]]
 
 
@@ -341,7 +341,8 @@ def test_viewer_set_scene_offscreen(rng, device):
     )
     got = canvas.draw()
     m = got[..., 3] == 255  # interior pixels (MSAA edges carry k/4 alpha)
-    assert m.any() and (got[m] == want[m]).all()
+    assert m.any()
+    assert_image_close(got[m], want[m], tol=1)
     assert (v.cam.az, v.cam.el) == (az, el)  # the vantage survived
     assert v.raster._n_verts == len(soup2)  # a genuinely new Raster
     with pytest.raises(ValueError, match="empty scene"):
@@ -355,14 +356,8 @@ def test_example_helpers(tmp_path):
     script sits outside the packages -- and is named gsd_read, not gsd,
     so loading it can never shadow the gsd package)."""
     import argparse
-    import importlib.util
 
-    spec = importlib.util.spec_from_file_location(
-        "gsd_read_example",
-        Path(__file__).resolve().parents[1] / "docs" / "examples" / "gsd_read.py",
-    )
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
+    m = load_example("gsd_read")
     p = argparse.ArgumentParser()
     assert m.parse_alphas([], 3, p) == [1.0, 1.0, 1.0]
     assert m.parse_alphas(["1=0.05", "0=0.5"], 3, p) == [0.5, 0.05, 1.0]
@@ -382,30 +377,6 @@ def test_gsd_tile_is_a_two_row_picker():
     tile = GSDTile(lambda g: None)
     assert tile.title == "GSD" and tile._frame == -1  # the last frame
     assert GSDTile(lambda g: None, frame=3)._frame == 3
-
-
-@pytest.fixture(scope="module")
-def app():
-    try:
-        import wx
-
-        a = wx.App(False)
-    except (SystemExit, RuntimeError) as e:  # no display / no gui session
-        pytest.skip(f"no display for wx widgets: {e}")
-    yield a
-
-
-@pytest.fixture
-def sidebar(app):
-    import wx
-
-    from gui import Sidebar
-
-    frame = wx.Frame(None, title="t")
-    bar = Sidebar(frame)
-    frame.Show()
-    yield bar
-    frame.Destroy()
 
 
 @pytest.mark.skipif(not DATA.exists(), reason="268.gsd not in the checkout")

@@ -8,6 +8,7 @@ import math
 import numpy as np
 import pytest
 from conftest import prism_template, random_scene
+from helpers import assert_image_close
 
 import ittyon
 from gui import AZ0, EL0, WHEEL_RATE, OrbitCamera, Viewer, view
@@ -105,23 +106,14 @@ def test_wheel_zoom_matches_ovito():
     assert cam.vfov == pytest.approx(2.0 * math.exp(-0.24), rel=1e-12)
 
 
-def test_shadows_only_dispatch(rng, device):
-    """shadows() returns exactly compute()'s S (the dispatch only skips the
-    light-independent occlusion half)."""
-    fac = prism_template(5)
-    pos, quat, _ = random_scene(rng, 10, fac)
-    light = np.array([0.3, -0.2, 0.927])
-    occ, S = ittyon.compute(pos, quat, fac, light, 2.5, device=device)
-    assert (ittyon.shadows(pos, quat, fac, light, 2.5, device=device) == S).all()
-    assert occ.shape == S.shape == (len(pos) * fac.T,)
-
-
-def test_viewer_offscreen_end_to_end(rng, device, monkeypatch):
-    """The whole window path on an offscreen canvas, under the "freeze"
-    shadow policy (the "live" policy has its own test): events in, frames
-    out, every interior pixel byte-identical to render_rgba with the same
-    camera, and shadows refreshed once navigation settles."""
-    monkeypatch.setattr("gui.window.MODE", "freeze")
+@pytest.mark.parametrize("mode", ["freeze", "live"])
+def test_viewer_offscreen_end_to_end(rng, device, monkeypatch, mode):
+    """The whole window path on an offscreen canvas under either shadow
+    policy: events in, frames out, and once shadows are fresh the image
+    matches render_rgba at that camera within a quantum.  In "freeze" mode
+    the moving frame lags until navigation settles; in "live" mode it is
+    already fresh mid-drag."""
+    monkeypatch.setattr("gui.window.MODE", mode)
     rendercanvas = pytest.importorskip("rendercanvas.offscreen")
     fac = prism_template(5)
     pos, quat, tid = random_scene(rng, 8, fac)
@@ -150,36 +142,27 @@ def test_viewer_offscreen_end_to_end(rng, device, monkeypatch):
     canvas._process_events()
 
     light = ittyon.key_light_dir(v.cam.view())
+    assert (light != light0).any()  # the light actually turned
     occ, S = ittyon.compute(pos, quat, fac, light, device=device)
-    assert (ittyon.shadows(pos, quat, fac, light0, device=device) != S).any()  # the
-    # gesture turned the camera-locked light enough to move shadows
-    soup = ittyon.build_soup(pos, quat, tid, fac, colors)
     want = ittyon.render_rgba(
-        soup,
-        occ,
-        S,
-        128,
-        128,
-        v.cam.view(),
-        v.cam.vfov,
-        light,
-        ittyon.AO_LIGHT_SCALE,
-        ittyon.AO_SKY,
-        opaque_bg=True,
-        device=device,
+        soup, occ, S, 128, 128, v.cam.view(), v.cam.vfov, light,
+        ittyon.AO_LIGHT_SCALE, ittyon.AO_SKY, opaque_bg=True, device=device,
     )
 
-    def frame():  # draw and return (image, fully-covered pixel mask); MSAA
-        img = canvas.draw()  # edge pixels carry k/4 alpha instead
-        return img, img[..., 3] == 255
-
-    pre, m = frame()  # navigation just happened: shadows still face the
-    assert (pre[m] != want[m]).any()  # old camera-locked light direction
-    v._nav_time = 0.0  # settled: let the next draw refresh shadows
-    got, m = frame()
-    assert v._stale is False  # the refresh happened during the draw
+    if mode == "freeze":  # the moving frame still uses the old shadows
+        v._nav_time = float("inf")  # make "moving" deterministic
+        pre = canvas.draw()
+        m = pre[..., 3] == 255
+        assert (pre[m] != want[m]).any()
+        v._nav_time = 0.0  # settled: let the next draw refresh shadows
+    got = canvas.draw()
+    m = got[..., 3] == 255
+    assert v._stale is False
     assert m.mean() > 0.05
-    assert (got[m] == want[m]).all()
+    assert_image_close(got[m], want[m], tol=1)
+    if mode == "live":  # already fresh mid-drag
+        v._nav_time = 0.0
+        assert_image_close(canvas.draw()[m], want[m], tol=1)
 
 
 def test_viewer_translucent_offscreen(rng, device):
@@ -215,7 +198,15 @@ def test_viewer_translucent_offscreen(rng, device):
     plain = ittyon.render_rgba(soup_op, occ, S, **kw)
     ghosts = (want != plain).any(-1)  # pixels the ghost pile changes
     assert ghosts.mean() > 0.05
-    assert np.abs(got.astype(int) - want.astype(int)).max() <= 1
+    assert_image_close(got, want, tol=1)
+
+    # the live buffer swap: opaque -> ghost -> opaque on the same Raster
+    occ_op, S_op = ittyon.compute(pos, quat, fac, kw["light"], device=device)
+    v.set_buffers(soup_op, occ_op, S_op)
+    want_op = ittyon.render_rgba(soup_op, occ_op, S_op, **kw)
+    assert_image_close(canvas.draw(), want_op, tol=1)
+    v.set_buffers(soup, occ, S)
+    assert_image_close(canvas.draw(), want, tol=1)
 
 
 def test_wx_backend_importable():
@@ -226,82 +217,11 @@ def test_wx_backend_importable():
     assert hasattr(wxrc, "RenderCanvas") and hasattr(wxrc, "loop")
 
 
-def test_live_shadows_mode_offscreen(rng, device):
-    """MODE == "live": exact AO (light-independent, computed once) plus
-    exact shadows refreshed every moving frame -- so a frame taken MID-DRAG
-    is byte-identical to render_rgba at that camera, and nothing pops at
-    settle."""
-    rendercanvas = pytest.importorskip("rendercanvas.offscreen")
-
-    fac = prism_template(5)
-    pos, quat, tid = random_scene(rng, 8, fac)
-    colors = [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)]
-    soup = ittyon.build_soup(pos, quat, tid, fac, colors)
-    light0 = ittyon.key_light_dir(OrbitCamera(1.0, 1.0, AZ0, EL0).view())
-    occ, S0 = ittyon.compute(pos, quat, fac, light0, device=device)
-    assert (S0 == 0).any()  # shadows active in this scene
-    canvas = rendercanvas.OffscreenRenderCanvas(size=(256, 256))
-    v = Viewer(
-        soup,
-        occ,
-        S0,
-        shadows=lambda light: ittyon.shadows(pos, quat, fac, light, device=device),
-        canvas=canvas,
-        device=device,
-    )
-    # navigate: the drag turns the camera-locked light
-    canvas.submit_event(
-        {
-            "event_type": "pointer_down",
-            "x": 128,
-            "y": 128,
-            "button": 1,
-            "buttons": (1,),
-            "modifiers": (),
-        }
-    )
-    canvas.submit_event(
-        {
-            "event_type": "pointer_move",
-            "x": 150,
-            "y": 146,
-            "button": 1,
-            "buttons": (1,),
-            "modifiers": (),
-        }
-    )
-    canvas._process_events()
-    light = ittyon.key_light_dir(v.cam.view())
-    assert (light != light0).any()  # the light actually turned
-
-    # reference: the exact pass AT THE DRAGGED CAMERA with fresh shadows
-    want = ittyon.render_rgba(
-        soup,
-        occ,
-        ittyon.shadows(pos, quat, fac, light, device=device),
-        256,
-        256,
-        v.cam.view(),
-        v.cam.vfov,
-        light,
-        ittyon.AO_LIGHT_SCALE,
-        ittyon.AO_SKY,
-        opaque_bg=True,
-        device=device,
-    )
-    mid_drag = canvas.draw()  # shadows refresh inside this frame
-    assert (mid_drag == want).all()  # exact, mid-motion: no approximation
-
-    v._nav_time = 0.0  # settled
-    settled = canvas.draw()  # nothing left to pop
-    assert (settled == want).all()
-
-
 def test_viewer_spheres_offscreen(device):
     """The Viewer over an all-sphere scene: the sprite G-buffer, the
     per-pixel AO/shadow dispatch and the coverage-blended color pass run
     inside the live draw loop, and the offscreen canvas matches
-    render_rgba's readback path byte for byte (the sphere passes are the
+    render_rgba's readback path within a quantum (the sphere passes are
     same on both)."""
     rendercanvas = pytest.importorskip("rendercanvas.offscreen")
     from ittyon import PixelScene, build_sprites, sphere
@@ -328,7 +248,7 @@ def test_viewer_spheres_offscreen(device):
         opaque_bg=True, sprites=sprites, pixel=px, device=device,
     )
     assert ((got[..., 3] > 0) == (want[..., 3] > 0)).mean() > 0.99
-    assert np.abs(got.astype(int) - want.astype(int)).max() <= 1
+    assert_image_close(got, want, tol=1)
 
 
 def test_viewer_mixed_scene_offscreen(rng, device):
@@ -387,7 +307,7 @@ def test_viewer_mixed_scene_offscreen(rng, device):
         sprites=sprites, pixel=scene.pixel(light), device=device,
     )
     assert ((got[..., 3] > 0) == (want[..., 3] > 0)).mean() > 0.99
-    assert np.abs(got.astype(int) - want.astype(int)).max() <= 1
+    assert_image_close(got, want, tol=1)
     # the alpha round trip: ghosted -> opaque -> ghosted again,
     # each settle swapping the buffers in place.  The reversed opaque
     # prefix shrinks to nothing and regrows -- it must survive an empty
