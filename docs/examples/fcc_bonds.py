@@ -10,11 +10,13 @@ lattice's contact distance -- joined by a capsule of radius --bond-radius
 capsule feature's tour: bonds drawn beside the cell outline's box_capsules
 in the other examples, and the LIVE add/remove path exercised in --view.
 
-    --view     the interactive window with a Bonds checkbox: ticking and
-               unticking calls Viewer.set_buffers(capsules=...), which is
-               Raster.set_capsules under it -- ONE buffer rewrite (a fresh
-               buffer only when the count grew), no pipeline churn, no
-               re-frame, the next frame draws the new bonds.  The Render
+    --view     the interactive window with a Bonds tile: a checkbox that
+               adds/removes them and a text entry for the capsule RADIUS
+               (applied on Enter or when the field loses focus; an invalid
+               entry reverts) -- both through Viewer.set_buffers ->
+               Raster.set_capsules: ONE buffer rewrite (a fresh buffer
+               only when the count changed), no pipeline churn, no
+               re-frame; the next frame draws the new bonds.  The Render
                and Opacity tiles ride along as usual.
     default    an offscreen PNG through gui.Scene (bonds on; --no-bonds
                for the bare shrunk lattice).
@@ -100,49 +102,108 @@ def main(argv=None):
         from gui.window import MainWindow
 
         class BondsTile(Tile):
-            """The one-checkbox tile: the live capsule add/remove path."""
+            """The Bonds tile: a checkbox (draw them or not) and a text
+            entry for the capsule RADIUS, both announced through one
+            callback as (on, radius) -- the live capsule path (add/remove
+            AND a same-count rewrite, which set_capsules serves with one
+            buffer write).  The state lives on self, never in the widgets:
+            the sidebar may rebuild the tile at any time."""
 
-            def __init__(self, on_toggle, checked, title="Bonds"):
+            rows = 3  # the checkbox row + the radius row, unsquished
+
+            def __init__(self, on_change, on, radius, title="Bonds"):
                 super().__init__(title)
-                self._on_toggle = on_toggle
-                self._checked = checked
+                self._on_change = on_change
+                self.on, self.radius = bool(on), float(radius)
+                self._text = f"{self.radius:g}"  # the last VALID text
 
             def build(self, parent):
                 import wx
 
-                # the checkbox IS the tile window (TextTile's pattern): no
-                # sizer, so no sizer-flag traps -- wx asserts (and dies in
-                # a mount) on alignment flags against a vertical sizer
-                cb = wx.CheckBox(parent, label="draw bonds")
-                cb.SetValue(self._checked)
-                cb.Bind(wx.EVT_CHECKBOX, lambda _e: self._on_toggle(cb.GetValue()))
-                self.window = cb
-                return cb
+                u = self.sidebar.units
+                box = wx.Panel(parent)
+                s = wx.BoxSizer(wx.VERTICAL)
+                self._cb = wx.CheckBox(box, label="draw bonds")
+                self._cb.SetValue(self.on)
+                self._cb.Bind(wx.EVT_CHECKBOX,
+                              lambda _e: self._announce(self._cb.GetValue(),
+                                                        self.radius))
+                s.Add(self._cb, 0, wx.BOTTOM, u.rh(0.2))
+                row = wx.BoxSizer(wx.HORIZONTAL)  # a HORIZONTAL row: the
+                # alignment flag below is legal here (it asserted in the
+                # vertical sizer above -- that was the mount-time crash)
+                row.Add(wx.StaticText(box, label="radius"),
+                        0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, u.cw(0.5))
+                self._field = wx.TextCtrl(
+                    box, value=self._text, size=(u.cw(6), -1),
+                    style=wx.TE_PROCESS_ENTER)
+                self._field.SetMinSize((1, -1))  # shrink with the column
+                self._field.Bind(wx.EVT_TEXT_ENTER, lambda _e: self._edited())
+                self._field.Bind(wx.EVT_KILL_FOCUS, lambda _e: self._edited())
+                row.Add(self._field, 1)
+                s.Add(row, 0, wx.EXPAND)
+                box.SetSizer(s)
+                self.window = box
+                return box
+
+            def close(self):
+                self._cb = self._field = None
+
+            def _edited(self):
+                """Enter or a lost focus: parse the field, keep a valid
+                positive float, revert the text to the last valid one
+                otherwise -- a bad entry never reaches the renderer."""
+                try:
+                    r = float(self._field.GetValue().strip())
+                    if not r > 0.0 or not np.isfinite(r):
+                        raise ValueError
+                except ValueError:
+                    self._field.ChangeValue(self._text)
+                    return
+                self._text = f"{r:g}"
+                self._announce(self._cb.GetValue(), r)
+
+            def _announce(self, on, radius):
+                self.on, self.radius = on, radius
+                self._on_change(on, radius)
 
         class BondsWindow(MainWindow):
-            """The standard tiles plus the Bonds toggle, wired to the viewer."""
+            """The standard tiles plus Bonds, wired to the viewer: the
+            toggle and the radius both rebuild the capsule array through
+            Viewer.set_buffers -- no pipeline churn, no re-frame."""
 
-            def __init__(self, scene, the_bonds, **kw):
-                # normalized: an absent bond set toggles on from empty
-                self._bonds = the_bonds if the_bonds is not None else \
-                    np.zeros(0, ittyon.CAPSULE_DTYPE)
+            def __init__(self, scene, pos, pairs, radius, color, show, **kw):
+                self._pos, self._pairs = pos, pairs
+                self._color, self._show = color, show
+                self._radius = float(radius)
                 super().__init__(scene, **kw)
+
+            def _capsules(self, radius):
+                if not len(self._pairs):
+                    return np.zeros(0, ittyon.CAPSULE_DTYPE)
+                return ittyon.build_capsules(
+                    self._pos[self._pairs[:, 0]], self._pos[self._pairs[:, 1]],
+                    radius, [self._color],
+                )
 
             def default_tiles(self):
                 return [
-                    BondsTile(self._set_bonds, len(self._bonds) > 0),
+                    BondsTile(self._set_bonds, self._show, self._radius),
                     RenderTile(lambda w, h: self.scene.render(
                         self.viewer.cam.view(), self.viewer.cam.vfov, w, h)),
                     OpacityTile(self.scene.alphas, on_change=self._set_alphas,
                                 colors=self.scene.colors),
                 ]
 
-            def _set_bonds(self, on):
-                caps = self._bonds if on else np.zeros(0, ittyon.CAPSULE_DTYPE)
-                self.viewer.set_buffers(capsules=caps)  # one buffer rewrite
+            def _set_bonds(self, on, radius):
+                self._radius = radius
+                caps = self._capsules(radius) if on else np.zeros(
+                    0, ittyon.CAPSULE_DTYPE)
+                self.viewer.set_buffers(capsules=caps)
 
         scene = Scene(pos, quat, tindex, templates, colors, capsules=bonds)
-        BondsWindow(scene, bonds, title="fcc bonds -- live capsules").run()
+        BondsWindow(scene, pos, pairs, bond_r, BOND_COLOR, bonds is not None,
+                    title="fcc bonds -- live capsules").run()
         return 0
 
     from gui.scene import Scene
