@@ -146,15 +146,16 @@ class ExpressionSelectionTile(Tile):
     """The Expression Selection tile: a multi-line cell of Python whose
     LAST EXPRESSION is the selection -- one boolean per particle over
     `frame.particles` (see gui.expr).  The cell runs LIVE: every edit
-    settles `SETTLE` seconds of typing silence into a run (the Apply
-    button and Ctrl+Enter run it now; plain Enter makes a newline), and
-    the tile runs once at mount.  `run_code` (from the wiring window)
-    takes the cell text and returns the mask, raising with a message when
-    the cell or the data is wrong -- the message lands on the tile's
-    one-line status and the LAST GOOD SELECTION stays in force until the
-    cell turns valid again.  `on_select(mask, highlight)` hears every
-    successful run; `on_highlight(on)` hears the checkbox (tinting toward
-    #F9F871, display only, on by default) without re-running anything.
+    settles `SETTLE` seconds of typing silence into a run (Ctrl+Enter
+    runs it at once; plain Enter makes a newline), and the tile runs once
+    at mount -- there is no run button, the settle IS the run.
+    `run_code` (from the wiring window) takes the cell text and returns
+    the mask, raising with a message when the cell or the data is wrong
+    -- the message lands on the tile's one-line status and the LAST GOOD
+    SELECTION stays in force until the cell turns valid again.
+    `on_select(mask, highlight)` hears every successful run;
+    `on_highlight(on)` hears the checkbox (tinting toward #F9F871,
+    display only, on by default) without re-running anything.
 
     The cell text, the mask and the checkbox live on `self`, so the tile
     survives a rebuild (the sidebar may remount it at any time)."""
@@ -173,7 +174,7 @@ class ExpressionSelectionTile(Tile):
         self.highlight = True
         self._status = ""  # the last status line (drives the widget when built)
         self._timer = None  # the debounce timer (only while mounted)
-        self._editor = self._button = self._check = self._note = None
+        self._editor = self._check = self._note = None
 
     def build(self, parent):
         import wx
@@ -188,16 +189,13 @@ class ExpressionSelectionTile(Tile):
         self._editor.SetMinSize((1, u.rh(3)))  # shrink with the column
         self._editor.SetToolTip(
             "python; np, frame (the whole gsd frame), N (particles) are "
-            "bound; the last expression selects; runs as you type "
-            "(Ctrl+Enter runs it now)"
+            "bound; the last expression selects; it runs as you type "
+            "(Ctrl+Enter runs it at once)"
         )
         self._editor.Bind(wx.EVT_KEY_DOWN, self._on_key)
         self._editor.Bind(wx.EVT_TEXT, self._on_text)
         s.Add(self._editor, 0, wx.EXPAND | wx.BOTTOM, u.rh(0.3))
         row = wx.BoxSizer(wx.HORIZONTAL)
-        self._button = wx.Button(box, label="Run now")
-        self._button.Bind(wx.EVT_BUTTON, lambda _e: self.run())
-        row.Add(self._button, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, u.cw(1))
         self._check = wx.CheckBox(box, label="highlight")
         self._check.SetValue(self.highlight)
         self._check.Bind(wx.EVT_CHECKBOX, self._on_check)
@@ -215,7 +213,7 @@ class ExpressionSelectionTile(Tile):
         if self._timer is not None:
             self._timer.Stop()
         self._timer = None
-        self._note = self._button = self._check = self._editor = None
+        self._note = self._check = self._editor = None
 
     def resized(self, width):
         pass  # the editor keeps its rows; the status line clips

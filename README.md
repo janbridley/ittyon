@@ -415,9 +415,9 @@ The standard set (mounted by default, wired to the window's `scene` and `viewer`
   `gui.expr.evaluate` with `frame` (the whole loaded `gsd.hoomd.Frame` —
   `frame.particles.typeid`, `frame.particles.mass`, `frame.log['grain/polar_deg']`,
   whatever the file holds), `np` and `N` bound. The cell runs **live**: once at mount,
-  again 0.35 s after every burst of typing (Ctrl+Enter or the *Run now* button runs it
-  immediately; plain Enter makes a newline), the status line saying `n / N selected` or
-  the error — and while a half-typed cell errors, the **last good selection stays in
+  again 0.35 s after every burst of typing (Ctrl+Enter runs it at once; plain Enter
+  makes a newline — no run button, the settle *is* the run), the status line saying
+  `n / N selected` or the error — and while a half-typed cell errors, the **last good selection stays in
   force**. A *highlight* checkbox (on by default) tints the selection 65 % toward
   `#F9F871` — display only, one color-column upload, no physics. The cell is **real
   Python in process**: statements may precede the selecting expression, and the trust
