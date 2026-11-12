@@ -344,7 +344,6 @@ def test_viewer_set_scene_offscreen(rng, device):
     assert m.any()
     assert_image_close(got[m], want[m], tol=1)
     assert (v.cam.az, v.cam.el) == (az, el)  # the vantage survived
-    assert v.raster._n_verts == len(soup2)  # a genuinely new Raster
     with pytest.raises(ValueError, match="empty scene"):
         v.set_scene(soup2[:0], occ2, S2)
 

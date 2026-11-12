@@ -26,7 +26,15 @@ import numpy as np
 import wgpu
 from numpy.typing import ArrayLike
 
-from .geometry import CAPSULE_DTYPE, SOUP_DTYPE, SPRITE_DTYPE, Facets, facet_edge_table
+from ._layout import UNIFORMS
+from .geometry import (
+    CAPSULE_DTYPE,
+    SOUP_DTYPE,
+    SPRITE_DTYPE,
+    Facets,
+    facet_edge_table,
+    scene_bounds,
+)
 
 # pinned OVITO/Tachyon constants (sources in the README)
 KEY_LIGHT_LAT, KEY_LIGHT_LON = math.radians(10.0), math.radians(-10.0)
@@ -194,220 +202,130 @@ def _pipeline(device, fmt, kind):
     return _PIPES[key]
 
 
-def _build_pipeline(device, fmt, kind):
-    """One pipeline variant for the SOUP_DTYPE / SPRITE_DTYPE layouts.
+def _attrs(dtype, fields):
+    """Vertex attribute descriptors for one interleaved layout: `fields`
+    is [(name, wgsl format)] in shader_location order."""
+    return [
+        {"shader_location": i, "format": f, "offset": dtype.fields[n][1]}
+        for i, (n, f) in enumerate(fields)
+    ]
 
-    opaque: 1 color target, depth write -- the all-opaque quantizing path.
-    cover:  the opaque pass when translucent triangles exist: the same
-            target plus the coverage revealage (cleared 1, multiplied by
-            1 - src.a = 0 per covered opaque sample).
-    trans:  the translucent pass: accumulation + the two revealage
-            products, back-face culled, depth-tested without write.
-    composite: the fullscreen WBOIT composite (on-screen draws).
-    scover: the spheres' pass 1: every fragment solves its exact hit and
-            writes its per-sample depth, the coverage target (+ the
-            coverage revealage, scover_cover), its body id and a 1 into
-            the color target's alpha (_UNION: the opaque layer's exact
-            per-sample coverage union) -- no shaded color, no physics.
-            The id write rides the same depth test and alpha-to-coverage
-            mask the color write rides, so the target holds the sphere
-            that WON each MSAA sample.
-    sshade: the spheres' pass 2: the sprites redrawn in REVERSE instance
-            order, depth-tested less-EQUAL without write, each fragment
-            running the shared pair physics ONLY when its body owns a
-            sample of the pixel (the ids from scover) -- the hidden ~7 of
-            8 overlapping fragments discard after four texture loads
-            instead of walking the AO candidate list (SPHERES.md F).
-    capsule / capsule_cover: the capsules' ONE pass (no physics to
-            amortize, so no winner ids; the cover variant also zeroes the
-            coverage revealage raw): the exact hit, its depth, the coverage
-            scratch (the a2c mask source) and the color."""
-    attrs = [
-        {"shader_location": i, "format": f, "offset": SOUP_DTYPE.fields[n][1]}
-        for i, (n, f) in enumerate(
-            [
-                ("p", "float32x3"),
-                ("n", "float32x3"),
-                ("c", "float32x3"),
-                ("slot", "uint32"),
-                ("a", "float32"),
-                ("uv", "float32x2"),
-                ("facet", "uint32"),
-            ]
-        )
-    ]
-    sprite_attrs = [
-        {"shader_location": i, "format": f, "offset": SPRITE_DTYPE.fields[n][1]}
-        for i, (n, f) in enumerate(
-            [
-                ("p", "float32x3"),
-                ("r", "float32"),
-                ("c", "float32x3"),
-                ("a", "float32"),
-                ("id", "uint32"),
-            ]
-        )
-    ]
-    capsule_attrs = [
-        {"shader_location": i, "format": f, "offset": CAPSULE_DTYPE.fields[n][1]}
-        for i, (n, f) in enumerate([("p0", "float32x3"), ("p1", "float32x3"),
-                                    ("r", "float32"), ("c", "float32x3")])
-    ]
-    shader = device.create_shader_module(code=WGSL)
+
+# the three interleaved layouts (geometry's dtypes), one row each
+_SOUP_ATTRS = _attrs(SOUP_DTYPE, [
+    ("p", "float32x3"), ("n", "float32x3"), ("c", "float32x3"),
+    ("slot", "uint32"), ("a", "float32"), ("uv", "float32x2"),
+    ("facet", "uint32"),
+])
+_SPRITE_ATTRS = _attrs(SPRITE_DTYPE, [
+    ("p", "float32x3"), ("r", "float32"), ("c", "float32x3"),
+    ("a", "float32"), ("id", "uint32"),
+])
+_CAPSULE_ATTRS = _attrs(CAPSULE_DTYPE, [
+    ("p0", "float32x3"), ("p1", "float32x3"), ("r", "float32"),
+    ("c", "float32x3"),
+])
+_LAYOUTS = {  # layout -> (dtype, attributes, step mode, vertex entry)
+    "soup": (SOUP_DTYPE, _SOUP_ATTRS, "vertex", "vs"),
+    "sprite": (SPRITE_DTYPE, _SPRITE_ATTRS, "instance", "vs_sprite"),
+    "capsule": (CAPSULE_DTYPE, _CAPSULE_ATTRS, "instance", "vs_capsule"),
+}
+
+# one pipeline variant per `kind`: (vertex layout -- None for the
+# fullscreen composite, back-face cull, depth (write, compare) or None,
+# MSAA sample count, alpha-to-coverage, fragment entry point); the
+# attachments come from _targets.  The pass semantics: "cover" is the
+# opaque triangle pass plus the coverage revealage; "trans" accumulates
+# the WBOIT layers back-face culled, depth-tested without write; "scover"
+# solves each sphere fragment's exact hit once (per-sample depth, winner
+# ids, the union alpha -- the id write rides the same depth test and a2c
+# mask as a color write), "scover_cover" adds the raw revealage zero;
+# "sshade" redraws the winners REVERSED, less-equal, physics for owners
+# only; "strans" is a ghost sphere; the capsule passes draw the exact
+# spherocylinder with the a2c scratch in attachment 0.
+_PIPE_SPECS = {  # kind: (layout, cull, depth (write, compare), samples, a2c, fs)
+    "opaque":        ("soup", "none", (True, "less"), MSAA, False, "opaque"),
+    "cover":         ("soup", "none", (True, "less"), MSAA, False, "opaque"),
+    "trans":         ("soup", "back", (False, "less"), MSAA, False, "trans"),
+    "scover":        ("sprite", "none", (True, "less"), MSAA, True, "scover"),
+    "scover_cover":  ("sprite", "none", (True, "less"), MSAA, True, "scover_cover"),
+    "sshade":        ("sprite", "none", (False, "less-equal"), MSAA, True, "sshade"),
+    "strans":        ("sprite", "none", (False, "less"), MSAA, False, "strans"),
+    "capsule":       ("capsule", "none", (True, "less"), MSAA, True, "capsule"),
+    "capsule_cover": ("capsule", "none", (True, "less"), MSAA, True, "capsule_cover"),
+    "composite":     (None, "none", None, 1, False, "full"),
+}
+
+
+def _targets(kind, fmt):
+    """The color attachments of one pipeline variant (attachment 0 of
+    every a2c pass must be float/unorm: Metal's mask source rule)."""
+    if kind in ("trans", "strans"):  # accum +=, Rtl *= 1 - a, Rcov *= 1 - a
+        return [
+            {"format": WBOIT_FMT, "blend": _ADD},
+            {"format": WBOIT_FMT, "blend": _MUL},
+            {"format": WBOIT_FMT, "blend": _MUL},
+        ]
+    if kind == "opaque":
+        return [{"format": fmt, "blend": None}]
+    if kind == "cover":
+        return [
+            {"format": fmt, "blend": None},
+            {"format": WBOIT_FMT, "blend": _MUL},  # rcov *= 1 - a
+        ]
+    if kind == "sshade":
+        return [{"format": fmt, "blend": _REPLACE_RGB}]
     if kind == "composite":
-        return device.create_render_pipeline(
-            layout="auto",
-            vertex={"module": shader, "entry_point": "vs_full"},
-            primitive={"topology": "triangle-list", "cull_mode": "none"},
-            multisample={"count": 1},
-            fragment={
-                "module": shader,
-                "entry_point": "fs_full",
-                "targets": [{"format": fmt}],
-            },
-        )
+        return [{"format": fmt}]
     if kind in ("scover", "scover_cover"):
-        targets = [{"format": COV_FMT, "blend": _COVER},   # 0: float (a2c)
-                   {"format": GID_FMT}]                     # 1: winner ids
+        targets = [
+            {"format": COV_FMT, "blend": _COVER},  # 0: the a2c scratch
+            {"format": GID_FMT},                   # the winner ids
+        ]
         if kind == "scover_cover":
             targets.append({"format": WBOIT_FMT})  # rcov := 0 (the raw write)
         targets.append({"format": fmt, "blend": _UNION})  # the union alpha
-        return device.create_render_pipeline(
-            layout="auto",
-            vertex={
-                "module": shader,
-                "entry_point": "vs_sprite",
-                "buffers": [{"array_stride": SPRITE_DTYPE.itemsize, "step_mode": "instance", "attributes": sprite_attrs}],
-            },
-            primitive={"topology": "triangle-list", "cull_mode": "none"},
-            depth_stencil={
-                "format": wgpu.TextureFormat.depth24plus,
-                "depth_write_enabled": True,  # the winners' per-sample depth
-                "depth_compare": "less",      # the single-pass semantics
-            },
-            multisample={"count": MSAA,
-                         "alpha_to_coverage_enabled": True},  # per SAMPLE
-            fragment={
-                "module": shader,
-                "entry_point": "fs_scover_cover" if kind == "scover_cover" else "fs_scover",
-                "targets": targets,
-            },
-        )
-    if kind == "sshade":  # the sphere shade pass: physics for owners only
-        return device.create_render_pipeline(
-            layout="auto",
-            vertex={
-                "module": shader,
-                "entry_point": "vs_sprite",
-                "buffers": [{"array_stride": SPRITE_DTYPE.itemsize, "step_mode": "instance", "attributes": sprite_attrs}],
-            },
-            primitive={"topology": "triangle-list", "cull_mode": "none"},
-            depth_stencil={
-                "format": wgpu.TextureFormat.depth24plus,
-                "depth_write_enabled": False,
-                # each winner compares against the depth it stored in the
-                # cover pass; the REVERSED instance order makes the last
-                # writer at a sample the first-drawn, restoring the strict
-                # less tie-break at exact depth ties
-                "depth_compare": "less-equal",
-            },
-            multisample={"count": MSAA,
-                         "alpha_to_coverage_enabled": True},  # per SAMPLE
-            fragment={
-                "module": shader,
-                "entry_point": "fs_sshade",
-                "targets": [{"format": fmt, "blend": _REPLACE_RGB}],
-            },
-        )
-    if kind == "strans":  # a ghost sphere: WBOIT by exact coverage
-        return device.create_render_pipeline(
-            layout="auto",
-            vertex={
-                "module": shader,
-                "entry_point": "vs_sprite",
-                "buffers": [{"array_stride": SPRITE_DTYPE.itemsize, "step_mode": "instance", "attributes": sprite_attrs}],
-            },
-            primitive={"topology": "triangle-list", "cull_mode": "none"},
-            depth_stencil={
-                "format": wgpu.TextureFormat.depth24plus,
-                "depth_write_enabled": False,
-                "depth_compare": "less",  # occlusion by opaque bodies, exact
-            },
-            multisample={"count": MSAA},
-            fragment={
-                "module": shader,
-                "entry_point": "fs_strans",
-                "targets": [
-                    {"format": WBOIT_FMT, "blend": _ADD},  # accum +=
-                    {"format": WBOIT_FMT, "blend": _MUL},  # Rtl *= 1 - a*c
-                    {"format": WBOIT_FMT, "blend": _MUL},  # Rcov *= 1 - a*c
-                ],
-            },
-        )
-    if kind in ("capsule", "capsule_cover"):
-        # the capsules' one pass: the a2c mask must come from a float/unorm
-        # attachment 0, so the coverage target rides first and the color
-        # target LAST (scover's own arrangement); the cover variant appends
-        # the revealage between them, written raw (no blend)
-        targets = [{"format": COV_FMT, "blend": _COVER}]    # 0: float (a2c)
-        if kind == "capsule_cover":
-            targets.append({"format": WBOIT_FMT})  # rcov := 0 (the raw write)
-        targets.append({"format": fmt, "blend": _COVER})    # the real target
-        return device.create_render_pipeline(
-            layout="auto",
-            vertex={
-                "module": shader,
-                "entry_point": "vs_capsule",
-                "buffers": [{"array_stride": CAPSULE_DTYPE.itemsize, "step_mode": "instance", "attributes": capsule_attrs}],
-            },
-            primitive={"topology": "triangle-list", "cull_mode": "none"},
-            depth_stencil={
-                "format": wgpu.TextureFormat.depth24plus,
-                "depth_write_enabled": True,   # the exact hit's own depth
-                "depth_compare": "less",       # occlusion both ways, exact
-            },
-            multisample={"count": MSAA,
-                         "alpha_to_coverage_enabled": True},  # per SAMPLE
-            fragment={
-                "module": shader,
-                "entry_point": "fs_capsule_cover" if kind == "capsule_cover" else "fs_capsule",
-                "targets": targets,
-            },
-        )
-    targets = [{"format": fmt, "blend": None}]
-    if kind == "cover":
-        targets.append({"format": WBOIT_FMT, "blend": _MUL})  # rcov *= 1 - a
-    if kind == "trans":
-        targets = [
-            {"format": WBOIT_FMT, "blend": _ADD},  # accum +=
-            {"format": WBOIT_FMT, "blend": _MUL},  # Rtl *= 1 - alpha
-            {"format": WBOIT_FMT, "blend": _MUL},  # Rcov *= 1 - alpha
-        ]
-    return device.create_render_pipeline(
-        layout="auto",
-        vertex={
+        return targets
+    targets = [{"format": COV_FMT, "blend": _COVER}]  # capsule / capsule_cover
+    if kind == "capsule_cover":
+        targets.append({"format": WBOIT_FMT})  # rcov := 0 (the raw write)
+    targets.append({"format": fmt, "blend": _COVER})  # the real target, LAST
+    return targets
+
+
+def _build_pipeline(device, fmt, kind):
+    """One pipeline variant for `kind`, straight from _PIPE_SPECS."""
+    layout, cull, depth, samples, a2c, fs = _PIPE_SPECS[kind]
+    shader = device.create_shader_module(code=WGSL)
+    kw = {
+        "layout": "auto",
+        "primitive": {"topology": "triangle-list", "cull_mode": cull},
+        "multisample": {"count": samples, "alpha_to_coverage_enabled": a2c},
+        "fragment": {
             "module": shader,
-            "entry_point": "vs",
-            "buffers": [{"array_stride": SOUP_DTYPE.itemsize, "attributes": attrs}],
+            "entry_point": f"fs_{fs}",
+            "targets": _targets(kind, fmt),
         },
-        # facet winding is outward by construction: culling the far side of a
-        # closed body stops it blending (and squaring its alpha)
-        primitive={
-            "topology": "triangle-list",
-            "cull_mode": "back" if kind == "trans" else "none",
-        },
-        depth_stencil={
+    }
+    if depth is not None:
+        kw["depth_stencil"] = {
             "format": wgpu.TextureFormat.depth24plus,
-            "depth_write_enabled": kind != "trans",
-            "depth_compare": "less",  # trans: occlusion by opaque grains, exact
-        },
-        multisample={"count": MSAA},
-        fragment={
+            "depth_write_enabled": depth[0],
+            "depth_compare": depth[1],
+        }
+    if layout is None:  # the fullscreen composite: no geometry, no depth
+        kw["vertex"] = {"module": shader, "entry_point": "vs_full"}
+    else:
+        dtype, attrs, step, vs = _LAYOUTS[layout]
+        kw["vertex"] = {
             "module": shader,
-            "entry_point": "fs_trans" if kind == "trans" else "fs_opaque",
-            "targets": targets,
-        },
-    )
+            "entry_point": vs,
+            "buffers": [
+                {"array_stride": dtype.itemsize, "step_mode": step,
+                 "attributes": attrs}
+            ],
+        }
+    return device.create_render_pipeline(**kw)
 
 
 def _buf(device, data, usage):
@@ -415,6 +333,27 @@ def _buf(device, data, usage):
     buf = device.create_buffer(size=len(data), usage=usage | wgpu.BufferUsage.COPY_DST)
     device.queue.write_buffer(buf, 0, data)
     return buf
+
+
+def _att(view, load, store, clear=None, resolve=None):
+    """One color attachment: `load`/`store` ops, an optional clear value
+    and MSAA resolve target."""
+    d = {"view": view, "load_op": load, "store_op": store}
+    if clear is not None:
+        d["clear_value"] = clear
+    if resolve is not None:
+        d["resolve_target"] = resolve
+    return d
+
+
+def _depth(view, load="clear", store=True):
+    """The depth attachment: cleared 1.0, tested, written or kept."""
+    return {
+        "view": view,
+        "depth_clear_value": 1.0,
+        "depth_load_op": load,
+        "depth_store_op": "store" if store else "discard",
+    }
 
 
 def _bind(device, layout, buffers):
@@ -602,17 +541,12 @@ class Raster:
             self._capbuf = _buf(self.device, data, wgpu.BufferUsage.VERTEX)
 
     def _rebind_p(self):
-        """The depth-bracket points (soup vertices, sprite centers, both
-        capsule endpoints) and its radius pad (the largest sphere/capsule
-        radius: each kind's surface sits that far past its points)."""
-        pts = [self._p_soup] if len(self._p_soup) else []
-        pad = 0.0
-        for arr, key in ((self._sprites, "p"), (self._capsules, None)):
-            if arr is not None and len(arr):
-                pts.append(np.asarray(arr[key] if key else
-                                      np.vstack([arr["p0"], arr["p1"]]), np.float64))
-                pad = max(pad, float(arr["r"].max()))
-        self._p, self._r_pad = (np.vstack(pts) if pts else self._p_soup), pad
+        """The depth-bracket points (soup vertices, sphere centers, both
+        capsule endpoints) and its radius pad: geometry.scene_bounds's one
+        extent definition, the same one the Viewer frames on."""
+        _, _, _, self._p, self._r_pad = scene_bounds(
+            self._p_soup, self._sprites, self._capsules
+        )
 
     def set_pixel(self, pixel) -> None:
         """Bind the ao_gpu.PixelScene that shades the spheres' pixels (its
@@ -685,6 +619,80 @@ class Raster:
             rp.draw(3, 1, 0, 0)
             rp.end()
         self.device.queue.submit([enc.finish()])
+
+    def render(
+        self,
+        width: int,
+        height: int,
+        view: ArrayLike,
+        vfov: float,
+        light: ArrayLike,
+        clear: tuple = (0.0, 0.0, 0.0, 0.0),
+        edges: bool = False,
+        edge_width: float = 0.05,
+    ) -> np.ndarray:
+        """Offscreen raster -> (H, W, 4) uint8, straight alpha: the passes
+        `draw` records, into textures this method owns and reads back
+        (translucent scenes composite on the CPU, _composite).  `clear`
+        with alpha 1 is the opaque-background convention -- the shader's
+        bg.w and the composite's background both key on it."""
+        device = self.device
+        fmt = wgpu.TextureFormat.rgba8unorm
+        qtex = device.create_texture(
+            size=(width, height, 1),
+            format=fmt,
+            usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.COPY_SRC,
+        )
+        if not self._trans:  # the unchanged all-opaque readback
+            self.draw(
+                qtex.create_view(),
+                width,
+                height,
+                view,
+                vfov,
+                light,
+                format=fmt,
+                clear=clear,
+                edges=edges,
+                edge_width=edge_width,
+            )
+            img = _read_pixels(device, qtex, width, height, np.uint8)
+            # resolved pixels are premultiplied by MSAA coverage: alpha is
+            # k/4, the triangles' and any spheres' per-sample masks OR'd in
+            # the msaa target by the cover pass (the exact union, not a
+            # composition of two independently averaged coverages).  Recover
+            # straight RGB, as tachyon would have written it; the clip only
+            # guards resolve rounding at the quantization boundary (each
+            # covered sample's color is already <= 255, so the quotient
+            # never exceeds it).
+            a = img[..., 3:4].astype(np.float64) / 255.0
+            img[..., :3] = np.where(
+                a > 0,
+                np.clip(
+                    np.rint(img[..., :3].astype(np.float64) / np.maximum(a, 1.0 / 255.0)),
+                    0,
+                    255,
+                ),
+                0,
+            ).astype(np.uint8)
+            return img
+        att = self._wboit_targets(width, height, fmt)
+        enc = device.create_command_encoder()
+        self._passes(
+            enc, fmt, width, height, view, vfov, light,
+            qtex.create_view(), clear, edges, edge_width,
+        )
+        device.queue.submit([enc.finish()])
+        q_img = _read_pixels(device, qtex, width, height, np.uint8)
+        f16 = [
+            _read_pixels(device, att[f"{n}_res"], width, height, np.float16)
+            for n in ("accum", "rtl", "rcov")
+        ]
+        return _composite(
+            q_img,
+            *(m.astype(np.float64) for m in f16),
+            bool(clear[3] >= 1.0),  # the opaque-background convention
+        )
 
     def set_shadows(self, S: ArrayLike) -> None:
         """Rewrite the S half of the facet buffer (the key light moved)."""
@@ -872,20 +880,11 @@ class Raster:
                 pipe, bind = self._pipe("opaque", fmt)
                 rp = enc.begin_render_pass(
                     color_attachments=[
-                        {
-                            "view": att["msaa"].create_view(),
-                            "resolve_target": q_view,
-                            "clear_value": clear,
-                            "load_op": "clear",
-                            "store_op": "discard",
-                        }
+                        _att(att["msaa"].create_view(), "clear", "discard",
+                             clear=clear, resolve=q_view),
                     ],
-                    depth_stencil_attachment={
-                        "view": att["depth"].create_view(),
-                        "depth_clear_value": 1.0,
-                        "depth_load_op": "clear",
-                        "depth_store_op": "discard",
-                    },
+                    depth_stencil_attachment=_depth(att["depth"].create_view(),
+                                                    store=False),
                 )
                 rp.set_pipeline(pipe)
                 rp.set_bind_group(0, bind)
@@ -900,19 +899,10 @@ class Raster:
                 pipe, bind = self._pipe("opaque", fmt)
                 rp = enc.begin_render_pass(
                     color_attachments=[
-                        {
-                            "view": att["msaa"].create_view(),
-                            "clear_value": clear,
-                            "load_op": "clear",
-                            "store_op": "store",
-                        }
+                        _att(att["msaa"].create_view(), "clear", "store",
+                             clear=clear),
                     ],
-                    depth_stencil_attachment={
-                        "view": att["depth"].create_view(),
-                        "depth_clear_value": 1.0,
-                        "depth_load_op": "clear",
-                        "depth_store_op": "store",
-                    },
+                    depth_stencil_attachment=_depth(att["depth"].create_view()),
                 )
                 rp.set_pipeline(pipe)
                 rp.set_bind_group(0, bind)
@@ -937,26 +927,17 @@ class Raster:
         pipe, bind = self._pipe("cover", fmt)
         rp = enc.begin_render_pass(
             color_attachments=[
-                {
-                    "view": att["msaa"].create_view(),
-                    **({} if spheres or capsules else {"resolve_target": q_view}),
-                    "clear_value": clear,
-                    "load_op": "clear",
-                    "store_op": "store" if spheres or capsules else "discard",
-                },
-                {  # coverage revealage: cleared 1, zeroed per covered sample
-                    "view": att["rcov_msaa"].create_view(),
-                    "clear_value": (1.0, 1.0, 1.0, 1.0),
-                    "load_op": "clear",
-                    "store_op": "store",
-                },
+                # the opaque color: resolved NOW only when nothing analytic
+                # blends after -- the analytic passes resolve q instead
+                _att(att["msaa"].create_view(), "clear",
+                     "store" if spheres or capsules else "discard",
+                     clear=clear,
+                     resolve=None if spheres or capsules else q_view),
+                # coverage revealage: cleared 1, zeroed per covered sample
+                _att(att["rcov_msaa"].create_view(), "clear", "store",
+                     clear=(1.0, 1.0, 1.0, 1.0)),
             ],
-            depth_stencil_attachment={  # kept for the translucent pass
-                "view": att["depth"].create_view(),
-                "depth_clear_value": 1.0,
-                "depth_load_op": "clear",
-                "depth_store_op": "store",
-            },
+            depth_stencil_attachment=_depth(att["depth"].create_view()),
         )
         rp.set_pipeline(pipe)
         rp.set_bind_group(0, bind)
@@ -978,45 +959,27 @@ class Raster:
         if spheres or capsules:
             rp = enc.begin_render_pass(  # resolve q after the analytic blend
                 color_attachments=[
-                    {
-                        "view": att["msaa"].create_view(),
-                        "load_op": "load",
-                        "store_op": "discard",
-                        "resolve_target": q_view,
-                    }
+                    _att(att["msaa"].create_view(), "load", "discard",
+                         resolve=q_view)
                 ]
             )
             rp.end()
         pipe, bind = self._pipe("trans", fmt)
         rp = enc.begin_render_pass(
             color_attachments=[
-                {
-                    "view": att["accum_msaa"].create_view(),
-                    "resolve_target": att["accum_res"].create_view(),
-                    "clear_value": (0.0, 0.0, 0.0, 0.0),
-                    "load_op": "clear",
-                    "store_op": "store",  # the ghost pass still loads it
-                },
-                {  # translucent-only transmittance, cleared 1
-                    "view": att["rtl_msaa"].create_view(),
-                    "resolve_target": att["rtl_res"].create_view(),
-                    "clear_value": (1.0, 1.0, 1.0, 1.0),
-                    "load_op": "clear",
-                    "store_op": "store",
-                },
-                {  # the pass-1 coverage revealage, carried on
-                    "view": att["rcov_msaa"].create_view(),
-                    "resolve_target": att["rcov_res"].create_view(),
-                    "load_op": "load",
-                    "store_op": "store",
-                },
+                _att(att["accum_msaa"].create_view(), "clear", "store",
+                     clear=(0.0, 0.0, 0.0, 0.0),
+                     resolve=att["accum_res"].create_view()),
+                # translucent-only transmittance, cleared 1
+                _att(att["rtl_msaa"].create_view(), "clear", "store",
+                     clear=(1.0, 1.0, 1.0, 1.0),
+                     resolve=att["rtl_res"].create_view()),
+                # the pass-1 coverage revealage, carried on
+                _att(att["rcov_msaa"].create_view(), "load", "store",
+                     resolve=att["rcov_res"].create_view()),
             ],
-            depth_stencil_attachment={  # test against opaque depth, no write
-                "view": att["depth"].create_view(),
-                "depth_clear_value": 1.0,
-                "depth_load_op": "load",
-                "depth_store_op": "store",  # the ghost pass may still load it
-            },
+            depth_stencil_attachment=_depth(att["depth"].create_view(),
+                                            load="load"),
         )
         rp.set_pipeline(pipe)
         rp.set_bind_group(0, bind)
@@ -1031,31 +994,12 @@ class Raster:
             pipe, bind = self._pipe("strans", fmt)  # the ghost spheres
             rp = enc.begin_render_pass(
                 color_attachments=[
-                    {
-                        "view": att["accum_msaa"].create_view(),
-                        "resolve_target": att["accum_res"].create_view(),
-                        "load_op": "load",
-                        "store_op": "discard",
-                    },
-                    {
-                        "view": att["rtl_msaa"].create_view(),
-                        "resolve_target": att["rtl_res"].create_view(),
-                        "load_op": "load",
-                        "store_op": "discard",
-                    },
-                    {
-                        "view": att["rcov_msaa"].create_view(),
-                        "resolve_target": att["rcov_res"].create_view(),
-                        "load_op": "load",
-                        "store_op": "discard",
-                    },
+                    _att(att[f"{n}_msaa"].create_view(), "load", "discard",
+                         resolve=att[f"{n}_res"].create_view())
+                    for n in ("accum", "rtl", "rcov")
                 ],
-                depth_stencil_attachment={
-                    "view": att["depth"].create_view(),
-                    "depth_clear_value": 1.0,
-                    "depth_load_op": "load",
-                    "depth_store_op": "discard",
-                },
+                depth_stencil_attachment=_depth(att["depth"].create_view(),
+                                                load="load", store=False),
             )
             rp.set_pipeline(pipe)
             rp.set_bind_group(0, bind)
@@ -1076,39 +1020,22 @@ class Raster:
         att = self._att[(width, height, fmt)]
         pipe, bind = self._pipe("capsule_cover" if cover else "capsule", fmt)
         cap_att = [
-            {  # attachment 0 must be float/unorm for alpha-to-coverage:
-               # the a2c mask source, scratch, never read back
-                "view": att["cov_sph"].create_view(),
-                "clear_value": (0.0, 0.0, 0.0, 0.0),
-                "load_op": "clear",
-                "store_op": "discard",
-            },
+            # attachment 0 must be float/unorm for alpha-to-coverage:
+            # the a2c mask source, scratch, never read back
+            _att(att["cov_sph"].create_view(), "clear", "discard",
+                 clear=(0.0, 0.0, 0.0, 0.0)),
         ]
         if cover:  # the revealage is zeroed where the capsule covered
-            cap_att.append(
-                {
-                    "view": att["rcov_msaa"].create_view(),
-                    "load_op": "load",
-                    "store_op": "store",
-                }
-            )
-        color = {  # the real target: rgb replaced, alpha OR'd in as 1
-            "view": att["msaa"].create_view(),
-            "clear_value": clear,
-            "load_op": "load" if load else "clear",
-            "store_op": "store",  # the later q resolve still reads the tile
-        }
-        if resolve_q:
-            color["resolve_target"] = q_view
-        cap_att.append(color)
+            cap_att.append(_att(att["rcov_msaa"].create_view(), "load", "store"))
+        # the real target: rgb replaced, alpha OR'd in as 1; the later q
+        # resolve still reads the tile
+        cap_att.append(_att(att["msaa"].create_view(),
+                            "load" if load else "clear", "store",
+                            clear=clear, resolve=q_view if resolve_q else None))
         rp = enc.begin_render_pass(
             color_attachments=cap_att,
-            depth_stencil_attachment={
-                "view": att["depth"].create_view(),
-                "depth_clear_value": 1.0,
-                "depth_load_op": "load" if load else "clear",
-                "depth_store_op": "store",  # the translucent passes load it
-            },
+            depth_stencil_attachment=_depth(att["depth"].create_view(),
+                                            load="load" if load else "clear"),
         )
         rp.set_pipeline(pipe)
         rp.set_bind_group(0, bind)
@@ -1140,45 +1067,25 @@ class Raster:
         n_op = self._n_s_opaque // 6
         pipe, bind = self._pipe("scover_cover" if cover else "scover", fmt)
         cover_att = [
-            {  # the per-sample sphere coverage: attachment 0 must be
-               # float/unorm for alpha-to-coverage; scratch, never read back
-                "view": att["cov_sph"].create_view(),
-                "clear_value": (0.0, 0.0, 0.0, 0.0),
-                "load_op": "clear",
-                "store_op": "discard",
-            },
-            {  # the per-sample winner ids (body id + 1; 0 = none)
-                "view": att["gid"].create_view(),
-                "clear_value": (0, 0, 0, 0),
-                "load_op": "clear",
-                "store_op": "store",  # pass 2 reads them via textureLoad
-            },
+            # the per-sample sphere coverage: attachment 0 must be
+            # float/unorm for alpha-to-coverage; scratch, never read back
+            _att(att["cov_sph"].create_view(), "clear", "discard",
+                 clear=(0.0, 0.0, 0.0, 0.0)),
+            # the per-sample winner ids (body id + 1; 0 = none), read
+            # via textureLoad in pass 2
+            _att(att["gid"].create_view(), "clear", "store",
+                 clear=(0, 0, 0, 0)),
         ]
         if cover:  # the revealage is zeroed where the sphere covered a sample
-            cover_att.append(
-                {
-                    "view": att["rcov_msaa"].create_view(),
-                    "load_op": "load",
-                    "store_op": "store",
-                }
-            )
+            cover_att.append(_att(att["rcov_msaa"].create_view(), "load", "store"))
         # the union alpha rides the color target the shade pass blends over
-        cover_att.append(
-            {
-                "view": att["msaa"].create_view(),
-                "clear_value": clear,
-                "load_op": "load" if load else "clear",
-                "store_op": "store",
-            }
-        )
+        cover_att.append(_att(att["msaa"].create_view(),
+                              "load" if load else "clear", "store",
+                              clear=clear))
         rp = enc.begin_render_pass(
             color_attachments=cover_att,
-            depth_stencil_attachment={
-                "view": att["depth"].create_view(),
-                "depth_clear_value": 1.0,
-                "depth_load_op": "load" if load else "clear",
-                "depth_store_op": "store",  # the shade pass tests against it
-            },
+            depth_stencil_attachment=_depth(att["depth"].create_view(),
+                                            load="load" if load else "clear"),
         )
         rp.set_pipeline(pipe)
         rp.set_bind_group(0, bind)
@@ -1186,25 +1093,17 @@ class Raster:
         rp.draw(6, n_op, 0, 0)  # the opaque spheres, forward order
         rp.end()
         pipe, bind = self._pipe("sshade", fmt)
-        color = {
-            "view": att["msaa"].create_view(),
-            # always loaded: the cover pass stored the union alpha here
-            "load_op": "load",
-            # resolving here (the opaque path) or storing for the later
-            # resolve pass (the translucent path) -- never discard the
-            # tile the q resolve still needs
-            "store_op": "discard" if resolve_q else "store",
-        }
-        if resolve_q:
-            color["resolve_target"] = q_view
         rp = enc.begin_render_pass(
-            color_attachments=[color],
-            depth_stencil_attachment={  # loaded, tested, never written
-                "view": att["depth"].create_view(),
-                "depth_clear_value": 1.0,
-                "depth_load_op": "load",
-                "depth_store_op": "store",  # the translucent passes load it
-            },
+            color_attachments=[
+                # always loaded: the cover pass stored the union alpha here.
+                # Resolving here (the opaque path) or storing for the later
+                # resolve pass -- never discard the tile q still needs
+                _att(att["msaa"].create_view(), "load",
+                     "discard" if resolve_q else "store",
+                     resolve=q_view if resolve_q else None),
+            ],
+            depth_stencil_attachment=_depth(att["depth"].create_view(),
+                                            load="load"),
         )
         rp.set_pipeline(pipe)
         rp.set_bind_group(0, self._shade_bind(fmt, width, height))
@@ -1213,7 +1112,8 @@ class Raster:
         rp.end()
 
     def _uniforms(self, view, vfov, width, height, light, clear, edges, edge_width):
-        """The Uniforms struct (raster.wgsl) as flat float32."""
+        """The Uniforms struct (raster.wgsl, _layout.UNIFORMS) as packed
+        float32 -- by field name, never by byte offset."""
         view = np.asarray(view, np.float64)
         zs = self._p @ view[2, :3] + view[2, 3] if len(self._p) else np.zeros(0)
         far = -float(zs.min(initial=0.0)) + self._r_pad
@@ -1237,27 +1137,27 @@ class Raster:
             max(0.0, -float(zs.max()) - self._r_pad) if len(zs) else 0.0
         )
         extent = max(far - d_near, 1e-30)
+        eye = -view[:3, :3].T @ view[:3, 3]  # the image window's center
+        u = np.zeros(1, UNIFORMS)
+        u["view_proj"] = (proj @ view).astype(np.float32).T  # column-major
+        u["light"] = [*np.asarray(light, np.float64), self._light_scale]
+        u["ao"] = (self._sky, 0.0, 0.0, 0.0)  # x: sky brightness
         # the outline is HALF edge_width per facet (each facet inks its own
         # half of every shared edge line), centered on the edge lines: an
         # edge_width-wide line in SCENE units, half of it at the silhouettes
-        u = np.zeros(52, np.float32)
-        u[:16] = (proj @ view).astype(np.float32).T.ravel()  # column-major
-        u[16:20], u[20] = [*np.asarray(light, np.float64), self._light_scale], self._sky
-        u[26] = 0.5 * edge_width if edges else -1.0  # view.z; <= 0: outlines off
-        u[28:32] = [
-            float(self._E),  # geom.x: the edge table's per-facet stride
-            float(MSAA),     # geom.y: the sample count (the shade pass's id loop)
+        u["view"] = (0.0, 0.0, 0.5 * edge_width if edges else -1.0, 0.0)
+        u["geom"] = (
+            float(self._E),  # the edge table's per-facet stride
+            float(MSAA),     # the sample count (the shade pass's id loop)
             (far + 2.0 * pad) / extent,
             (-pad - d_near) / extent,
-        ]
-        u[32:36] = [*clear[:3], 1.0 if clear[3] >= 1.0 else 0.0]
-        # the ortho camera for the sphere passes: the eye is the image
-        # window's center (look_at's frame), the basis rows the view's
-        eye = -view[:3, :3].T @ view[:3, 3]
-        u[36:40] = [*eye, vfov]
-        u[40:44] = [*view[0, :3], width / height]
-        u[44:48] = [*view[1, :3], width]
-        u[48:52] = [*(-view[2, :3]), height]
+        )
+        u["bg"] = [*clear[:3], 1.0 if clear[3] >= 1.0 else 0.0]
+        # the ortho camera for the sphere passes: the basis rows the view's
+        u["cam0"] = [*eye, vfov]
+        u["cam1"] = [*view[0, :3], width / height]
+        u["cam2"] = [*view[1, :3], width]
+        u["cam3"] = [*(-view[2, :3]), height]
         return u
 
     def _targets(self, width, height, format):
@@ -1481,69 +1381,7 @@ def render_rgba(
         capsules=capsules if n_capsules else None,
         pixel=pixel if n_sprites else None,
     )
-    device = r.device
-    fmt = wgpu.TextureFormat.rgba8unorm
-    qtex = device.create_texture(
-        size=(width, height, 1),
-        format=fmt,
-        usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.COPY_SRC,
-    )
-    if not r._trans:  # the unchanged all-opaque readback
-        r.draw(
-            qtex.create_view(),
-            width,
-            height,
-            view,
-            vfov,
-            light,
-            format=fmt,
-            clear=clear,
-            edges=edges is not None,
-            edge_width=edge_width,
-        )
-        img = _read_pixels(device, qtex, width, height, np.uint8)
-        # resolved pixels are premultiplied by MSAA coverage: alpha is k/4,
-        # the triangles' and any spheres' per-sample masks OR'd in the msaa
-        # target by the cover pass (the exact union, not a composition of
-        # two independently averaged coverages).  Recover straight RGB, as
-        # tachyon would have written it; the clip only guards resolve
-        # rounding at the quantization boundary (each covered sample's
-        # color is already <= 255, so the quotient never exceeds it).
-        a = img[..., 3:4].astype(np.float64) / 255.0
-        img[..., :3] = np.where(
-            a > 0,
-            np.clip(
-                np.rint(img[..., :3].astype(np.float64) / np.maximum(a, 1.0 / 255.0)),
-                0,
-                255,
-            ),
-            0,
-        ).astype(np.uint8)
-        return img
-    att = r._wboit_targets(width, height, fmt)
-    enc = device.create_command_encoder()
-    r._passes(
-        enc,
-        fmt,
-        width,
-        height,
-        view,
-        vfov,
-        light,
-        qtex.create_view(),
-        clear,
-        edges is not None,
-        edge_width,
-    )
-    device.queue.submit([enc.finish()])
-    q_img = _read_pixels(device, qtex, width, height, np.uint8)
-    accum = _read_pixels(device, att["accum_res"], width, height, np.float16)
-    rtl = _read_pixels(device, att["rtl_res"], width, height, np.float16)
-    rcov = _read_pixels(device, att["rcov_res"], width, height, np.float16)
-    return _composite(
-        q_img,
-        accum.astype(np.float64),
-        rtl.astype(np.float64),
-        rcov.astype(np.float64),
-        opaque_bg,
+    return r.render(
+        width, height, view, vfov, light,
+        clear=clear, edges=edges is not None, edge_width=edge_width,
     )

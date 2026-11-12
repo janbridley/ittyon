@@ -51,52 +51,23 @@ from pathlib import Path
 
 import numpy as np
 
-try:  # installed package (uv run) ...
-    import ittyon
-except ImportError:  # ... or an editable checkout next to docs/
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # the gui/ package
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # the shared helpers
+from _common import add_common_args  # noqa: E402  (wires repo root + src too)
+from _common import camera as box_camera  # noqa: E402
 
-from gui import AZ0, EL0  # noqa: E402  (gui needs wx: uv sync --group view)
+import ittyon  # noqa: E402
+
 from gui.gsd import pick_gsd, read_frame, scene_from, view_gsd  # noqa: E402
 
 DATA = Path(__file__).resolve().parents[2] / "268.gsd"
 
 
 def camera(frame, width, height):
-    """(view, vfov): OVITO's ORTHOGRAPHIC view, framed by zoomToBox's
-    orthogonal rule (docs/examples/pentagonal_prisms.py's camera, the
-    extent grown by each body's OWN template radius -- a mixed file's
-    spheres and polyhedra pad differently)."""
+    """(view, vfov): the shared orthographic framing rule (_common.camera),
+    the extent grown by each body's OWN template radius -- a mixed file's
+    spheres and polyhedra pad differently."""
     rb = np.array([t.r_b for t in frame.templates])[frame.tindex]
-    lo = (frame.pos - rb[:, None]).min(0)
-    hi = (frame.pos + rb[:, None]).max(0)
-    center = 0.5 * (lo + hi)
-    diag = float(np.linalg.norm(hi - lo))
-    el, az = EL0, AZ0
-    eye = center + max(2.0 * diag, 4.0 * float(rb.max())) * np.array(
-        [
-            np.cos(el) * np.sin(az),
-            np.cos(el) * np.cos(az),
-            np.sin(el),
-        ]
-    )
-    view = ittyon.look_at(eye, center, (0.0, 0.0, 1.0))
-    corners = np.array(
-        [
-            [x, y, z]
-            for x in (lo[0], hi[0])
-            for y in (lo[1], hi[1])
-            for z in (lo[2], hi[2])
-        ]
-    )
-    view_corners = corners @ view[:3, :3].T + view[:3, 3]
-    vfov = ittyon.fit_vfov(
-        float(np.ptp(view_corners[:, 0])),
-        float(np.ptp(view_corners[:, 1])),
-        height / width,  # OVITO's aspectRatio (height over width)
-    )
-    return view, vfov
+    return box_camera(frame.pos, rb, width, height)
 
 
 def parse_alphas(specs, n_types, parser):
@@ -123,20 +94,13 @@ def main(argv=None):
                    help="choose the file with the native OS file dialog")
     p.add_argument("--frame", type=int, default=-1,
                    help="frame index, list-style (default: the last)")
-    p.add_argument("--out", type=Path, default=Path("gsd_read.png"))
-    p.add_argument("--width", type=int, default=1280)
-    p.add_argument("--height", type=int, default=960)
-    p.add_argument("--opaque", action="store_true", help="white background")
+    add_common_args(p, "gsd_read.png")
     p.add_argument("--alpha", action="append", default=[], metavar="T=A",
                    help="opacity of type T in (0, 1] (repeatable), e.g. 1=0.05")
     p.add_argument("--edges", nargs="?", type=float, const=0.11, default=None,
                    metavar="W",
                    help="draw facet-boundary ink W SCENE UNITS wide (bare "
                         "--edges = 0.11, fresnel's outline_width semantics)")
-    p.add_argument("--view", action="store_true",
-                   help="open the interactive window instead")
-    p.add_argument("--no-sidebar", action="store_true",
-                   help="with --view: the plain view-only window, no sidebar")
     args = p.parse_args(argv)
     if args.edges is not None and args.edges <= 0.0:
         p.error(f"--edges must be > 0 scene units, got {args.edges}")

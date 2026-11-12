@@ -141,17 +141,23 @@ class Scene:
         self.set_alphas([1.0] * len(self.colors) if alphas is None else alphas)
 
     # ---------------------------------------------------------- per-body in
+    def _check_per_body(self, value, name):
+        """`value` as a float (N,) array, one entry per body (range checks
+        stay with the caller: scales are > 0, alphas in [0, 1])."""
+        value = np.asarray(value, np.float64).ravel()
+        if len(value) != len(self.pos):
+            raise ValueError(
+                f"{name} needs one entry per body ({len(self.pos)}), "
+                f"got {len(value)}"
+            )
+        return value
+
     def _check_scales(self, scales):
         """`scales` as a float (N,) array, or None when not given.  One
         entry per particle, each finite and > 0."""
         if scales is None:
             return None
-        scales = np.asarray(scales, np.float64).ravel()
-        if len(scales) != len(self.pos):
-            raise ValueError(
-                f"scales needs one entry per body ({len(self.pos)}), "
-                f"got {len(scales)}"
-            )
+        scales = self._check_per_body(scales, "scales")
         if not np.isfinite(scales).all() or not (scales > 0.0).all():
             raise ValueError("every scale factor must be a finite > 0 number")
         return scales
@@ -160,12 +166,7 @@ class Scene:
         """`body_alphas` as a float (N,) array in [0, 1] (ones when None)."""
         if body_alphas is None:
             return np.ones(len(self.pos))
-        body_alphas = np.asarray(body_alphas, np.float64).ravel()
-        if len(body_alphas) != len(self.pos):
-            raise ValueError(
-                f"body_alphas needs one entry per body ({len(self.pos)}), "
-                f"got {len(body_alphas)}"
-            )
+        body_alphas = self._check_per_body(body_alphas, "body_alphas")
         if ((body_alphas < 0.0) | (body_alphas > 1.0)).any():
             raise ValueError("body_alphas must lie in [0, 1]")
         return body_alphas
@@ -322,38 +323,36 @@ class Scene:
             self._pixel.set_light(light)
         return self._pixel
 
+    def _dispatch(self, light, ao):
+        """compute/shadows' common engine call: the exact pair physics at
+        the current per-body alphas (the one-alpha principle).  compute
+        returns the (occ, S) pair, shadows S alone -- their own shapes."""
+        args = (
+            self.pos,
+            self.quat,
+            self._tmpl_eff,
+            light,
+            self._d_cut,
+            self._alpha_bodies(),
+            self._tindex_eff,
+            self.device,
+        )
+        return compute(*args) if ao else shadows(*args)
+
     def compute(self, light):
         """(occ, S) for every POLYHEDRON shading slot at the current
         per-body alphas -- one shade per facet, sampled at its centroid and
         replicated across its fan (ittyon.compute: exact AO + shadows,
         one-alpha physics, the scaled templates' own sizes; spheres have
         no slots) -- caching the light-independent occ for `render`."""
-        self.occ, S = compute(
-            self.pos,
-            self.quat,
-            self._tmpl_eff,
-            light,
-            self._d_cut,
-            self._alpha_bodies(),
-            self._tindex_eff,
-            self.device,
-        )
+        self.occ, S = self._dispatch(light, True)
         return self.occ, S
 
     def shadows(self, light):
         """Shadow transmittance only, at the current per-body alphas
         (ittyon.shadows -- the Viewer's shadow-refresh callback; spheres
         shadow per pixel, through `pixel`)."""
-        return shadows(
-            self.pos,
-            self.quat,
-            self._tmpl_eff,
-            light,
-            self._d_cut,
-            self._alpha_bodies(),
-            self._tindex_eff,
-            self.device,
-        )
+        return self._dispatch(light, False)
 
     # -------------------------------------------------------------- renders
     def render(self, view, vfov, width, height, opaque_bg=True) -> np.ndarray:

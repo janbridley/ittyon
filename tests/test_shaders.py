@@ -41,6 +41,7 @@ def test_uniform_offsets_match_the_wgsl_struct_comments():
     for name, dt, src, struct in (
         ("PARAMS", ao_gpu.PARAMS, "ao.wgsl", "Params"),
         ("GRIDS", ao_gpu.GRIDS, "neighbors.wgsl", "Grids"),
+        ("UNIFORMS", render.UNIFORMS, "raster.wgsl", "Uniforms"),
     ):
         doc = documented(src, struct)
         py = {field: dt.fields[field][1] for field in dt.names}

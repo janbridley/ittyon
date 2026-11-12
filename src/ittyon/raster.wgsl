@@ -1,17 +1,17 @@
-struct Uniforms {
-    view_proj : mat4x4<f32>,  // ortho view-projection (w row = identity: c.w == 1)
-    light     : vec4<f32>,    // xyz: world unit vector TO the light; w: light_scale
-    ao        : vec4<f32>,    // x: sky brightness (0 = AO off)
-    view      : vec4<f32>,    // z: HALF outline width in SCENE units
-                              //     (<= 0: outlines off); x,y,w unused
-    geom      : vec4<f32>,    // x: edge-table stride E (max polygon corners);
-                              // y: MSAA sample count (the shade pass's id loop);
-                              // z,w: clip.z -> scene-depth map
-    bg        : vec4<f32>,    // xyz: background color; w: 1 = opaque background
-    cam0      : vec4<f32>,    // eye.xyz, vfov (vertical half-extent, world)
-    cam1      : vec4<f32>,    // right.xyz, aspect (w/h)
-    cam2      : vec4<f32>,    // up.xyz, width in pixels
-    cam3      : vec4<f32>,    // fwd.xyz (INTO the scene), height in pixels
+struct Uniforms {                // _layout.UNIFORMS packs the same bytes
+    view_proj : mat4x4<f32>,  // 0    ortho view-projection (w row = identity: c.w == 1)
+    light     : vec4<f32>,    // 64   xyz: unit vector TO the light; w: light_scale
+    ao        : vec4<f32>,    // 80   x: sky brightness (0 = AO off)
+    view      : vec4<f32>,    // 96   z: HALF outline width in SCENE units
+                              //      (<= 0: outlines off); x,y,w unused
+    geom      : vec4<f32>,    // 112  x: edge-table stride E (max polygon corners);
+                              //      y: MSAA sample count (the shade pass's id loop);
+                              //      z,w: clip.z -> scene-depth map
+    bg        : vec4<f32>,    // 128  xyz: background color; w: 1 = opaque background
+    cam0      : vec4<f32>,    // 144  eye.xyz, vfov (vertical half-extent, world)
+    cam1      : vec4<f32>,    // 160  right.xyz, aspect (w/h)
+    cam2      : vec4<f32>,    // 176  up.xyz, width in pixels
+    cam3      : vec4<f32>,    // 192  fwd.xyz (INTO the scene), height px
 };
 @group(0) @binding(0) var<uniform> u : Uniforms;
 // the shared pair physics (pairs.wgsl: Params at 1, bodies at 2, the
@@ -59,14 +59,19 @@ fn vs(in : VSIn) -> VSOut {
     out.facet_id = in.facet_id;
     return out;
 }
-// Tachyon shading shared by every fragment path (see render.py for constants)
+// Tachyon's shade (render.py pins the constants), shared by every
+// fragment path: the Lambert term gates at MINCONTRIB and the AO term
+// replaces the headlight's ambient.
+fn tachyon(color : vec3<f32>, ndl : f32, s : f32, a : f32) -> vec3<f32> {
+    let lam = select(0.0, ndl, ndl > 0.001959);         // MINCONTRIB gate
+    let shade = 0.3 + 0.8 * (u.light.w * 0.9 * lam * s + u.ao.x * a);
+    return clamp(color * shade, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 fn shaded(in : VSOut, front : bool) -> vec3<f32> {
     var n = normalize(in.normal);
     if (!front) { n = -n; }              // Tachyon flips the normal to the ray
-    let ndl = dot(n, normalize(u.light.xyz));
-    let lam = select(0.0, ndl, ndl > 0.001959);         // MINCONTRIB gate
-    let shade = 0.3 + 0.8 * (u.light.w * 0.9 * lam * in.shadow + u.ao.x * in.ao);
-    return clamp(in.color * shade, vec3<f32>(0.0), vec3<f32>(1.0));
+    return tachyon(in.color, dot(n, normalize(u.light.xyz)), in.shadow, in.ao);
 }
 // ink coverage of the facet outline at this fragment.  The interpolated uv
 // is the rigid facet-plane coordinate (the ORIGINAL hull polygon's frame,
@@ -210,6 +215,17 @@ fn fs_full(@builtin(position) frag : vec4<f32>) -> @location(0) vec4<f32> {
 // the strict-less tie-break at exact depth ties), so the resolved bytes
 // are unchanged.
 
+// the unit quad (two triangles) every analytic instance rasterizes, and
+// an instance's NDC half-extents: the radius in NDC (x through the aspect
+// ratio) padded 1.5 px for the analytic AA
+const QUAD = array<vec2<f32>, 6>(
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+fn quad_half(r : f32) -> vec2<f32> {
+    return vec2<f32>(r / (u.cam0.w * u.cam1.w) + 1.5 / u.cam2.w,
+                     r / u.cam0.w + 1.5 / u.cam3.w);
+}
+
 struct SpriteIn {
     @location(0) p : vec3<f32>,   // world center
     @location(1) r : f32,         // radius
@@ -237,15 +253,11 @@ struct SpritePayload {
 @vertex
 fn vs_sprite(in : SpriteIn, @builtin(vertex_index) vi : u32,
              @builtin(instance_index) ii : u32) -> SpriteOut {
-    var quad = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
-    // the disk's NDC half-extents, padded a pixel for the analytic AA
-    let hx = in.r / (u.cam0.w * u.cam1.w) + 1.5 / u.cam2.w;
-    let hy = in.r / u.cam0.w + 1.5 / u.cam3.w;
+    var quad = QUAD;
+    let h = quad_half(in.r);
     var out : SpriteOut;
     let c = u.view_proj * vec4<f32>(in.p, 1.0);
-    out.clip = vec4<f32>(c.xy + vec2<f32>(quad[vi].x * hx, quad[vi].y * hy), c.zw);
+    out.clip = vec4<f32>(c.xy + quad[vi] * h, c.zw);
     out.id = in.id; out.center = in.p; out.radius = in.r;
     out.color = in.c; out.alpha = in.a;
     return out;
@@ -447,10 +459,7 @@ fn sphere_shade(in : SpritePayload, p : vec3<f32>, n_in : vec3<f32>) -> vec3<f32
     let rem = ao_body_scan(in.id, p, n, 1.0);
     let a = 1.0 - clamp(1.0 - rem, 0.0, 1.0);   // accessibility = rem
     let S = sh_scan(in.id, p, 1.0);
-    let ndl = dot(n, normalize(u.light.xyz));
-    let lam = select(0.0, ndl, ndl > 0.001959);             // MINCONTRIB gate
-    let shade = 0.3 + 0.8 * (u.light.w * 0.9 * lam * S + u.ao.x * a);
-    return clamp(in.color * shade, vec3<f32>(0.0), vec3<f32>(1.0));
+    return tachyon(in.color, dot(n, normalize(u.light.xyz)), S, a);
 }
 // -- the translucent sphere pass (a ghost sphere): the WBOIT accumulation
 // with the exact analytic coverage as part of the layer's opacity, depth-
@@ -507,17 +516,14 @@ struct CapsulePayload {
 @vertex
 fn vs_capsule(in : CapsuleIn, @builtin(vertex_index) vi : u32,
               @builtin(instance_index) ii : u32) -> CapsuleOut {
-    var quad = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+    var quad = QUAD;
     // the quad: the NDC AABB of the projected stadium, padded a pixel like
     // vs_sprite; z is the NEARER endpoint's depth (frag_depth overwrites)
-    let hx = in.r / (u.cam0.w * u.cam1.w) + 1.5 / u.cam2.w;
-    let hy = in.r / u.cam0.w + 1.5 / u.cam3.w;
+    let h = quad_half(in.r);
     let c0 = u.view_proj * vec4<f32>(in.p0, 1.0);
     let c1 = u.view_proj * vec4<f32>(in.p1, 1.0);
-    let lo = min(c0.xy, c1.xy) - vec2<f32>(hx, hy);
-    let hi = max(c0.xy, c1.xy) + vec2<f32>(hx, hy);
+    let lo = min(c0.xy, c1.xy) - h;
+    let hi = max(c0.xy, c1.xy) + h;
     var out : CapsuleOut;
     out.clip = vec4<f32>(0.5 * (lo + hi) + quad[vi] * (0.5 * (hi - lo)),
                          min(c0.z, c1.z), 1.0);
@@ -632,10 +638,7 @@ fn capsule_hit(in : CapsulePayload, frag : vec4<f32>) -> CapsHit {
 }
 // shaded() itself at a(p) = S(p) = 1: the decoration contract
 fn capsule_shade(in : CapsulePayload, n : vec3<f32>) -> vec3<f32> {
-    let ndl = dot(n, normalize(u.light.xyz));
-    let lam = select(0.0, ndl, ndl > 0.001959);             // MINCONTRIB gate
-    let shade = 0.3 + 0.8 * (u.light.w * 0.9 * lam + u.ao.x);
-    return clamp(in.color * shade, vec3<f32>(0.0), vec3<f32>(1.0));
+    return tachyon(in.color, dot(n, normalize(u.light.xyz)), 1.0, 1.0);
 }
 // the one capsule pass: attachment 0 is the coverage scratch (the a2c
 // mask's source; attachment 0 must be float/unorm), attachment 1 the real

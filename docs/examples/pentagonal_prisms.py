@@ -50,32 +50,22 @@ from pathlib import Path
 
 import numpy as np
 
-try:  # installed package (uv run) ...
-    import ittyon
-except ImportError:  # ... or an editable checkout next to docs/
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-    import ittyon
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # the gui/ package
-
-# per-type colors and opacities, indexed by particle typeid:
-# A = opaque slate purple, B = salmon at 0.05 opacity (95% transparent)
-COLORS = {0: "#71618D", 1: "#FF9B7D"}
-ALPHA_B = 0.05
-AZIMUTH, ELEVATION = np.radians(90 + 35.0), np.radians(25.0)
-VIEW_DIR = np.array(
-    [
-        np.cos(ELEVATION) * np.sin(AZIMUTH),
-        np.cos(ELEVATION) * np.cos(AZIMUTH),
-        np.sin(ELEVATION),
-    ]
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # the shared helpers
+from _common import (  # noqa: E402  (wires the repo root and src too)
+    COLORS,
+    add_common_args,
+    camera,
+    hex_rgb,
+    render_png,
+    show,
 )
+
+import ittyon  # noqa: E402
+
+# per-type opacities, indexed by particle typeid:
+# A = opaque slate purple, B = salmon at 0.05 opacity (95% transparent)
+ALPHA_B = 0.05
 DATA = Path(__file__).resolve().parents[2] / "268.gsd"
-
-
-def hex_rgb(code):
-    """'#71618D' -> (r, g, b) floats in [0, 1] (bytes / 255, no gamma)."""
-    code = code.lstrip("#")
-    return tuple(int(code[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
 
 
 def load_frame(path, rng, subset=None):
@@ -141,44 +131,10 @@ def outline_capsules(box):
     return ittyon.box_capsules(box) if box is not None and (box[:3] > 0).all() else None
 
 
-def camera(pos, radius, width, height):
-    """(view, vfov): OVITO's ORTHOGRAPHIC view, framed by zoomToBox's
-    orthogonal rule.
-
-    The box is the scene extent -- centers grown by the body radius, as a
-    scene bounding box would be.  The vertical field of view comes from the
-    box's VIEW-space extents (so an oblique vantage fits correctly), and the
-    eye only fixes the image plane -- it sits one box-diagonal in front of
-    the scene so the whole box draws (geometry behind the plane clips, as
-    tachyon's ortho rays never look back).  Distance changes nothing else."""
-    lo, hi = pos.min(0) - radius, pos.max(0) + radius
-    center = 0.5 * (lo + hi)
-    diag = float(np.linalg.norm(hi - lo))
-    eye = center + max(2.0 * diag, 4.0 * radius) * VIEW_DIR
-    view = ittyon.look_at(eye, center, (0.0, 0.0, 1.0))
-    corners = np.array(
-        [
-            [x, y, z]
-            for x in (lo[0], hi[0])
-            for y in (lo[1], hi[1])
-            for z in (lo[2], hi[2])
-        ]
-    )
-    view_corners = corners @ view[:3, :3].T + view[:3, 3]
-    vfov = ittyon.fit_vfov(
-        float(np.ptp(view_corners[:, 0])),
-        float(np.ptp(view_corners[:, 1])),
-        height / width,  # OVITO's aspectRatio (height over width)
-    )
-    return view, vfov
-
-
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    add_common_args(p, "pentagonal_prisms.png")
     p.add_argument("--data", type=Path, default=DATA, help="GSD frame")
-    p.add_argument("--out", type=Path, default=Path("pentagonal_prisms.png"))
-    p.add_argument("--width", type=int, default=1280)
-    p.add_argument("--height", type=int, default=960)
     p.add_argument(
         "--subset",
         type=int,
@@ -186,7 +142,6 @@ def main(argv=None):
         help="render a random subset of N bodies (default: all)",
     )
     p.add_argument("--seed", type=int, default=0, help="subset RNG seed")
-    p.add_argument("--opaque", action="store_true", help="white background (no alpha)")
     p.add_argument(
         "--alpha-b",
         type=float,
@@ -204,14 +159,6 @@ def main(argv=None):
         "0.11 ~ 2 px at the default frame; fresnel's outline_width "
         "semantics, so the ink keeps the same scene fraction at any "
         "resolution); centered on each boundary, so a silhouette shows W/2",
-    )
-    p.add_argument(
-        "--view", action="store_true", help="open the interactive window instead"
-    )
-    p.add_argument(
-        "--no-sidebar",
-        action="store_true",
-        help="with --view: the plain view-only window, no tile sidebar",
     )
     args = p.parse_args(argv)
     if not 0.0 < args.alpha_b <= 1.0:
@@ -246,8 +193,6 @@ def main(argv=None):
     alpha_bodies = np.asarray(alphas)[tindex]
 
     if args.view:  # interactive: drag to orbit, scroll to zoom (OVITO)
-        from gui import view as gui_view
-
         print(
             "interactive window: drag to orbit, scroll to zoom"
             + (
@@ -258,19 +203,9 @@ def main(argv=None):
                 " blends while you drag; exact AO + shadows return on release)"
             )
         )
-        gui_view(
-            pos,
-            quat,
-            tindex,
-            facets,
-            colors,
-            alphas=alphas,
-            edges=ink,
-            edge_width=args.edges or 0.11,
-            capsules=capsules,
-            title=str(args.data.name),
-            tiles=False if args.no_sidebar else None,
-        )
+        show(args, pos, quat, tindex, facets, colors, alphas=alphas, edges=ink,
+             edge_width=args.edges or 0.11, capsules=capsules,
+             title=str(args.data.name))
         return 0
 
     soup = ittyon.build_soup(pos, quat, tindex, facets, colors, alphas)
@@ -285,28 +220,12 @@ def main(argv=None):
         pos, quat, facets, light, d_cut_diam=ittyon.AO_CUTOFF_DIAM, alpha=alpha_bodies
     )
 
-    img = ittyon.render_rgba(
-        soup,
-        occ,
-        S,
-        args.width,
-        args.height,
-        view,
-        vfov,  # -> (H, W, 4) uint8, straight alpha
-        light,
-        light_scale=ittyon.AO_LIGHT_SCALE,
-        sky=ittyon.AO_SKY,
-        opaque_bg=args.opaque,
-        edges=facets if ink else None,
-        edge_width=args.edges or 0.11,
+    render_png(
+        args, view, vfov, light, soup, occ, S,
+        edges=facets if ink else None, edge_width=args.edges or 0.11,
         capsules=capsules,
-    )
-    ittyon.write_png(args.out, img)
-    covered = (img[..., 3] > 0).mean()
-    print(
-        f"wrote {args.out} ({args.width}x{args.height}, "
-        f"{100 * covered:.1f}% covered); type-1 opacity {args.alpha_b:g}; "
-        f"mean occ {occ.mean():.3f}, {100 * (S == 0).mean():.1f}% shadowed"
+        note=f"; type-1 opacity {args.alpha_b:g}; mean occ {occ.mean():.3f}, "
+             f"{100 * (S == 0).mean():.1f}% shadowed",
     )
     return 0
 

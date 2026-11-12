@@ -242,6 +242,51 @@ def extract_facets(tmpl_v: ArrayLike) -> Facets:
     )
 
 
+def scene_bounds(
+    points: ArrayLike | None = None,
+    sprites: np.ndarray | None = None,
+    capsules: np.ndarray | None = None,
+) -> tuple:
+    """(corners, center, diag, points, pad) of a scene's bounding box --
+    the ONE extent definition, shared by the Viewer's framing and the
+    Raster's depth bracket.
+
+    `points` gathers every extreme POINT: the caller's own (a plain
+    (n, 3) array -- the soup's vertices; None/empty = none), the sphere
+    CENTERS and both capsule ENDPOINTS.  `pad` is how far a surface may
+    reach beyond its point (the largest sprite/capsule radius).
+    `corners` are the 8 box corners of the points grown by pad, `center`
+    the box center and `diag` its diagonal (a Viewer frames on center and
+    diag; the depth bracket runs over points and pad)."""
+    n_sprites = 0 if sprites is None else len(sprites)
+    n_capsules = 0 if capsules is None else len(capsules)
+    pts = []
+    if points is not None and len(points):
+        pts.append(np.asarray(points, np.float64))
+    if n_sprites:
+        pts.append(np.asarray(sprites["p"], np.float64))
+    if n_capsules:
+        pts.append(np.vstack([np.asarray(capsules["p0"], np.float64),
+                              np.asarray(capsules["p1"], np.float64)]))
+    pad = max(
+        float(sprites["r"].max()) if n_sprites else 0.0,
+        float(capsules["r"].max()) if n_capsules else 0.0,
+    )
+    if not pts:
+        return np.zeros((8, 3)), np.zeros(3), 0.0, np.zeros((0, 3)), pad
+    allp = np.vstack(pts)
+    lo, hi = allp.min(0) - pad, allp.max(0) + pad
+    corners = np.array(
+        [
+            [x, y, z]
+            for x in (lo[0], hi[0])
+            for y in (lo[1], hi[1])
+            for z in (lo[2], hi[2])
+        ]
+    )
+    return corners, 0.5 * (lo + hi), float(np.linalg.norm(hi - lo)), allp, pad
+
+
 # interleaved vertex layout, 56 B: position, flat normal, color, triangle
 # slot, opacity (1 = opaque; < 1 enables the translucent path), the
 # corner's facet-plane (u, v) (body-local, rigid under the body transform)
@@ -268,6 +313,13 @@ def _basis(n):
     return np.stack([e1 / np.linalg.norm(e1), np.cross(n, e1)])
 
 
+def _facet_uv(fac: Facets, k: int, pts: ArrayLike) -> np.ndarray:
+    """`pts` (n, 3) in facet k's OWN basis about its centroid (n, 2):
+    the one projection behind both the soup's per-corner (u, v) and the
+    ink's edge lines."""
+    return (np.asarray(pts, np.float64) - fac.centroid[k]) @ _basis(fac.normal[k]).T
+
+
 def facet_corner_uv(fac: Facets) -> np.ndarray:
     """Facet-plane (u, v) of each soup corner (3T, 2), in the facet's own
     basis about its centroid: interpolating it across a triangle gives the
@@ -277,7 +329,7 @@ def facet_corner_uv(fac: Facets) -> np.ndarray:
     for k in range(fac.K):
         m = np.flatnonzero(fac.tri_facet == k)
         uv[(m[:, None] * 3 + ci).ravel()] = (
-            (fac.v[fac.faces[m]] - fac.centroid[k]) @ _basis(fac.normal[k]).T
+            _facet_uv(fac, k, fac.v[fac.faces[m]])
         ).reshape(-1, 2)
     return uv
 
@@ -303,13 +355,35 @@ def facet_edge_table(fac: Facets, E: int | None = None) -> np.ndarray:
         raise ValueError(f"the edge-table stride E must be >= {fac.E}, got {E}")
     et = np.full((fac.K, E, 4), -1e30, np.float32)
     for k in range(fac.K):
-        P = (fac.verts[k, : fac.count[k]] - fac.centroid[k]) @ _basis(fac.normal[k]).T
+        P = _facet_uv(fac, k, fac.verts[k, : fac.count[k]])
         d = np.roll(P, -1, 0) - P  # CCW polygon edges
         nn = np.stack([d[:, 1], -d[:, 0]], 1) / np.linalg.norm(d, axis=1, keepdims=True)
         nn[np.einsum("ij,ij->i", nn, P.mean(0) - P) < 0] *= -1  # point inward
         et[k, : fac.count[k], :2] = nn
         et[k, : fac.count[k], 2] = np.einsum("ij,ij->i", nn, P)
     return et.ravel()
+
+
+def _scene_arrays(pos, tindex, colors, alphas, templates):
+    """The scene inputs `build_soup`/`build_sprites` share, normalized:
+    pos (N, 3) float64, tindex (N,) int64, colors (T, 3) float64, alphas
+    (T,) float64 clipped to [0, 1] (None = all opaque, one per color and
+    type), and the template tables (uniq, body_tmpl) of scene_templates."""
+    pos = np.asarray(pos, np.float64)
+    tindex = np.asarray(tindex, np.int64)
+    colors = np.asarray(colors, np.float64).reshape(-1, 3)
+    uniq, type_tmpl = scene_templates(templates, tindex, len(colors))
+    if alphas is None:
+        alphas = np.ones(len(colors))
+    else:
+        alphas = np.asarray(alphas, np.float64)
+        if len(alphas) != len(colors):
+            raise ValueError(
+                f"alphas needs one entry per color/type ({len(colors)}), "
+                f"got {len(alphas)}"
+            )
+        alphas = np.clip(alphas, 0.0, 1.0)
+    return pos, tindex, colors, alphas, uniq, type_tmpl[tindex]
 
 
 def build_soup(
@@ -330,11 +404,9 @@ def build_soup(
     and its facet's GLOBAL template-facet id for the ink pass.  The
     one-alpha principle: the soup alpha drives both the display blend and,
     as `compute`'s per-body alpha, the AO/shadow physics."""
-    pos = np.asarray(pos, np.float64)
-    tindex = np.asarray(tindex, np.int64)
-    colors = np.asarray(colors, np.float64).reshape(-1, 3)
-    uniq, type_tmpl = scene_templates(facets, tindex, len(colors))
-    body_tmpl = type_tmpl[tindex]
+    pos, tindex, colors, alphas, uniq, body_tmpl = _scene_arrays(
+        pos, tindex, colors, alphas, facets
+    )
     poly = [(t, u) for u, t in enumerate(uniq) if isinstance(t, Facets)]
     if not poly:
         return np.zeros(0, SOUP_DTYPE)  # all spheres: no triangles at all
@@ -347,11 +419,6 @@ def build_soup(
     starts = np.concatenate(([0], np.cumsum(sizes)))[:-1]
     slot_base = np.concatenate(([0], np.cumsum(t_slots[body_tmpl])))[:-1]
     soup = np.zeros(int(sizes.sum()), SOUP_DTYPE)
-    alphas = np.ones(len(colors)) if alphas is None else np.asarray(alphas, np.float64)
-    if len(alphas) != len(colors):
-        raise ValueError(
-            f"alphas needs one entry per color/type ({len(colors)}), got {len(alphas)}"
-        )
     facet_base = 0  # the ink's global facet ids: polyhedron facets, uniq order
     for fac, u in poly:
         sel = np.flatnonzero(body_tmpl == u)  # bodies of this template
@@ -368,7 +435,7 @@ def build_soup(
         soup["slot"][idx] = np.repeat(
             slot_base[sel][:, None] + np.arange(n_tri), 3
         ).ravel()
-        soup["a"][idx] = np.repeat(np.clip(alphas[tindex[sel]], 0.0, 1.0), 3 * n_tri)
+        soup["a"][idx] = np.repeat(alphas[tindex[sel]], 3 * n_tri)
         soup["uv"][idx] = np.tile(facet_corner_uv(fac), (len(sel), 1))
         soup["facet"][idx] = np.tile(
             np.repeat(fac.tri_facet + facet_base, 3), len(sel)
@@ -403,28 +470,24 @@ def build_sprites(
     exact orthographic disk (never a mesh) and shades it per pixel with
     the exact pair equations (SPHERES.md F).  `tindex`/`colors`/`alphas`
     exactly as build_soup takes them."""
-    pos = np.asarray(pos, np.float64)
-    tindex = np.asarray(tindex, np.int64)
-    colors = np.asarray(colors, np.float64).reshape(-1, 3)
-    uniq, type_tmpl = scene_templates(templates, tindex, len(colors))
-    body_tmpl = type_tmpl[tindex]
-    alphas = np.ones(len(colors)) if alphas is None else np.asarray(alphas, np.float64)
-    if len(alphas) != len(colors):
-        raise ValueError(
-            f"alphas needs one entry per color/type ({len(colors)}), got {len(alphas)}"
-        )
-    sprites = np.zeros(0, SPRITE_DTYPE)
+    pos, tindex, colors, alphas, uniq, body_tmpl = _scene_arrays(
+        pos, tindex, colors, alphas, templates
+    )
+    n = sum(int((body_tmpl == ui).sum()) for ui, t in enumerate(uniq)
+            if isinstance(t, Sphere))
+    sprites = np.zeros(n, SPRITE_DTYPE)
+    i = 0  # the sphere bodies, in body order, one block per template
     for ui, tmpl in enumerate(uniq):
         if not isinstance(tmpl, Sphere):
             continue
         sel = np.flatnonzero(body_tmpl == ui)
-        s = np.zeros(len(sel), SPRITE_DTYPE)
+        s = sprites[i : i + len(sel)]
         s["p"] = pos[sel]
         s["r"] = tmpl.r
         s["c"] = colors[tindex[sel]]
-        s["a"] = np.clip(alphas[tindex[sel]], 0.0, 1.0)
+        s["a"] = alphas[tindex[sel]]
         s["id"] = sel  # the BODY index (not the within-template index)
-        sprites = np.concatenate([sprites, s]) if len(sprites) else s
+        i += len(sel)
     return sprites
 
 

@@ -12,9 +12,8 @@ from .geometry import (
     build_soup,
     build_sprites,
     extract_facets,
-    facet_corner_uv,
-    facet_edge_table,
     scale_template,
+    scene_bounds,
     scene_templates,
     sphere,
 )

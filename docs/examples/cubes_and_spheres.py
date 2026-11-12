@@ -41,31 +41,19 @@ from pathlib import Path
 
 import numpy as np
 
-try:  # installed package (uv run) ...
-    import ittyon
-except ImportError:  # ... or an editable checkout next to docs/
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-    import ittyon
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # the gui/ package
-
-# per-type colors, indexed by tindex: 0 = cubes (slate purple),
-# 1 = spheres (salmon) -- the other examples' palette
-COLORS = {0: "#71618D", 1: "#FF9B7D"}
-ALPHA_S = 1.0  # spheres opaque by default (--alpha-s to ghost them)
-AZIMUTH, ELEVATION = np.radians(90 + 35.0), np.radians(25.0)
-VIEW_DIR = np.array(
-    [
-        np.cos(ELEVATION) * np.sin(AZIMUTH),
-        np.cos(ELEVATION) * np.cos(AZIMUTH),
-        np.sin(ELEVATION),
-    ]
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # the shared helpers
+from _common import (  # noqa: E402  (wires the repo root and src too)
+    COLORS,
+    add_common_args,
+    camera,
+    hex_rgb,
+    render_png,
+    show,
 )
 
+import ittyon  # noqa: E402
 
-def hex_rgb(code):
-    """'#71618D' -> (r, g, b) floats in [0, 1] (bytes / 255, no gamma)."""
-    code = code.lstrip("#")
-    return tuple(int(code[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+ALPHA_S = 1.0  # spheres opaque by default (--alpha-s to ghost them)
 
 
 def b2_crystal(repeats, a=1.0, sphere_frac=1.0):
@@ -91,41 +79,12 @@ def b2_crystal(repeats, a=1.0, sphere_frac=1.0):
     return pos, tindex, s, r
 
 
-def camera(pos, r_body, width, height):
-    """(view, vfov): the orthographic frame of the scene box (the example
-    pentagonal_prisms.py documents the rule).  r_body is the PER-BODY
-    bound -- cube circumradius or sphere radius, whichever the body is --
-    so a mixed scene's box hugs every body's own extent."""
-    lo, hi = (pos - r_body[:, None]).min(0), (pos + r_body[:, None]).max(0)
-    center = 0.5 * (lo + hi)
-    diag = float(np.linalg.norm(hi - lo))
-    eye = center + max(2.0 * diag, 4.0 * float(r_body.max())) * VIEW_DIR
-    view = ittyon.look_at(eye, center, (0.0, 0.0, 1.0))
-    corners = np.array(
-        [
-            [x, y, z]
-            for x in (lo[0], hi[0])
-            for y in (lo[1], hi[1])
-            for z in (lo[2], hi[2])
-        ]
-    )
-    view_corners = corners @ view[:3, :3].T + view[:3, 3]
-    vfov = ittyon.fit_vfov(
-        float(np.ptp(view_corners[:, 0])),
-        float(np.ptp(view_corners[:, 1])),
-        height / width,
-    )
-    return view, vfov
-
-
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    add_common_args(p, "cubes_and_spheres.png")
     p.add_argument("--repeats", type=int, default=5,
                    help="conventional cells per axis (default 5 -> 341 bodies)")
     p.add_argument("--a", type=float, default=1.0, help="lattice constant")
-    p.add_argument("--out", type=Path, default=Path("cubes_and_spheres.png"))
-    p.add_argument("--width", type=int, default=1280)
-    p.add_argument("--height", type=int, default=960)
     p.add_argument("--sphere-frac", type=float, default=1.0,
                    help="sphere radius as a fraction of the touching radius"
                         " in (0, 1] (default 1: every contact exact)")
@@ -135,11 +94,6 @@ def main(argv=None):
                    metavar="W",
                    help="draw the cubes' facet ink W SCENE UNITS wide "
                         "(bare --edges = 0.06 ~ 2 px at the default frame)")
-    p.add_argument("--opaque", action="store_true", help="white background")
-    p.add_argument("--view", action="store_true",
-                   help="open the interactive window instead")
-    p.add_argument("--no-sidebar", action="store_true",
-                   help="with --view: the plain view-only window")
     args = p.parse_args(argv)
     if not 0.0 < args.sphere_frac <= 1.0:
         p.error(f"--sphere-frac must lie in (0, 1], got {args.sphere_frac}")
@@ -182,13 +136,9 @@ def main(argv=None):
     )
 
     if args.view:  # interactive: drag to orbit, scroll to zoom
-        from gui import view
-
-        view(pos, quat, tindex, templates, colors, alphas=alphas,
-             edges=ink, edge_width=args.edges or 0.06,
-             capsules=capsules,
-             title="cubes + spheres -- mixed templates",
-             tiles=False if args.no_sidebar else None)
+        show(args, pos, quat, tindex, templates, colors, alphas=alphas,
+             edges=ink, edge_width=args.edges or 0.06, capsules=capsules,
+             title="cubes + spheres -- mixed templates")
         return 0
 
     view, vfov = camera(pos, r_body, args.width, args.height)
@@ -208,32 +158,10 @@ def main(argv=None):
         f"sprites (never meshed); AO + shadows {time.perf_counter() - t0:.2f} s"
     )
 
-    t0 = time.perf_counter()
-    img = ittyon.render_rgba(
-        soup,
-        occ,
-        S,
-        args.width,
-        args.height,
-        view,
-        vfov,
-        light,
-        light_scale=ittyon.AO_LIGHT_SCALE,
-        sky=ittyon.AO_SKY,
-        opaque_bg=args.opaque,
-        edges=cube if ink else None,
-        edge_width=args.edges or 0.06,
-        sprites=sprites,
-        capsules=capsules,
-        pixel=pixel,
-    )
-    ittyon.write_png(args.out, img)
-    fg = (img[..., 3] > 0).mean()
-    print(
-        f"wrote {args.out} ({args.width}x{args.height}, {fg:.1%} covered, "
-        f"{time.perf_counter() - t0:.2f} s); cubes shade per facet, "
-        f"spheres per pixel"
-    )
+    render_png(args, view, vfov, light, soup, occ, S,
+               edges=cube if ink else None, edge_width=args.edges or 0.06,
+               sprites=sprites, capsules=capsules, pixel=pixel,
+               note="; cubes shade per facet, spheres per pixel")
     return 0
 
 

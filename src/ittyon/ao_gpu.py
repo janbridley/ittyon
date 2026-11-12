@@ -44,6 +44,7 @@ import rowan
 from numpy.typing import ArrayLike
 
 from .geometry import Facets, Sphere, _basis, scene_templates
+from ._layout import _packed
 from .render import _bind, _buf, get_device, load_wgsl
 
 WGSL = load_wgsl("ao.wgsl")
@@ -56,17 +57,9 @@ CELL_SLACK = 1e-3  # 0.1% on the block half-width, for f32 cell-index jitter
 
 # the WGSL uniform structs as packed dtypes (u32/f32 scalars, vec3s at
 # 16-byte alignment; offsets mirror the comments in ao.wgsl/neighbors.wgsl
-# and are pinned there by tests/test_shaders.py)
+# and are pinned there by tests/test_shaders.py; _packed lives in _layout
+# beside the raster's own Uniforms struct)
 _F, _U, _V3, _W3 = np.float32, np.uint32, (np.float32, (3,)), (np.uint32, (3,))
-
-
-def _packed(fields, itemsize):
-    return np.dtype({
-        "names": [f[0] for f in fields],
-        "formats": [f[1] for f in fields],
-        "offsets": [f[2] for f in fields],
-        "itemsize": itemsize,
-    })
 
 
 PARAMS = _packed([

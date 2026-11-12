@@ -351,25 +351,17 @@ def test_capsules_only_scene_and_live_swap(device):
     img = render(cap, opaque_bg=True, device=device)
     assert (img[..., 3] == 255).all()
     assert 0.01 < (img[..., :3].min(-1) < 60).mean() < 0.6  # the outline only
-    empty = np.zeros(0, ittyon.CAPSULE_DTYPE)
-    soup, occ, S = np.zeros(0, SOUP_DTYPE), np.zeros(0), np.zeros(0)
-    import wgpu
-    from ittyon.render import Raster, _read_pixels
-    kw = dict(light_scale=ittyon.AO_LIGHT_SCALE, sky=ittyon.AO_SKY, device=device)
     view, light = std_camera()
-    fmt = wgpu.TextureFormat.rgba8unorm
-    tex = device.create_texture(
-        size=(64, 64, 1), format=fmt,
-        usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.COPY_SRC)
-    draw = lambda r: (r.draw(tex.create_view(), 64, 64, view, 4.0, light,
-                             format=fmt, clear=(*ittyon.BG, 1.0)),
-                      _read_pixels(device, tex, 64, 64, np.uint8))[1]
-    r = Raster(soup, occ, S, capsules=cap, **kw)
+    r = ittyon.Raster(
+        np.zeros(0, SOUP_DTYPE), np.zeros(0), np.zeros(0), capsules=cap,
+        light_scale=ittyon.AO_LIGHT_SCALE, sky=ittyon.AO_SKY, device=device,
+    )
+    draw = lambda: r.render(64, 64, view, 4.0, light, clear=(*ittyon.BG, 1.0))
     r.set_capsules(np.concatenate([cap, cap]))  # the count grows ...
-    r.set_capsules(empty)  # ... then shrinks: one redraw, no rebuild
-    assert (draw(r) == 255).all()
+    r.set_capsules(np.zeros(0, ittyon.CAPSULE_DTYPE))  # ... then shrinks
+    assert (draw() == 255).all()  # one redraw, no rebuild
     r.set_capsules(cap)  # back on: the over-sized buffer draws the prefix
-    assert (draw(r)[..., :3].min(-1) < 60).any()
+    assert (draw()[..., :3].min(-1) < 60).any()
 
 
 def test_scene_from_binds_the_box_outline(tmp_path, device):

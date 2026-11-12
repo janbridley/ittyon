@@ -37,15 +37,11 @@ from pathlib import Path
 
 import numpy as np
 
-try:  # installed package (uv run) ...
-    import ittyon
-except ImportError:  # ... or an editable checkout next to docs/
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-    import ittyon
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # the gui package
-sys.path.insert(0, str(Path(__file__).resolve().parent))  # fcc.py's helpers
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # fcc.py + _common
+from _common import COLORS, hex_rgb  # noqa: E402  (wires repo root + src too)
+from fcc import camera, fcc_crystal  # noqa: E402
 
-from fcc import COLORS, camera, fcc_crystal, hex_rgb  # noqa: E402
+import ittyon  # noqa: E402
 
 BOND_COLOR = (0.3, 0.3, 0.3)  # graphite bonds beside the two sphere colors
 
