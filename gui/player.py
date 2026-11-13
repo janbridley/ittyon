@@ -11,11 +11,11 @@ faster than `fps`.  No free-running timer exists, so no frame is ever
 read, built or queued that the screen has not yet shown.
 
 `FrameBar` is the wx half: the OS-native transport under the render
-canvas (step back, play/pause, step forward, a scrub slider, the
-frame-number entry that jumps on Enter, the fps cap).  It reads and
-writes the Player and reports every user command through one callback
--- it knows no scene, no window and no trajectory, so any window can
-mount it.
+canvas (glyph buttons for step back / play-pause / step forward -- drawn
+icons, see _GLYPHS -- a scrub slider, the frame-number entry that jumps
+on Enter, the fps cap).  It reads and writes the Player and reports
+every user command through one callback -- it knows no scene, no window
+and no trajectory, so any window can mount it.
 """
 
 import time
@@ -23,6 +23,89 @@ import time
 import wx
 
 DEFAULT_FPS = 24.0  # the playback cap: one frame per 1/fps seconds or slower
+
+# The transport glyphs, as geometry on the unit square: "play" a filled
+# triangle, "pause" two filled bars, "prev"/"next" an open chevron
+# ("stroke", not "fill").  DRAWN rather than looked up: stock wx ships no
+# media art (no wxART_MEDIA_* on any port, and ArtProvider's stock ids are
+# file dialogs and arrows that differ per platform), while a drawn glyph
+# follows the theme (SYS_COLOUR_BTNTEXT: light AND dark) and stays sharp at
+# any display scale -- it is rasterized at 1x/2x/3x into one BitmapBundle.
+# The chevron is inset toward the button's center line, so the pair reads
+# as one shape at any size.
+_GLYPHS = {
+    "play": (("fill", ((0.36, 0.25), (0.36, 0.75), (0.74, 0.50))),),
+    "pause": (
+        ("fill", ((0.30, 0.25), (0.44, 0.25), (0.44, 0.75), (0.30, 0.75))),
+        ("fill", ((0.56, 0.25), (0.70, 0.25), (0.70, 0.75), (0.56, 0.75))),
+    ),
+    "prev": (("stroke", ((0.63, 0.22), (0.37, 0.50), (0.63, 0.78))),),
+    "next": (("stroke", ((0.37, 0.22), (0.63, 0.50), (0.37, 0.78))),),
+}
+
+
+def _blank_image(px):
+    """A fully transparent px x px image: the canvas a glyph draws on."""
+    img = wx.Image(px, px)
+    img.InitAlpha()
+    # SetAlpha takes the whole channel as a buffer (the int overload is
+    # per-pixel SetAlpha(x, y, value)) -- InitAlpha alone leaves it OPAQUE
+    img.SetAlpha(b"\x00" * (px * px))
+    return img
+
+
+def _glyph_path(gc, unit, px, closed):
+    """The unit-square geometry `unit` as a graphics path scaled to `px`,
+    closed for a fill, open for a stroke (the chevrons)."""
+    path = gc.CreatePath()
+    path.MoveToPoint(unit[0][0] * px, unit[0][1] * px)
+    for x, y in unit[1:]:
+        path.AddLineToPoint(x * px, y * px)
+    if closed:
+        path.CloseSubpath()
+    return path
+
+
+def _glyph_image(kind, px, colour):
+    """One glyph as ink on a transparent px x px canvas, drawn at `px`
+    resolution (callers rasterize the SAME geometry at every scale)."""
+    img = _blank_image(px)
+    gc = wx.GraphicsContext.Create(img)
+    gc.SetBrush(gc.CreateBrush(wx.Brush(colour)))
+    gc.SetPen(
+        gc.CreatePen(
+            wx.GraphicsPenInfo(colour)
+            .Width(max(1.5, 0.13 * px))
+            .Cap(wx.CAP_ROUND)
+            .Join(wx.JOIN_ROUND)
+        )
+    )
+    for mode, unit in _GLYPHS[kind]:
+        path = _glyph_path(gc, unit, px, mode == "fill")
+        if mode == "fill":
+            gc.FillPath(path)
+        else:
+            gc.StrokePath(path)  # the chevron stays open
+    gc.Flush()
+    del gc  # the context renders into the image as it goes away
+    return img
+
+
+def _glyph_bundle(kind, size, colour):
+    """One glyph as a BitmapBundle at 1x, 2x and 3x: a logical
+    `size`-pixel icon that wx re-rasters at the display's scale, so the
+    triangle and the bars are crisp on a Retina panel.  Raises when the
+    rasterization leaves the canvas blank (a wx whose renderer cannot
+    draw into an image -- the bar then falls back to text buttons)."""
+    images = [_glyph_image(kind, size * scale, colour) for scale in (1, 2, 3)]
+    if not any(images[0].GetAlpha()):  # no ink: not an icon, a blank square
+        raise RuntimeError(f"the {kind!r} glyph rasterized to nothing")
+    bitmaps = []
+    for scale, img in zip((1, 2, 3), images):
+        bmp = wx.Bitmap(img)
+        bmp.SetScaleFactor(scale)
+        bitmaps.append(bmp)
+    return wx.BitmapBundle.FromBitmaps(bitmaps)
 
 
 class Player:
@@ -156,10 +239,11 @@ class Player:
 
 
 class FrameBar(wx.Panel):
-    """The transport bar: step back, play/pause and step forward buttons,
-    a scrub slider, the frame-number entry (`7` of `240`; Enter or
-    leaving the box jumps) and the fps cap -- all OS-native wx widgets in
-    one row, mounted under the render canvas.
+    """The transport bar: icon buttons (drawn glyphs: a chevron per step,
+    the play triangle and the pause bars), a scrub slider, the
+    frame-number entry (`7` of `240`; Enter or leaving the box jumps) and
+    the fps cap -- all OS-native wx widgets in one row, mounted under the
+    render canvas.
 
     `player` is the state the bar reads (every widget is a view of it);
     `on_change` (no arguments) runs after every user command, so the
@@ -171,6 +255,9 @@ class FrameBar(wx.Panel):
     bar's keyboard face, handled by the mounting window (they must work
     from anywhere in it, not only while the bar has focus).
     """
+
+    ICON_FRAC = 0.9  # the glyph box, as a fraction of one text row
+    BUTTON_CHARS = 3  # the glyph buttons' width, in characters (digits)
 
     # Every event a slider can report, bound to the one scrub handler.
     # EVT_SLIDER alone is not portable: wxOSX's slider NEVER generates it
@@ -196,19 +283,31 @@ class FrameBar(wx.Panel):
         super().__init__(parent, style=wx.BORDER_NONE)
         self.player = player
         self._on_change = on_change
+        # the glyphs at the button-text colour, one bundle per kind: the
+        # same geometry rasterized at every scale (see _GLYPHS).  A wx
+        # whose renderer cannot draw into an image gets TEXT buttons --
+        # a degraded look, not a dead window
+        row_h = self.GetTextExtent("Mg")[1]  # one text row, in pixels
+        icon = max(10, round(row_h * self.ICON_FRAC))
+        colour = wx.SystemSettings.GetColour(wx.SYS_COLOUR_BTNTEXT)
+        self._icons = self._rasterize(icon, colour)
+        # the glyph boxes' width: BUTTON_CHARS digits of this font -- the
+        # same ruler the frame entry's seven digits use
+        self._button_px = self.GetTextExtent("0" * self.BUTTON_CHARS)[0]
+        self._shown_playing = None  # the icon the play button carries
         gap = 6
         row = wx.BoxSizer(wx.HORIZONTAL)
-        self._prev = wx.Button(self, label="<")
-        self._prev.SetToolTip("one frame back (Left)")
-        self._prev.Bind(wx.EVT_BUTTON, lambda _e: self._step(-1))
+        self._prev = self._icon_button(
+            "prev", "One frame back", "<", "one frame back (Left)",
+            lambda _e: self._step(-1))
         row.Add(self._prev, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, gap)
-        self._play = wx.Button(self, label="Play")
-        self._play.SetToolTip("play / pause (Space)")
-        self._play.Bind(wx.EVT_BUTTON, lambda _e: self._toggle())
+        self._play = self._icon_button(
+            "play", "Play", "Play", "play / pause (Space)",
+            lambda _e: self._toggle())
         row.Add(self._play, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, gap)
-        self._next = wx.Button(self, label=">")
-        self._next.SetToolTip("one frame forward (Right)")
-        self._next.Bind(wx.EVT_BUTTON, lambda _e: self._step(1))
+        self._next = self._icon_button(
+            "next", "One frame forward", ">", "one frame forward (Right)",
+            lambda _e: self._step(1))
         row.Add(self._next, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 2 * gap)
         self._slider = wx.Slider(self, minValue=0, maxValue=1,
                                  style=wx.SL_HORIZONTAL)
@@ -257,11 +356,44 @@ class FrameBar(wx.Panel):
         self._of = self._entry = self._slider = self._fps = None
         self._prev = self._play = self._next = None
 
+    def _icon_button(self, kind, label, fallback, tip, on_button):
+        """One transport button in a BUTTON_CHARS-wide box: EXACTFIT drops
+        the native push-button padding that would keep the box wide, the
+        zero bitmap margins make it hug the glyph, and the explicit
+        minimum then holds it at three characters with the glyph centered
+        (a bitmap-only button centers its bitmap).  The label rides along
+        hidden (`BU_NOTEXT`) for screen readers and stays in step with
+        the icon, since `sync` swaps both.  `fallback` is the text shown
+        instead when no glyphs could be rasterized (its own best width
+        wins when it is wider, so no text is ever clipped)."""
+        if self._icons:
+            button = wx.Button(self, label=label,
+                               style=wx.BU_NOTEXT | wx.BU_EXACTFIT)
+            button.SetBitmap(self._icons[kind])
+            button.SetBitmapMargins(0, 0)
+        else:
+            button = wx.Button(self, label=fallback,
+                               style=wx.BU_EXACTFIT)
+        button.SetMinSize((self._button_px, -1))  # 3 chars, all three alike
+        button.SetToolTip(tip)
+        button.Bind(wx.EVT_BUTTON, on_button)
+        return button
+
+    @staticmethod
+    def _rasterize(size, colour):
+        """The four glyph bundles, or {} when this wx cannot rasterize
+        into an image (the bar then carries text buttons)."""
+        try:
+            return {kind: _glyph_bundle(kind, size, colour) for kind in _GLYPHS}
+        except Exception:  # a blank glyph set is a look, not a failure
+            return {}
+
     # ------------------------------------------------------------- the view
     def sync(self):
         """Push the player onto the widgets: the slider and the frame
-        entry at `target`, the play button's label at `playing`.  Fires
-        no events, and never touches the entry while the user edits it."""
+        entry at `target`, the play button's glyph (and its hidden label)
+        at `playing`.  Fires no events, and never touches the entry while
+        the user edits it."""
         if self._slider is None:
             return
         p = self.player
@@ -269,17 +401,19 @@ class FrameBar(wx.Panel):
         self._slider.SetValue(p.target)
         if not self._entry.HasFocus():  # a number being typed stays typed
             self._entry.ChangeValue(str(p.target + 1))
-        reflow = False  # a text whose width changed needs the row laid out
+        if p.playing != self._shown_playing:  # swap the glyph, same size
+            self._shown_playing = p.playing
+            icon, label = ("pause", "Pause") if p.playing else ("play", "Play")
+            if self._icons:
+                self._play.SetBitmap(self._icons[icon])
+                self._play.SetLabel(label)  # the hidden, accessible cue
+            else:  # the text fallback: the label IS the button
+                self._play.SetLabel(label)
+                self.Layout()  # "Play" and "Pause" differ in width
         of = f"of {p.n_frames}"
         if of != self._of.GetLabel():
             self._of.SetLabel(of)
-            reflow = True
-        label = "Pause" if p.playing else "Play"
-        if label != self._play.GetLabel():
-            self._play.SetLabel(label)
-            reflow = True
-        if reflow:
-            self.Layout()
+            self.Layout()  # the counter text changed its width: re-flow
 
     # ------------------------------------------------------------ the acts
     def _toggle(self):

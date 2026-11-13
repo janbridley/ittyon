@@ -520,6 +520,16 @@ class _Label:
         self.text = text
 
 
+class _Button(_Label):
+    """A glyph button, faked: its hidden label and the icon it carries."""
+    bitmap = None
+    swaps = 0
+
+    def SetBitmap(self, bitmap):
+        self.bitmap = bitmap
+        self.swaps += 1
+
+
 def _bare_bar(player, text="1"):
     """A FrameBar over fake widgets: the handlers' own logic runs with no
     window server -- the widget-level test below drives the real ones."""
@@ -531,7 +541,11 @@ def _bare_bar(player, text="1"):
     bar._slider = _Slider()
     bar._entry = _Entry()
     bar._entry.text = text
-    bar._of, bar._play, bar._fps = _Label(), _Label(), _Label()
+    bar._of = _Label()
+    bar._play = _Button()
+    bar._fps = _Label()
+    bar._shown_playing = None
+    bar._icons = {"play": "PLAY", "pause": "PAUSE"}  # the swapped glyphs
     bar.Layout = lambda: None
     return bar
 
@@ -547,6 +561,74 @@ def test_the_bar_binds_every_slider_event():
     )
     for name in FrameBar.SLIDER_EVENTS:
         assert hasattr(wx, name), name
+
+
+def test_the_glyph_canvas_starts_transparent():
+    """The canvas a glyph draws on: alpha everywhere zero (InitAlpha alone
+    leaves it OPAQUE, and SetAlpha's int overload is per-pixel -- both
+    traps this pins, with no window server needed)."""
+    from gui.player import _blank_image
+
+    img = _blank_image(8)
+    assert img.GetWidth() == img.GetHeight() == 8 and img.HasAlpha()
+    assert not any(img.GetAlpha())  # a bytearray of zeros, not 255s
+
+
+def test_the_glyph_geometry_places_every_piece():
+    """Each glyph piece lands where its unit-square geometry says: the
+    play triangle right of center, the pause bars at the two sides, the
+    chevrons mirrored (an open path's box is its points')."""
+    from gui.player import _GLYPHS, _blank_image, _glyph_path
+
+    px = 100  # a round scale, so the unit coordinates ARE the pixels
+    try:  # a few headless builds cannot make a graphics context at all
+        gc = wx.GraphicsContext.Create(_blank_image(px))
+    except Exception as e:
+        pytest.skip(f"no graphics context without a display: {e}")
+
+    def place(piece):
+        x, y, w, h = _glyph_path(gc, piece[1], px, piece[0] == "fill").GetBox()
+        return pytest.approx((x, y, w, h))
+
+    play, = _GLYPHS["play"]
+    assert place(play) == (36, 25, 38, 50)  # leans right of center
+    bar1, bar2 = _GLYPHS["pause"]
+    assert place(bar1) == (30, 25, 14, 50)  # two equal bars...
+    assert place(bar2) == (56, 25, 14, 50)  # ...with a gap between
+    prev, = _GLYPHS["prev"]
+    next_, = _GLYPHS["next"]
+    chevron = (37, 22, 26, 56)  # mirrored: the same extent both ways
+    assert place(prev) == chevron and place(next_) == chevron
+
+
+def test_a_blank_rasterization_falls_back_to_text(monkeypatch):
+    """A wx that cannot rasterize into an image must not kill the window:
+    the bundle raises, `_rasterize` swallows it to {}, and `sync` swaps
+    the play button's TEXT instead of its bitmap."""
+    from gui.player import FrameBar, _glyph_bundle
+
+    def blank(kind, size, colour):
+        from gui.player import _blank_image
+
+        return _blank_image(size)  # renders nothing: no ink anywhere
+
+    monkeypatch.setattr("gui.player._glyph_image", blank)
+    with pytest.raises(RuntimeError, match="rasterized to nothing"):
+        _glyph_bundle("play", 16, None)
+
+    def boom(kind, size, colour):
+        raise RuntimeError("no renderer")
+
+    monkeypatch.setattr("gui.player._glyph_bundle", boom)
+    assert FrameBar._rasterize(16, None) == {}
+
+    bar = _bare_bar(Player(4, frame=0))
+    bar._icons = {}  # the fallback: the label IS the button
+    bar.sync()
+    assert bar._play.GetLabel() == "Play" and bar._play.bitmap is None
+    bar.player.toggle()
+    bar.sync()
+    assert bar._play.GetLabel() == "Pause" and bar._play.bitmap is None
 
 
 def test_the_bar_scrubs_through_the_slider():
@@ -597,6 +679,23 @@ def test_sync_leaves_an_edit_in_progress_alone():
     assert bar._entry.text == "3"  # ... and resyncs once they leave
 
 
+def test_sync_swaps_the_play_glyph_once_per_change():
+    """The play button carries an icon, swapped only when the state turns:
+    a hidden label rides along for screen readers."""
+    p = Player(4, frame=0)
+    bar = _bare_bar(p)
+    bar.sync()
+    assert bar._play.bitmap == "PLAY" and bar._play.GetLabel() == "Play"
+    p.toggle()
+    bar.sync()
+    assert bar._play.bitmap == "PAUSE" and bar._play.GetLabel() == "Pause"
+    bar.sync()  # no change: the glyph is not re-swapped
+    assert bar._play.swaps == 2 and bar._play.bitmap == "PAUSE"
+    p.pause()
+    bar.sync()
+    assert bar._play.bitmap == "PLAY" and bar._play.swaps == 3
+
+
 # ------------------------------------------------------------ the wx bar
 def test_gsd_tile_show_follows_a_played_frame(sidebar, tmp_path):
     """The GSD tile keeps step with the transport: `show` (what a played
@@ -637,11 +736,17 @@ def test_frame_bar_builds_and_follows_the_player(app):
     frame.SetSizer(box)
     frame.Show()
     try:
+        # the glyph boxes: three characters wide, all three the same, and
+        # the glyph centered in them (a bitmap-only button centers)
+        box = bar._prev.GetSize().width
+        assert box == pytest.approx(bar._button_px, abs=4)
+        assert box == bar._play.GetSize().width == bar._next.GetSize().width
         assert bar._entry.GetSize().width > bar._entry.GetTextExtent("0" * 5)[0]
         assert bar._of.GetSize().width > 8  # "of N" is text, not a sliver
         assert bar._slider.GetSize().width > 300  # the stretch item fills
         assert bar._entry.GetValue() == "2" and bar._of.GetLabel() == "of 5"
         assert bar._slider.GetValue() == 1 and bar._play.GetLabel() == "Play"
+        assert bar._play.GetBitmap().IsOk()  # the glyph, not the text
         assert bar._fps.GetValue() == int(DEFAULT_FPS)
         bar._toggle()
         assert p.playing and bar._play.GetLabel() == "Pause"
@@ -668,6 +773,39 @@ def test_frame_bar_builds_and_follows_the_player(app):
         bar._commit()
         assert p.target == 1 and bar._entry.GetValue() == "2"  # snapped back
         assert len(changes) == 5  # two jumps; the garbage jumped nowhere
+    finally:
+        frame.Destroy()
+
+
+def test_the_glyphs_render_transparent_and_shaped(app):
+    """The drawn icons: each glyph rasterizes into a transparent square
+    with ink only where the geometry says -- the play triangle leans
+    right of center, the pause bars leave a gap at center -- and the
+    bundles carry the scale variants wx picks per display."""
+    import wx
+
+    from gui.player import _glyph_bundle, _glyph_image
+
+    frame = wx.Frame(None)
+    frame.Show()  # fonts and colours are real
+    try:
+        ink = wx.Colour(0, 0, 0)
+        play, pause = (_glyph_image(k, 32, ink) for k in ("play", "pause"))
+        assert play.HasAlpha() and pause.HasAlpha()
+
+        def opaque(img, x, y):
+            return img.GetAlpha(x, y) > 128
+
+        assert not opaque(play, 1, 1) and not opaque(play, 30, 30)  # corners
+        assert opaque(play, 18, 16)  # the triangle's body...
+        assert not opaque(play, 8, 16)  # ...leans right of center
+        assert opaque(pause, 11, 16) and opaque(pause, 21, 16)  # two bars
+        assert not opaque(pause, 16, 16)  # the gap between them
+        cover = sum(opaque(play, x, y) for x in range(32) for y in range(32))
+        assert 32 * 32 * 0.05 < cover < 32 * 32 * 0.6
+        for kind in ("play", "pause", "prev", "next"):
+            bundle = _glyph_bundle(kind, 16, ink)
+            assert bundle.IsOk() and bundle.GetBitmap(wx.Size(16, 16)).IsOk()
     finally:
         frame.Destroy()
 
