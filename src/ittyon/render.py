@@ -179,6 +179,22 @@ _UNION = {
 }
 # the revealage target of scover_cover is written by the raw 0 REPLACE (no
 # blend: the fragment's own vec4(0) zeroes it at the masked samples)
+# the overlay pass: a 2D panel composited over the finished 3D image,
+# src-over with STRAIGHT alpha (c_out = src.rgb*src.a + dst*(1 - src.a);
+# a_out = src.a + dst.a*(1 - src.a) -- the panel's own bytes read back
+# exactly where it is opaque)
+_OVER = {
+    "color": {
+        "src_factor": "src-alpha",
+        "dst_factor": "one-minus-src-alpha",
+        "operation": "add",
+    },
+    "alpha": {
+        "src_factor": "one",
+        "dst_factor": "one-minus-src-alpha",
+        "operation": "add",
+    },
+}
 COV_FMT = wgpu.TextureFormat.rgba8unorm  # the sphere coverage, 0..1 per sample
 GID_FMT = wgpu.TextureFormat.rgba16uint  # per-sample sphere winner ids
 # (r32uint/rgba32uint cannot be multisampled, so the id + 1 is packed into
@@ -255,6 +271,7 @@ _PIPE_SPECS = {  # kind: (layout, cull, depth (write, compare), samples, a2c, fs
     "capsule":       ("capsule", "none", (True, "less"), MSAA, True, "capsule"),
     "capsule_cover": ("capsule", "none", (True, "less"), MSAA, True, "capsule_cover"),
     "composite":     (None, "none", None, 1, False, "full"),
+    "overlay":       (None, "none", None, 1, False, "overlay"),
 }
 
 
@@ -278,6 +295,8 @@ def _targets(kind, fmt):
         return [{"format": fmt, "blend": _REPLACE_RGB}]
     if kind == "composite":
         return [{"format": fmt}]
+    if kind == "overlay":  # a 2D panel, src-over the finished image
+        return [{"format": fmt, "blend": _OVER}]
     if kind in ("scover", "scover_cover"):
         targets = [
             {"format": COV_FMT, "blend": _COVER},  # 0: the a2c scratch
@@ -388,6 +407,59 @@ def _edge_templates(edges):
     return seq
 
 
+class Overlay:
+    """One 2D panel composited over the finished 3D image: `image` is an
+    (H, W, 4) uint8 RGBA buffer in ordinary IMAGE order (row 0 the TOP
+    row, like matplotlib or a PNG -- the renderer flips it into the
+    framebuffer's y-up frame), and (x, y, w, h) is the panel's PIXEL rect
+    in the target: the ORIGIN IS BOTTOM-LEFT, y up.  Pixels outside the
+    rect are untouched; a rect may run off the target (it clips there).
+
+    `version` is the upload key: a live Raster re-uploads the texture
+    when the version CHANGES (or the shape does) and keeps it otherwise,
+    so re-rendered content must bump it -- `version=None` re-uploads on
+    every draw.  The panel is drawn with straight-alpha src-over blending
+    after every 3D pass; overlays composite in list order, the last on
+    top.  Panels are resolution-dependent bytes at a resolution-dependent
+    size: the caller rasterizes them at the rect's pixel size (that is
+    what gui.Overlay does from a fractional box).  The blend writes
+    premultiplied color, which the window's opaque background and
+    `render`'s straightening readback both yield exactly; the one
+    approximation: a TRANSLUCENT scene over a TRANSPARENT background
+    leaves partially covered card pixels slightly dark (a fixed-function
+    blend cannot rescale by the destination's own alpha)."""
+
+    __slots__ = ("image", "x", "y", "w", "h", "version")
+
+    def __init__(self, image, x: int, y: int, w: int, h: int, version=0):
+        self.image = _check_overlay_image(image)
+        self.x, self.y = int(x), int(y)
+        self.w, self.h = int(w), int(h)
+        if self.w <= 0 or self.h <= 0:
+            raise ValueError(f"an overlay rect needs w, h >= 1, got {self.w, self.h}")
+        self.version = version
+
+
+def _check_overlay_image(image):
+    """`image` as a contiguous (H, W, 4) uint8 array (an (H, W, 3) RGB
+    buffer gains an opaque alpha column; anything else is a ValueError
+    naming the shape it got)."""
+    arr = np.asarray(image)
+    if arr.ndim != 3 or arr.shape[2] not in (3, 4) or not len(arr):
+        raise ValueError(
+            f"an overlay image is an (H, W, 4) uint8 RGBA buffer (or "
+            f"(H, W, 3) RGB), got shape {arr.shape}"
+        )
+    if arr.dtype != np.uint8:
+        raise ValueError(f"an overlay image is uint8, got {arr.dtype}")
+    if arr.shape[2] == 3:  # RGB: opaque
+        out = np.empty(arr.shape[:2] + (4,), np.uint8)
+        out[..., :3] = arr
+        out[..., 3] = 255
+        return out
+    return np.ascontiguousarray(arr)
+
+
 class Raster:
     """A flat-shaded soup bound for repeated orthographic rasterization.
 
@@ -483,6 +555,8 @@ class Raster:
         # exist by then
         self._pipes = {}  # (kind, color format) -> (pipeline, raster bind group)
         self._att = {}  # (width, height, color format) -> attachment bundle
+        self._ov_cache = {}  # (slot, shape) -> (version, overlay bind group)
+        self._ov_sampler = None  # one sampler shared by every overlay draw
         self._apply_alphas(soup)  # triangle opacity routing
         if sprites is not None and len(sprites):
             self.set_sprites(sprites)
@@ -596,6 +670,7 @@ class Raster:
         clear: tuple = (0.0, 0.0, 0.0, 0.0),
         edges: bool = False,
         edge_width: float = 0.05,
+        overlays: Sequence[Overlay] | None = None,
     ) -> None:
         """Rasterize into `target_view` at width x height with the camera
         (view, vfov) and unit `light`.
@@ -612,7 +687,9 @@ class Raster:
         side, so shared facet junctions ink once, not twice; resolution
         independent, like fresnel's `outline_width`; color only.  The
         Raster needs the template(s) (`edges=` at construction) for the
-        ink."""
+        ink.  `overlays` (a sequence of Overlay records) composites 2D
+        panels over the finished image, in list order, after every 3D
+        pass -- None (the default) draws none and changes no byte."""
         enc = self.device.create_command_encoder()
         q_view = (
             target_view
@@ -648,6 +725,24 @@ class Raster:
             rp.set_bind_group(0, self._comp_bind(width, height, format))
             rp.draw(3, 1, 0, 0)
             rp.end()
+        if overlays:
+            # the 2D panels, AFTER every 3D pass, in list order: one
+            # render pass, one fullscreen draw per overlay
+            pipe, _ = self._pipe("overlay", format)
+            rp = enc.begin_render_pass(
+                color_attachments=[
+                    {
+                        "view": target_view,
+                        "load_op": "load",  # blend over the 3D image
+                        "store_op": "store",
+                    }
+                ]
+            )
+            rp.set_pipeline(pipe)
+            for i, ov in enumerate(overlays):
+                rp.set_bind_group(0, self._overlay_bind(i, ov, format, height))
+                rp.draw(3, 1, 0, 0)
+            rp.end()
         self.device.queue.submit([enc.finish()])
 
     def render(
@@ -660,13 +755,15 @@ class Raster:
         clear: tuple = (0.0, 0.0, 0.0, 0.0),
         edges: bool = False,
         edge_width: float = 0.05,
+        overlays: Sequence[Overlay] | None = None,
     ) -> np.ndarray:
         """Offscreen raster -> (H, W, 4) uint8, straight alpha: `draw`'s
         passes into a texture this method owns, read back.  ONE path for
         every scene -- all-opaque scenes resolve into the target directly,
         translucent ones composite on the GPU (`fs_full`) exactly as the
         on-screen draws do.  `clear` with alpha 1 is the opaque-background
-        convention (the shader's bg.w keys on it)."""
+        convention (the shader's bg.w keys on it).  `overlays` composites
+        2D panels over the finished image (see `draw`)."""
         device = self.device
         fmt = wgpu.TextureFormat.rgba8unorm
         tex = device.create_texture(
@@ -685,6 +782,7 @@ class Raster:
             clear=clear,
             edges=edges,
             edge_width=edge_width,
+            overlays=overlays,
         )
         img = _read_pixels(device, tex, width, height)
         if self._trans:  # the composite already wrote straight, quantized alpha
@@ -791,7 +889,9 @@ class Raster:
         if key not in self._pipes:
             pipe = _pipeline(self.device, fmt, kind)
             bind = None
-            if kind not in ("composite", "sshade"):  # sshade: _shade_bind
+            # sshade: _shade_bind; overlay: a bind group PER overlay (its
+            # own texture and rect -- built in _overlay_bind)
+            if kind not in ("composite", "sshade", "overlay"):
                 # the translucent pass no longer reads the edge table, so
                 # its auto layout drops that binding (opaque-only ink)
                 entries = [_entry(0, self._ubuf)]
@@ -1242,6 +1342,71 @@ class Raster:
             )
         return bundle["comp_bind"]
 
+    def _overlay_bind(self, index: int, ov: Overlay, fmt, height: int):
+        """The overlay pass's bind group for slot `index`: the rect's
+        uniform buffer, the panel's texture and one shared sampler.  The
+        texture is cached per slot and re-uploaded only when the record's
+        `version` or shape changes (version None: every draw) -- a static
+        panel uploads once, a re-rendered one pays its `version` bump.
+
+        The API's rect is bottom-left y-up; the pass's pixel frame
+        (@builtin(position), like the texture's v) runs top-down, so the
+        y edges are measured against the target's HEIGHT here and the
+        buffer's own rows upload unchanged."""
+        key = (index, ov.image.shape)
+        cached = self._ov_cache.get(key)
+        if cached is not None and ov.version is not None and cached[0] == ov.version:
+            return cached[1]
+        pipe, _ = self._pipe("overlay", fmt)
+        h, w = ov.image.shape[:2]
+        tex = self.device.create_texture(
+            size=(w, h, 1),
+            format=wgpu.TextureFormat.rgba8unorm,
+            usage=wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST,
+        )
+        # rows upload as they are (row 0 the top); each padded to WebGPU's
+        # 256-byte bytes_per_row multiple
+        pitch = math.ceil(w * 4 / 256) * 256
+        padded = np.zeros((h, pitch), np.uint8)
+        padded[:, : w * 4] = ov.image.reshape(h, w * 4)
+        self.device.queue.write_texture(
+            {"texture": tex},
+            padded,
+            {"bytes_per_row": pitch, "rows_per_image": h},
+            (w, h, 1),
+        )
+        if self._ov_sampler is None:
+            self._ov_sampler = self.device.create_sampler(
+                mag_filter="linear", min_filter="linear"
+            )
+        ubuf = _buf(
+            self.device,
+            np.array(
+                (  # the y edges flipped into the pass's top-down frame
+                    float(ov.x),
+                    float(height - ov.y - ov.h),
+                    float(ov.x + ov.w),
+                    float(height - ov.y),
+                ),
+                np.float32,
+            ).tobytes(),
+            wgpu.BufferUsage.UNIFORM,
+        )
+        bind = self.device.create_bind_group(
+            layout=pipe.get_bind_group_layout(0),
+            entries=[
+                _entry(0, ubuf),
+                {"binding": 1, "resource": tex.create_view()},
+                {"binding": 2, "resource": self._ov_sampler},
+            ],
+        )
+        # one texture per slot: a shape change replaces the slot outright
+        self._ov_cache = {
+            k: v for k, v in self._ov_cache.items() if k[0] != index
+        }
+        self._ov_cache[key] = (ov.version, bind)
+        return bind
+
 
 def _read_pixels(device, texture, width, height):
     """One-shot readback of a resolved rgba8unorm texture -> (H, W, 4)."""
@@ -1286,6 +1451,7 @@ def render_rgba(
     sprites: np.ndarray | None = None,
     capsules: np.ndarray | None = None,
     pixel=None,
+    overlays: Sequence[Overlay] | None = None,
 ) -> np.ndarray:
     """Orthographic raster of the soup offscreen -> (H, W, 4) uint8,
     straight alpha.
@@ -1322,11 +1488,16 @@ def render_rgba(
     a(p) = S(p) = 1 -- no AO, no shadows, no dispatch; occluded and
     occluding through the depth test alone.
 
+    `overlays` (a sequence of Overlay records) composites 2D panels over
+    the finished image, in list order, after every 3D pass -- the same
+    pass the interactive window draws, so a PNG and the window agree
+    panel for panel.  None (the default) draws none.
+
     """
     clear = (*BG, 1.0) if opaque_bg else (0.0, 0.0, 0.0, 0.0)
     n_sprites = 0 if sprites is None else len(sprites)
     n_capsules = 0 if capsules is None else len(capsules)
-    if not len(soup) and not n_sprites and not n_capsules:
+    if not len(soup) and not n_sprites and not n_capsules and not overlays:
         img = np.zeros((height, width, 4), np.uint8)  # nothing at all
         if opaque_bg:
             img[..., :3] = np.round(np.asarray(BG) * 255).astype(np.uint8)
@@ -1347,4 +1518,5 @@ def render_rgba(
     return r.render(
         width, height, view, vfov, light,
         clear=clear, edges=edges is not None, edge_width=edge_width,
+        overlays=overlays,
     )

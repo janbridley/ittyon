@@ -685,3 +685,31 @@ fn fs_capsule_cover(in : CapsulePayload,
     let b = cap_cover_body(in, frag);
     return CapCoverCoverOut(b.mask, vec4<f32>(0.0), b.color, b.depth);
 }
+
+// ---- 2D overlays --------------------------------------------------------
+// One fullscreen triangle per overlay (drawn AFTER every 3D pass, in list
+// order, so the last one composites on top): the fragment tests the
+// pixel rect and samples the panel's own texture, src-over straight
+// alpha.  The rect uniform is in the pass's PIXEL frame -- the same
+// top-down frame as @builtin(position) and the texture's v, so the
+// buffer's own rows (row 0 the top) sample unchanged: the caller's
+// bottom-left y-up rect was flipped into it at bind time.
+struct OverlayRect {
+    rect : vec4<f32>,  // x0, y0, x1, y1 (x1/y1 exclusive; y0 the TOP edge)
+};
+@group(0) @binding(0) var<uniform> ov : OverlayRect;
+@group(0) @binding(1) var texOv : texture_2d<f32>;
+@group(0) @binding(2) var sampOv : sampler;
+@fragment
+fn fs_overlay(@builtin(position) frag : vec4<f32>) -> @location(0) vec4<f32> {
+    let p = frag.xy;
+    if (p.x < ov.rect.x || p.x >= ov.rect.z || p.y < ov.rect.y || p.y >= ov.rect.w) {
+        discard;  // outside the panel: this overlay composites nothing
+    }
+    let size = max(ov.rect.zw - ov.rect.xy, vec2<f32>(1.0, 1.0));
+    let uv = (p - ov.rect.xy) / size;
+    // linear at 1:1 hits texel centers exactly, so an unscaled panel is
+    // byte-identical to nearest; a scaled one (a fractional box rounding
+    // a pixel off) still lands smooth
+    return textureSampleLevel(texOv, sampOv, uv, 0.0);
+}

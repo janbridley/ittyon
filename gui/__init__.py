@@ -31,6 +31,14 @@ from .gsd import (
     type_colors,
     view_gsd,
 )
+from .overlay import (
+    DEFAULT_BOX,
+    Overlay,
+    OverlayTile,
+    matplotlib_overlay,
+    overlay_records,
+    parse_percent,
+)
 from .player import DEFAULT_FPS, FrameBar, Player
 from .scene import Scene, Scene4D
 from .sidebar import Sidebar, TileFrame, Units
@@ -40,6 +48,7 @@ from .window import MODE, SETTLE, MainWindow, Viewer, ensure_app, view
 
 __all__ = [
     "AZ0",
+    "DEFAULT_BOX",
     "DEFAULT_FPS",
     "EL0",
     "MODE",
@@ -53,6 +62,8 @@ __all__ = [
     "MainWindow",
     "ModifyPropertyTile",
     "OrbitCamera",
+    "Overlay",
+    "OverlayTile",
     "Player",
     "RenderTile",
     "Scene",
@@ -67,6 +78,9 @@ __all__ = [
     "Viewer",
     "ensure_app",
     "evaluate",
+    "matplotlib_overlay",
+    "overlay_records",
+    "parse_percent",
     "pick_gsd",
     "read_frame",
     "scene_from",

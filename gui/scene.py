@@ -381,12 +381,17 @@ class Scene:
         return self._dispatch(light, False)
 
     # -------------------------------------------------------------- renders
-    def render(self, view, vfov, width, height, opaque_bg=True) -> np.ndarray:
+    def render(self, view, vfov, width, height, opaque_bg=True,
+               overlays=None) -> np.ndarray:
         """Offscreen (H, W, 4) uint8 at the CURRENT alphas, straight alpha
         -- `ittyon.render_rgba`'s exact path, at the camera (view, vfov)
         given (the render tile passes the Viewer's).  `vfov` stays the
         vertical half-extent, so a size with a different aspect shows
         more or less of the scene sideways, exactly as OVITO renders.
+        `overlays` (ittyon.Overlay records -- gui.overlay.overlay_records
+        builds them at this size) composites 2D panels over the finished
+        image through the same pass the window draws: a PNG and the
+        window agree panel for panel.
 
         Shadows are dispatched fresh for `view`'s camera-locked key light
         (the exact values the settled window shows), and occ comes from
@@ -415,6 +420,7 @@ class Scene:
             sprites=sprites if len(sprites) else None,
             capsules=self.capsules if len(self.capsules) else None,
             pixel=self.pixel(light) if len(sprites) else None,
+            overlays=overlays,
         )
 
 
@@ -716,9 +722,12 @@ class Scene4D(Scene):
             self._pixel = None
 
     # -------------------------------------------------------------- renders
-    def render(self, view, vfov, width, height, opaque_bg=True) -> np.ndarray:
+    def render(self, view, vfov, width, height, opaque_bg=True,
+               overlays=None) -> np.ndarray:
         """`Scene.render`, but exact: a render never composites the drag
         path's stale per-pixel tables, so the PNG is the settled image
-        the window shows once the turn settles."""
+        the window shows once the turn settles.  `overlays` rides along
+        (gui.overlay.overlay_records builds the records at this size)."""
         self._ensure_exact()
-        return super().render(view, vfov, width, height, opaque_bg)
+        return super().render(view, vfov, width, height, opaque_bg,
+                              overlays=overlays)

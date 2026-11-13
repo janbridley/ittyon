@@ -29,6 +29,7 @@ from .render import (
     MAT_DIFFUSE,
     MINCONTRIB,
     MSAA,
+    Overlay,
     Raster,
     fit_vfov,
     get_device,

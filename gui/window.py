@@ -34,6 +34,7 @@ from ittyon import (
 from .camera import AZ0, EL0, OrbitCamera, Turntable4D
 from .edit import ExpressionSelectionTile, ModifyPropertyTile, SceneEdits
 from .expr import evaluate
+from .overlay import OverlayTile, overlay_records
 from .player import FrameBar, Player
 from .scene import Scene
 from .sidebar import Sidebar
@@ -112,6 +113,11 @@ class Viewer:
     hook: a canvas never runs two draws at once, so whatever the tick
     loads is on screen no later than the draw it started, and the frame
     can never change while a draw is still in flight (gui.player).
+
+    `overlays` (gui.Overlay objects, also `set_overlays`) are 2D panels
+    composited over the finished image after every 3D pass: their boxes
+    are fractions of the render window, their content rasterizes lazily
+    at the panel's pixel size at draw time, and they follow resizes.
     """
 
     @staticmethod
@@ -156,6 +162,7 @@ class Viewer:
         edges=None,
         edge_width=0.05,
         fourd=None,
+        overlays=None,
         device=None,
     ):
         self.device = device = device or get_device()
@@ -214,6 +221,12 @@ class Viewer:
         self._dragging, self._last = False, (0.0, 0.0)
         self._stale, self._nav_time = False, 0.0
         self.tick = None  # the draw-start hook (a trajectory player)
+        # the 2D panels over the render (gui.Overlay): rasterized lazily
+        # at draw time, since their boxes are fractions of the target
+        self._overlays = list(overlays) if overlays else []
+        self._ov_view = None  # the view state follow_view panels rendered at
+        self.on_overlays_changed = None  # the mount's refresh hook
+        canvas.add_event_handler(self._resized, "resize")
         canvas.request_draw(self._draw)
 
     @staticmethod
@@ -278,6 +291,13 @@ class Viewer:
             self.tick()
         moving = time.perf_counter() - self._nav_time <= SETTLE
         light = key_light_dir(self.cam.view())
+        # the 2D panels FIRST: a view that moved re-rasterizes them HERE,
+        # before the 3D refresh below spends its time (a 4D settle costs
+        # seconds), so a follow_view card never trails the render -- it
+        # already shows the vantage the render is about to produce
+        w, h = self.canvas.get_physical_size()
+        self._follow_overlays()
+        records = overlay_records(self._overlays, w, h)
         # the settle refresh (stopped + something pending): a 4D turn
         # rides the same gate as freeze-mode's shadows
         settle = not moving and (self._stale or self._turned4d)
@@ -305,7 +325,6 @@ class Viewer:
             # 4D turn under "live" (its exact refresh only runs at settle):
             # poll again next frame
             self.canvas.request_draw()
-        w, h = self.canvas.get_physical_size()
         tex = self._ctx.get_current_texture()
         self.raster.draw(
             tex.create_view(),
@@ -318,7 +337,59 @@ class Viewer:
             clear=(*BG, 1.0),
             edges=self._edges[0],
             edge_width=self._edges[1],
+            overlays=records,
         )
+
+    @property
+    def overlays(self) -> tuple:
+        """The mounted 2D panels (gui.Overlay), top to bottom of the
+        composite order: the LAST one draws on top."""
+        return tuple(self._overlays)
+
+    def set_overlays(self, overlays) -> None:
+        """Replace the mounted panels (an iterable of gui.Overlay); the
+        next draw rasterizes the visible ones at their boxes' pixel size.
+        `on_overlays_changed` (if a window bound one) hears the swap, so
+        a mounted manager tile can rebuild its rows."""
+        self._overlays = list(overlays) if overlays else []
+        self._ov_view = None  # report the view to the panels afresh
+        if self.on_overlays_changed is not None:
+            self.on_overlays_changed()
+        self.canvas.request_draw()
+
+    def _resized(self, _event):
+        # a panel's box is a fraction: the next draw re-rasterizes it at
+        # the new pixel size on its own (the record's size check)
+        self.canvas.request_draw()
+
+    def _follow_overlays(self):
+        """follow_view panels at the CURRENT view, called at the start of
+        every draw: when the camera or (on a 4D window) the turn moved
+        since they last rasterized, each goes stale -- the records built
+        right after re-rasterize them BEFORE the 3D refresh runs, so a
+        following card shows the vantage the render is about to produce,
+        never the one before it -- and reads the new state: the camera as
+        `.view`, the turn as `.rotation` (None off a 4D window).  A no-op
+        while the view stands still, so settled windows draw nothing
+        extra."""
+        if not any(ov.follow_view for ov in self._overlays):
+            return
+        rotation = self.turn4d.rotation if self.turn4d is not None else None
+        view = self.cam.view()
+        state = (
+            view.tobytes(),
+            self.cam.vfov,
+            None if rotation is None
+            else rotation.q_l.tobytes() + rotation.q_r.tobytes(),
+        )
+        if state == self._ov_view:
+            return
+        self._ov_view = state
+        for ov in self._overlays:
+            if ov.follow_view:
+                ov.view = (view.copy(), self.cam.vfov)
+                ov.rotation = rotation
+                ov.mark_stale()
 
     @property
     def light(self):
@@ -570,6 +641,9 @@ class MainWindow(wx.Frame):
         # the player's clock IS the draw loop: the tick runs first in every
         # draw, so a frame can only change once the previous draw finished
         self.viewer.tick = self._play_tick
+        # the overlay manager follows panel swaps; the panels themselves
+        # rasterize inside each draw (their boxes are fractions of it)
+        self.viewer.on_overlays_changed = self._sync_overlay_tile
         self._sync_bar()
         self._install(tiles)
         self.Bind(wx.EVT_CLOSE, self._on_close)
@@ -622,7 +696,8 @@ class MainWindow(wx.Frame):
     def default_tiles(self):
         """The standard sidebar, wired to this window's scene and viewer:
         the GSD loader on top (OS open dialog -> `load` swaps the scene in
-        the live window), then the render controls.  The Expression
+        the live window), then the render controls, then the overlay
+        manager.  The Expression
         Selection / Modify Property pair (gui.edit) is appended by
         `_install` to EVERY window -- the standing select-then-edit
         pipeline -- so subclasses overriding this method get it too."""
@@ -632,10 +707,12 @@ class MainWindow(wx.Frame):
             GSDTile(self._load_gsd, title="GSD"),
             RenderTile(
                 lambda w, h: self.scene.render(
-                    self.viewer.cam.view(), self.viewer.cam.vfov, w, h
+                    self.viewer.cam.view(), self.viewer.cam.vfov, w, h,
+                    overlays=overlay_records(self.viewer.overlays, w, h),
                 ),
                 title="Render",
             ),
+            OverlayTile(self.viewer, self._wake, title="Overlays"),
         ]
 
     # ------------------------------------------------------------ the loads
@@ -732,13 +809,28 @@ class MainWindow(wx.Frame):
             if isinstance(tile, GSDTile):
                 tile.show(frame)
         self._sync_bar()
+        for ov in self.viewer.overlays:  # captions follow the frames
+            if ov.follow_frames:
+                ov.frame_changed(frame)
 
     # ---------------------------------------------------- the frame player
     def _player_changed(self):
         """A transport command ran (button, slider, key): wake the draw
         loop.  The command only QUEUED a frame -- the frame itself loads
         at the start of the next draw, never between draws."""
+        self._wake()
+
+    def _wake(self):
+        """One draw, please: every idle-side edit (a transport command, an
+        overlay edit) schedules the draw that applies it."""
         self.canvas.request_draw()
+
+    def _sync_overlay_tile(self):
+        """The viewer's overlay list changed (set_overlays): the manager
+        tile rebuilds its rows."""
+        for tile in self.sidebar.tiles:
+            if isinstance(tile, OverlayTile):
+                tile.sync()
 
     def _toggle_play(self):
         """SPACE (and the bar's middle button): flip playback."""
