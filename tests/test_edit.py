@@ -125,7 +125,7 @@ def test_expression_tile_protocol():
     assert tile.evaluate_current() is good  # silent: no announce yet
     assert heard == [] and tile.mask is good
     tile.run()
-    assert heard == [(good, True)]  # highlight defaults on
+    assert heard == [(good, False)]  # highlight defaults OFF: plain colors
     assert "3 / 4 selected" in tile._status
     # a failing cell announces NOTHING: the last good selection stands
     tile._editor = silent(GetValue=lambda: "bad name")
@@ -209,6 +209,6 @@ def test_both_tiles_build_in_the_sidebar(sidebar):
     sidebar.add(modify)
     assert selection.alive and modify.alive
     assert selection._editor.GetValue() == "frame.particles.typeid == 0"
-    assert modify._choice.GetCount() == 2 and modify._field.GetValue() == "1.5"
+    assert modify._choice.GetCount() == 2 and modify._field.GetValue() == "0.15"
     # nothing overhangs the pinned column
     assert sidebar.GetVirtualSize().width <= sidebar.GetClientSize().width + 1

@@ -155,7 +155,8 @@ class ExpressionSelectionTile(Tile):
     SELECTION stays in force until the cell turns valid again.
     `on_select(mask, highlight)` hears every successful run;
     `on_highlight(on)` hears the checkbox (tinting toward #F9F871,
-    display only, on by default) without re-running anything.
+    display only, OFF by default -- a fresh window shows the plain
+    colors) without re-running anything.
 
     The cell text, the mask and the checkbox live on `self`, so the tile
     survives a rebuild (the sidebar may remount it at any time)."""
@@ -171,7 +172,7 @@ class ExpressionSelectionTile(Tile):
         self._on_highlight = on_highlight
         self.code = str(code)
         self.mask = None  # the last successful selection (N,) boolean
-        self.highlight = True
+        self.highlight = False  # the tint is opt-in: plain colors by default
         self._status = ""  # the last status line (drives the widget when built)
         self._timer = None  # the debounce timer (only while mounted)
         self._editor = self._check = self._note = None
@@ -296,7 +297,7 @@ class ModifyPropertyTile(Tile):
     own interface (a native color picker), later."""
 
     OPS = ("scale", "opacity")
-    DEFAULTS: ClassVar[dict] = {"scale": "1.5", "opacity": "0.2"}
+    DEFAULTS: ClassVar[dict] = {"scale": "0.15", "opacity": "0.2"}
     _LO, _HI = 1e-6, 1e6  # sane magnitude bounds for the scale factor
 
     def __init__(self, on_apply, on_reset, ops=OPS, title="Modify Property"):
