@@ -428,7 +428,10 @@ def view_gsd(path=None, frame: int = -1, *, colors=None, alphas=None,
     Otherwise: read the trajectory's `frame` (default: the last) and hand
     the scene to `gui.view`, the file name in the title bar -- and the
     GSDFrame to the window (`gsd_frame=`), so the Expression Selection
-    tile's `frame` binding reads the whole loaded frame.  `colors` /
+    tile's `frame` binding reads the whole loaded frame, and a
+    MULTI-frame trajectory wakes the window's transport bar (gui.player:
+    SPACE plays/pauses, LEFT/RIGHT step one frame, a slow frame holds
+    the counter until its draw completes).  `colors` /
     `alphas` override the per-type defaults; `box` draws the frame's cell
     as a capsule outline (the default radius; skipped for a flat or absent
     box); every other keyword goes to `gui.view` (edges, tiles, az, el,
@@ -491,7 +494,10 @@ class GSDTile(Tile):
     `read_frame`'s dimension override (None = infer from the data;
     True/False force one) for the files the inference cannot know.  The
     status line says "4D" when the loaded frame was read 4D, so the mode
-    is visible rather than inferred.
+    is visible rather than inferred.  A multi-frame file also wakes the
+    window's transport bar (gui.player), which swaps frames through its
+    own reads and calls `show` here so the tile keeps step with the
+    screen.
     """
 
     rows = 2  # the picker row + the status line (gui.sidebar.Tile.rows)
@@ -552,11 +558,19 @@ class GSDTile(Tile):
             self._field.SetToolTip("")
             self._note.SetLabel(str(e)[:120])
             return
+        self.show(g)
+        if self._on_load is not None:
+            self._on_load(g)
+
+    def show(self, g):
+        """Put the loaded `GSDFrame` on the tile's two lines -- the file
+        name, the frame tooltip, the body counts -- without reading
+        anything.  The state a play/pause/step load leaves behind: the
+        window's transport player swaps frames through its own read, and
+        calls this so the tile keeps step with the screen."""
         self._path, self._frame = g.path, g.frame
         self._field.ChangeValue(g.path.name)
         self._field.SetToolTip(f"{g.path} -- frame {g.frame + 1}/{g.n_frames}")
         self._note.SetLabel(
             f"{len(g.pos)} bodies: {g.counts()}{', 4D' if g.is4d else ''}"
         )
-        if self._on_load is not None:
-            self._on_load(g)

@@ -34,6 +34,7 @@ from ittyon import (
 from .camera import AZ0, EL0, OrbitCamera, Turntable4D
 from .edit import ExpressionSelectionTile, ModifyPropertyTile, SceneEdits
 from .expr import evaluate
+from .player import FrameBar, Player
 from .scene import Scene
 from .sidebar import Sidebar
 from .tiles import RenderTile
@@ -104,7 +105,14 @@ class Viewer:
     (8, 3) array) overrides the framing extents, so a 4D scene frames
     once on its projection-invariant bounding cube and no turn ever
     needs a re-frame.  Both stay duck-typed on purpose: no scene class
-    is imported here, the Viewer takes callables and arrays."""
+    is imported here, the Viewer takes callables and arrays.
+
+    `tick` (None until a window binds one) is called at the START of
+    every draw, before anything else.  It is the trajectory player's one
+    hook: a canvas never runs two draws at once, so whatever the tick
+    loads is on screen no later than the draw it started, and the frame
+    can never change while a draw is still in flight (gui.player).
+    """
 
     @staticmethod
     def _check_scene(soup, sprites):
@@ -205,6 +213,7 @@ class Viewer:
         )
         self._dragging, self._last = False, (0.0, 0.0)
         self._stale, self._nav_time = False, 0.0
+        self.tick = None  # the draw-start hook (a trajectory player)
         canvas.request_draw(self._draw)
 
     @staticmethod
@@ -262,6 +271,11 @@ class Viewer:
         )
 
     def _draw(self):
+        if self.tick is not None:
+            # FIRST: a bound player may swap the scene here, at the start
+            # of a draw that then presents it -- never between draws, and
+            # never while an earlier draw is still in flight
+            self.tick()
         moving = time.perf_counter() - self._nav_time <= SETTLE
         light = key_light_dir(self.cam.view())
         # the settle refresh (stopped + something pending): a 4D turn
@@ -354,6 +368,7 @@ class Viewer:
         edges=None,
         edge_width=None,
         reframe=True,
+        refresh=True,
         fourd=None,
     ):
         """Swap the WHOLE scene: a new Raster at the new buffers -- any
@@ -362,10 +377,13 @@ class Viewer:
         by default is re-framed on the new extent (center, distance,
         vfov), so pass `occ`/`S` at the CURRENT light (the re-frame does
         not turn it); `reframe=False` keeps the framing too -- for edit
-        rebuilds of the SAME data, where a jump would annoy more than a
-        clipped edge.  `shadows`/`pixels` re-bind to the new scene,
-        `capsules` swaps the analytic overlay (no physics), and one
-        defensive shadow refresh still runs at the next frame.
+        rebuilds of the SAME data, and for trajectory playback, where a
+        per-frame re-frame would jitter the camera.  `shadows`/`pixels`
+        re-bind to the new scene, `capsules` swaps the analytic overlay
+        (no physics), and one defensive shadow refresh still runs at the
+        next frame unless `refresh=False` -- the playback setting: a
+        played frame is computed at the current light already, so the
+        defensive dispatch would only repeat it.
         `fourd` re-binds the 4D path exactly like `shadows` -- the
         constructor's own record, (rotate, rotation, corners); None
         UNBINDS it, degrading the window to plain 3D, and the Viewer
@@ -399,7 +417,7 @@ class Viewer:
         if reframe:
             cw, ch = self.canvas.get_logical_size()
             self.cam.vfov = self._frame(corners, cw / ch if ch else 1.0)
-        self._stale = shadows is not None  # one defensive refresh next frame
+        self._stale = shadows is not None and refresh  # one defensive refresh
         self._dragging = False  # a drag across a swap would fight the camera
         self.canvas.request_draw()
 
@@ -447,7 +465,15 @@ class MainWindow(wx.Frame):
     """The full interactive window: the render canvas on the left, the
     tile sidebar on the right -- two separate windows in one frame, so
     the canvas keeps its own event surface (orbit/zoom) and the sidebar
-    its own widgets, and neither sees the other's input.
+    its own widgets, and neither sees the other's input.  Under both runs
+    the transport bar (`gui.player.FrameBar` over `gui.player.Player`),
+    in view exactly when the loaded trajectory holds more than one frame:
+    play/pause, one-frame steps, a scrub slider and a frame-number entry
+    (type a number, Enter jumps), with SPACE toggling
+    playback and LEFT/RIGHT stepping one frame wherever the focus sits
+    (a text entry keeps its own keys).  The bar's clock is the draw
+    loop: a frame loads at the START of a draw and never between draws,
+    so a slow frame holds the counter until its draw is complete.
 
     `scene` (gui.scene.Scene) supplies the buffers and dispatches;
     `tiles` picks the sidebar's content: None installs the standard set
@@ -463,7 +489,7 @@ class MainWindow(wx.Frame):
     for the font-derived width (30 monospace characters,
     gui.sidebar.WIDTH_CHARS).  Extra keyword arguments go to the Viewer
     (az, el, max_fps, sky, ...).  Public and ready for custom tiles:
-    `viewer`, `scene`, `sidebar`, `canvas`."""
+    `viewer`, `scene`, `sidebar`, `canvas`, `player`, `bar`."""
 
     def __init__(
         self,
@@ -495,11 +521,23 @@ class MainWindow(wx.Frame):
             size=(size[0] - sw, size[1]),
             max_fps=viewer_kwargs.get("max_fps", 60.0),
         )
+        # the trajectory player under the canvas row: its counter starts
+        # at the loaded frame, and the bar stays hidden until a
+        # multi-frame trajectory is in the window
+        self.player = Player(
+            1 if self._frame is None else self._frame.n_frames,
+            frame=0 if self._frame is None else self._frame.frame,
+        )
+        self.bar = FrameBar(self, self.player, self._player_changed)
         row = wx.BoxSizer(wx.HORIZONTAL)
         row.Add(self.canvas, 1, wx.EXPAND)
         row.Add(self.sidebar, 0, wx.EXPAND)
-        self.SetSizer(row)
+        col = wx.BoxSizer(wx.VERTICAL)
+        col.Add(row, 1, wx.EXPAND)
+        col.Add(self.bar, 0, wx.EXPAND)
+        self.SetSizer(col)
         self.Show()  # real widget sizes before the Viewer frames the scene
+        self.Layout()  # the bar's row settles now: the canvas' size is real
         az, el = viewer_kwargs.get("az", AZ0), viewer_kwargs.get("el", EL0)
         soup, occ, S, sprites = _viewer_buffers(scene, az, el)
         # the scene's ink defaults, overridable like any Viewer keyword
@@ -529,8 +567,13 @@ class MainWindow(wx.Frame):
             canvas=self.canvas,
             **viewer_kwargs,
         )
+        # the player's clock IS the draw loop: the tick runs first in every
+        # draw, so a frame can only change once the previous draw finished
+        self.viewer.tick = self._play_tick
+        self._sync_bar()
         self._install(tiles)
         self.Bind(wx.EVT_CLOSE, self._on_close)
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
 
     def run(self):
         """Run the event loop until the window is closed."""
@@ -596,7 +639,7 @@ class MainWindow(wx.Frame):
         ]
 
     # ------------------------------------------------------------ the loads
-    def load(self, scene, *, title=None, reframe=True):
+    def load(self, scene, *, title=None, reframe=True, refresh=True):
         """Swap `scene` into the LIVE window: the Viewer gets a new Raster
         (any vertex count), the camera keeps its vantage and (unless
         `reframe=False`) re-frames on the new extent -- no window is
@@ -604,9 +647,12 @@ class MainWindow(wx.Frame):
         the turntable path (`hyper`) and frames on its own corners; a 3D
         one unbinds both, so the same window degrades to plain 3D (the
         GSD tile can load either).  `title` (optional) renames the frame,
-        e.g. to the loaded file's name.  The sidebar's tiles read this
-        window's scene/viewer dynamically, so every mounted tile follows
-        the swap."""
+        e.g. to the loaded file's name.  `reframe=False` and
+        `refresh=False` are the playback settings: a played frame keeps
+        the framing (no per-frame camera jitter) and skips the defensive
+        shadow refresh (its buffers were computed at the current light).
+        The sidebar's tiles read this window's scene/viewer dynamically,
+        so every mounted tile follows the swap."""
         light = self.viewer.light  # az/el survive the re-frame, so the
         occ, S = scene.compute(light)  # buffers are computed at the light
         sprites = scene.sprites()  # the set_scene call re-frames under
@@ -622,6 +668,7 @@ class MainWindow(wx.Frame):
             edges=scene.edge_template,
             edge_width=scene.edge_width,
             reframe=reframe,
+            refresh=refresh,
             fourd=(
                 (rotate, scene.rotation, scene.frame_corners())
                 if rotate is not None else None
@@ -637,15 +684,20 @@ class MainWindow(wx.Frame):
         3D frame has nothing to turn, and scene_from refuses one)."""
         return getattr(self.scene, "rotation", None) if frame.is4d else None
 
-    def _load_gsd(self, frame):
+    def _load_gsd(self, frame, *, reframe=True, refresh=True):
         """The GSDTile's callback: a GSDFrame -> the Scene it describes
         swapped into the live window, the file's name in the title bar.
         The frame becomes the LOADED frame and the whole pipeline re-runs
         on it: the cell (already live) re-selects, the LIVE edits
         re-derive onto that selection (their values survive the file --
         the pipeline is the same, the data under it is new), and one
-        scene build carries both."""
-        from .gsd import scene_from  # late: gsd imports this module
+        scene build carries both.  The player counter snaps to the loaded
+        frame (`Player.reset`), so every load path -- a file open, a
+        played step, a scrub -- leaves one truth.  A PLAYED frame passes
+        `reframe=False, refresh=False`: the camera holds (no per-frame
+        jitter) and the buffers were already computed at the current
+        light."""
+        from .gsd import GSDTile, scene_from  # late: gsd imports this module
 
         self._frame = frame
         live = dict(self.edits.live) if self.edits is not None else {}
@@ -671,8 +723,121 @@ class MainWindow(wx.Frame):
                 **self.edits.scene_kwargs(),
             ),
             title=frame.path.name,
+            reframe=reframe,
+            refresh=refresh,
         )
         self._apply_tint()
+        self.player.reset(frame.n_frames, frame.frame)
+        for tile in self.sidebar.tiles:  # the tile's two lines follow
+            if isinstance(tile, GSDTile):
+                tile.show(frame)
+        self._sync_bar()
+
+    # ---------------------------------------------------- the frame player
+    def _player_changed(self):
+        """A transport command ran (button, slider, key): wake the draw
+        loop.  The command only QUEUED a frame -- the frame itself loads
+        at the start of the next draw, never between draws."""
+        self.canvas.request_draw()
+
+    def _toggle_play(self):
+        """SPACE (and the bar's middle button): flip playback."""
+        if self.player.n_frames > 1:
+            self.player.toggle()
+            self.bar.sync()
+            self._player_changed()
+
+    def _step_frame(self, delta):
+        """LEFT/RIGHT (and the bar's step buttons): queue one frame in
+        `delta`'s direction (clipped at the ends)."""
+        if self.player.n_frames > 1:
+            self.player.step(delta)
+            self.bar.sync()
+            self._player_changed()
+
+    def _play_tick(self):
+        """The Viewer's draw hook (first thing in every draw): the ONE
+        place the loaded frame may change.  A target that is due is read
+        and swapped here, and while playing the next draw is requested --
+        so the counter advances on the draw loop's clock alone.  A frame
+        that takes seconds to build simply holds the counter for that
+        draw; nothing is read, built or queued ahead of the screen."""
+        if self._frame is None:
+            return
+        target = self.player.due_target()
+        if target is not None and target != self._frame.frame:
+            from .gsd import read_frame  # late: gsd imports this module
+
+            try:
+                # four_d carried from the loaded frame: a 4D file stays 4D
+                # at any frame, even one whose charge chunk is all zeros
+                g = read_frame(
+                    self._frame.path, target, four_d=self._frame.is4d
+                )
+                self._load_gsd(
+                    g, reframe=False, refresh=False
+                )  # the camera holds; computed at the current light
+            except Exception as e:  # a bad frame is content, not a crash
+                # pause and re-sync to whatever the load left behind: the
+                # counter must never run on from a frame the screen missed
+                self.player.pause()
+                self.player.reset(self._frame.n_frames, self._frame.frame)
+                self.bar.sync()
+                self._say_gsd(str(e))
+                return
+        if self.player.playing:
+            self.canvas.request_draw()  # the loop stays alive
+
+    def _sync_bar(self):
+        """The transport after any load or state change: in view exactly
+        when the loaded trajectory holds more than one frame, and reading
+        the player back onto its widgets."""
+        multi = self.player.n_frames > 1
+        if multi != self.bar.IsShown():
+            self.bar.Show(multi)
+            self.Layout()
+        self.bar.sync()
+
+    def _say_gsd(self, message):
+        """A playback error, on the GSD tile's status line -- the same
+        place a failed open lands."""
+        from .gsd import GSDTile  # late: gsd imports this module
+
+        for tile in self.sidebar.tiles:
+            if isinstance(tile, GSDTile):
+                tile.say(message[:120])
+
+    def _on_key(self, event):
+        """SPACE plays/pauses, LEFT/RIGHT step one frame -- heard wherever
+        the focus sits in the window (the hook is on the frame, so it
+        runs before any child sees the key).  A text entry keeps every
+        key (the expression cell, the resolution boxes, the fps spin),
+        and a one-frame trajectory has nothing to play: both cases pass
+        the key on.  Handled keys are consumed."""
+        key = event.GetKeyCode()
+        if (
+            key not in (wx.WXK_SPACE, wx.WXK_LEFT, wx.WXK_RIGHT)
+            or self.player.n_frames <= 1
+            or self._typing(event.GetEventObject())
+        ):
+            event.Skip()
+            return
+        if key == wx.WXK_SPACE:
+            self._toggle_play()
+        else:
+            self._step_frame(-1 if key == wx.WXK_LEFT else 1)
+
+    # the windows whose keys are their own: text entries -- the arrows
+    # move the caret and space types -- from the expression cell and the
+    # resolution boxes to the fps spin (a spin is its own native control,
+    # not a wx.TextEntry subclass, so it rides here by name)
+    TEXT_ENTRIES = (wx.TextEntry, wx.SpinCtrl, wx.SpinCtrlDouble, wx.SearchCtrl)
+
+    @staticmethod
+    def _typing(window):
+        """True when `window` (the focus) is a text entry: its keys -- and
+        its arrows -- are its own, not the transport's."""
+        return isinstance(window, MainWindow.TEXT_ENTRIES)
 
     # -------------------------------------------------- select and modify
     def _run_cell(self, code):
@@ -813,7 +978,10 @@ def view(
     `tiles=False` opens the plain view-only window, no sidebar.
     `gsd_frame` (optional) is the `gui.gsd.GSDFrame` behind the scene --
     pass it (as view_gsd does) and the expression cells have their
-    `frame` binding.  `edges=True` turns on the facet-boundary ink for
+    `frame` binding, and a multi-frame trajectory wakes the transport
+    bar under the canvas (gui.player: SPACE plays/pauses, LEFT/RIGHT
+    step, and the frame only ever changes at a draw's start).  `edges=True`
+    turns on the facet-boundary ink for
     this template at `edge_width` scene units.  `capsules`
     (build_capsules' array) rides along as the analytic overlay it is:
     exact spherocylinders, no physics, framed with the scene."""

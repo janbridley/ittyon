@@ -8,9 +8,11 @@ matrix, fov, light) into ittyon.Raster.draw / ittyon.shadows / ittyon.key_light_
 `view(...)` opens the full window: the render canvas with the tile
 sidebar on its right.  The pieces under it, for embedding and custom
 sidebars: `Viewer` (buffers in, camera controls out, drives any
-RenderCanvas), `MainWindow` (canvas + `Sidebar` in one wx frame),
-`Scene` (a scene bound to every ittyon call the window makes), and the
-swappable tiles themselves -- subclass `Tile` to add your own panel.
+RenderCanvas), `MainWindow` (canvas + `Sidebar` in one wx frame, with the
+trajectory player's transport bar under both), `Scene` (a scene bound to
+every ittyon call the window makes), `Player`/`FrameBar` (the transport
+state machine and its OS-native bar), and the swappable tiles themselves
+-- subclass `Tile` to add your own panel.
 """
 
 from .camera import AZ0, EL0, WHEEL_RATE, OrbitCamera, Turntable4D
@@ -29,6 +31,7 @@ from .gsd import (
     type_colors,
     view_gsd,
 )
+from .player import DEFAULT_FPS, FrameBar, Player
 from .scene import Scene, Scene4D
 from .sidebar import Sidebar, TileFrame, Units
 from .tiles import RenderTile, TextTile, Tile
@@ -37,17 +40,20 @@ from .window import MODE, SETTLE, MainWindow, Viewer, ensure_app, view
 
 __all__ = [
     "AZ0",
+    "DEFAULT_FPS",
     "EL0",
     "MODE",
     "SETTLE",
     "WHEEL_RATE",
     "DoubleVersor",
     "ExpressionSelectionTile",
+    "FrameBar",
     "GSDFrame",
     "GSDTile",
     "MainWindow",
     "ModifyPropertyTile",
     "OrbitCamera",
+    "Player",
     "RenderTile",
     "Scene",
     "Scene4D",
