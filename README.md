@@ -61,38 +61,38 @@ every sphere meets its 8 cubes exactly on the body diagonals (cube side s = a/2,
 radius (a − s)·√3/2, so d = a√3/2 = R_cube + r is a point contact) and nothing else
 touches. The buffers split by kind: `build_soup` emits the cubes' triangles and
 `compute` shades their facets at the centroids (12 slots per cube, none from the
-spheres), `build_sprites` + `PixelScene` shade the spheres per pixel (never meshed),
-and the pair kernels meet both ways — polygon fans and clipped caps occlude each cube
-facet, exact quadratics against the cubes' planes and cap pairs shade each sphere
-fragment. `--sphere-frac` loosens the contact, `--alpha-s` ghosts the spheres,
-`--edges` inks the cubes' facets, `--view` opens it live.
+spheres), `build_sprites` + `PixelScene` shade the spheres per pixel (never meshed), and
+the pair kernels meet both ways — polygon fans and clipped caps occlude each cube facet,
+exact quadratics against the cubes' planes and cap pairs shade each sphere fragment.
+`--sphere-frac` loosens the contact, `--alpha-s` ghosts the spheres, `--edges` inks the
+cubes' facets, `--view` opens it live.
 
 Every example also draws its simulation-box outline as black capsules (0.15% of the
 box's space diagonal, `gui.gsd.scene_from(box=False)` to omit): `gsd_read`/
 `pentagonal_prisms` take the cell from the frame's `configuration/box` (`gui.gsd` draws
-it by default too) and `fcc`/`cubes_and_spheres` draw their crystal block's own
-bounding box. `docs/examples/fcc_bonds.py` draws capsule BONDS between the
-nearest-neighbour sites of a shrunk-sphere FCC lattice -- and its `--view` window's
-Bonds checkbox exercises the live add/remove path (`Viewer.set_buffers(capsules=...)`
--> `Raster.set_capsules`: one buffer rewrite, a fresh buffer only when the count grew).
+it by default too) and `fcc`/`cubes_and_spheres` draw their crystal block's own bounding
+box. `docs/examples/fcc_bonds.py` draws capsule BONDS between the nearest-neighbour
+sites of a shrunk-sphere FCC lattice -- and its `--view` window's Bonds checkbox
+exercises the live add/remove path (`Viewer.set_buffers(capsules=...)` ->
+`Raster.set_capsules`: one buffer rewrite, a fresh buffer only when the count grew).
 
 ## Capsules (bonds, cell outlines)
 
-`ittyon.build_capsules(p0, p1, radius, colors)` is a flat array of opaque spherocylinders
-(bonds, the cell's edges) the raster draws analytically — the exact orthographic
-ray-spherocylinder hit and normal, never a mesh (fresnel's
+`ittyon.build_capsules(p0, p1, radius, colors)` is a flat array of opaque
+spherocylinders (bonds, the cell's edges) the raster draws analytically — the exact
+orthographic ray-spherocylinder hit and normal, never a mesh (fresnel's
 [`IntersectCylinder.h`](https://raw.githubusercontent.com/glotzerlab/fresnel/0f04c9fc312059665c4f3075be8589b2f952fe08/fresnel/common/IntersectCylinder.h))
-— at `a(p) = S(p) = 1`: no AO, no shadows, no dispatch, occlusion through the depth
-test only, both ways. `ittyon.box_capsules(box, radius)` fills it with a cell's 12
-edges from the GSD `configuration/box` 6-vector `[Lx, Ly, Lz, xy, xz, yz]` ([the GSD
-spec](https://gsd.readthedocs.io/en/v5.0.1/python-module-gsd.hoomd.html)): lattice
-vectors `a1 = (Lx,0,0)`, `a2 = (xy·Ly, Ly, 0)`, `a3 = (xz·Lz, yz·Lz, Lz)`, corners
-`center + (±a1 ±a2 ±a3)/2`, edges the corner pairs differing in one sign. The
+— at `a(p) = S(p) = 1`: no AO, no shadows, no dispatch, occlusion through the depth test
+only, both ways. `ittyon.box_capsules(box, radius)` fills it with a cell's 12 edges from
+the GSD `configuration/box` 6-vector `[Lx, Ly, Lz, xy, xz, yz]`
+([the GSD spec](https://gsd.readthedocs.io/en/v5.0.1/python-module-gsd.hoomd.html)):
+lattice vectors `a1 = (Lx,0,0)`, `a2 = (xy·Ly, Ly, 0)`, `a3 = (xz·Lz, yz·Lz, Lz)`,
+corners `center + (±a1 ±a2 ±a3)/2`, edges the corner pairs differing in one sign. The
 silhouette is antialiased by a distance ramp (no closed form exists for pixel-rect ∩
 stadium): exact interior/exterior shortcuts, the straight-edge box filter on the sides,
 tangent-plane at the cap arcs (< ⅛ MSAA sample past ≈1.3 px projected radius; 2D-MC
-validated, worst ≈0.04 sample). `Raster.set_capsules` swaps them at any count — the
-live add/remove bonds path (`Viewer.set_buffers(capsules=...)`), one buffer rewrite.
+validated, worst ≈0.04 sample). `Raster.set_capsules` swaps them at any count — the live
+add/remove bonds path (`Viewer.set_buffers(capsules=...)`), one buffer rewrite.
 
 ## The shading model
 
@@ -204,24 +204,23 @@ col = C * ( 0.3 + 0.8 * ( 0.2 * 0.9 * max(N.L, 0) * S(p) + 0.8 * a(p) ) )
     Pass 1 (cover) solves each fragment's exact orthographic hit (E27/E28) ONCE and
     writes its per-sample depth, the E30 coverage (the alpha-to-coverage mask source),
     the coverage revealage (trans scenes), its BODY ID into a multisampled u32 target
-    and a 1 into the color target's alpha channel -- no shaded color, no physics; the
-    id write rides the same depth test and mask the color
-    write would, so the target holds, per sample, the sphere that WON it, and the
-    alpha write ORs the sphere's coverage into the triangles' (both plain 0/1 per
-    sample), so the resolved alpha is the opaque layer's exact per-sample union --
-    never a composition of two independently averaged coverages, which errs by up to
-    64/255 wherever a sphere rim covers the MSAA samples a triangle edge misses. Pass 2 (shade)
-    redraws the sprites in REVERSE instance order, depth-tested less-equal without write
-    (the test value relaxed a few ulps: the two entry points compile the depth
-    expression independently, and a 1-ulp difference would make a winner fail against
-    the depth it stored itself), and a fragment runs the pair scan -- the physics shared
-    verbatim from `pairs.wgsl` at its own hit point -- ONLY when its body owns a sample
-    of the pixel; hidden fragments (7 of 8 where the quads overlap in a close packing)
-    exit after four texture loads. The resolved bytes are IDENTICAL to the former single
-    pass: the depth/coverage/revealage are written by the same expressions under the
-    same strict-less test in pass 1, and the reversal restores the first-drawn
-    tie-break. The sphere is never meshed, for any pass, and its silhouettes AA exactly
-    like the engine's triangles (k/4 per-sample coverage).
+    and a 1 into the color target's alpha channel -- no shaded color, no physics; the id
+    write rides the same depth test and mask the color write would, so the target holds,
+    per sample, the sphere that WON it, and the alpha write ORs the sphere's coverage
+    into the triangles' (both plain 0/1 per sample), so the resolved alpha is the opaque
+    layer's exact per-sample union -- never a composition of two independently averaged
+    coverages, which errs by up to 64/255 wherever a sphere rim covers the MSAA samples
+    a triangle edge misses. Pass 2 (shade) redraws the sprites in REVERSE instance
+    order, depth-tested less-equal without write (the test value relaxed a few ulps: the
+    two entry points compile the depth expression independently, and a 1-ulp difference
+    would make a winner fail against the depth it stored itself), and a fragment runs
+    the pair scan -- the physics shared verbatim from `pairs.wgsl` at its own hit point
+    -- ONLY when its body owns a sample of the pixel; hidden fragments (7 of 8 where the
+    quads overlap in a close packing) exit after four texture loads. The resolved bytes
+    are IDENTICAL to the former single pass: the depth/coverage/revealage are written by
+    the same expressions under the same strict-less test in pass 1, and the reversal
+    restores the first-drawn tie-break. The sphere is never meshed, for any pass, and
+    its silhouettes AA exactly like the engine's triangles (k/4 per-sample coverage).
   - Measured cost of the triangle switch (prisms, K = 7 -> T = 16, this machine, medians
     of 5): the synthetic 13 824-body prism lattice runs `compute` 66 -> 109 ms (~1.7x: T
     front tests and edge sums per occluder where K polygons sufficed) with `shadows` 8.3
@@ -326,9 +325,10 @@ from gui import view
 view(pos, quat, typeid, fac, colors, title="ittyon")  # blocks until closed
 ```
 
-opens a rendercanvas window (the **wx** backend): left-drag orbits the scene and the
-wheel zooms — sphere scenes included (`docs/examples/fcc.py --view`; the `PixelScene`'s
+opens a rendercanvas window (the **wx** backend): left-drag orbits the scene, the wheel
+zooms — sphere scenes included (`docs/examples/fcc.py --view`; the `PixelScene`'s
 light-dependent tables follow the camera-locked key light exactly like the shadows do) —
+and on a 4D scene SHIFT-drag turns the system through the fourth dimension (below) —
 with OVITO's own navigation math — the constrained `OrbitMode::modifyView` turntable
 (5/height rad per pixel, poles clamped) and `ZoomMode::zoom`'s ortho rule
 `fov *= exp(−1e-3 · angleDelta.y)` [8] (wheel rate calibrated per platform to wx's
@@ -378,8 +378,11 @@ view(pos, quat, typeid, fac, colors)  # canvas + standard sidebar
 
 scene = Scene(pos, quat, typeid, fac, colors, alphas)  # the window's scene binding
 win = MainWindow(scene, tiles=[TextTile("drag orbits; the wheel zooms")])
-win.sidebar.add(RenderTile(lambda w, h: scene.render(win.viewer.cam.view(),
-                                                     win.viewer.cam.vfov, w, h)))
+win.sidebar.add(
+    RenderTile(
+        lambda w, h: scene.render(win.viewer.cam.view(), win.viewer.cam.vfov, w, h)
+    )
+)
 win.run()
 
 
@@ -394,16 +397,17 @@ win.sidebar.replace(win.sidebar.tiles[0], HelloTile())  # swap in place
 
 The standard set (mounted by default, wired to the window's `scene` and `viewer`):
 
-- **`GSDTile`** (from `gui.gsd`) — the **file-picker tile**, two text rows high: a read-only
-  field with the loaded file's name (full path and frame in its tooltip) beside an *Open…*
-  button that opens the **native OS file dialog**, and one status line with the body counts
-  or the read error. The chosen frame swaps into the **live window** (`MainWindow.load` → a
-  new `Raster` at any vertex count, the camera keeping its vantage and re-framing on the new
-  extent — nothing closes; the per-body edits and the selection reset, the cell text stays);
-  a read error stays on the status line. The reader opens every trajectory **read-only**
-  (`mode="r"`, pinned by a test) and keeps the frame's own `gsd.hoomd.Frame` object
-  (`GSDFrame.gsd_frame`, every `particles.*` property and the `log` dict materialized at
-  read time) — the expression cell's `frame` binding, never a re-read.
+- **`GSDTile`** (from `gui.gsd`) — the **file-picker tile**, two text rows high: a
+  read-only field with the loaded file's name (full path and frame in its tooltip)
+  beside an *Open…* button that opens the **native OS file dialog**, and one status line
+  with the body counts or the read error. The chosen frame swaps into the **live
+  window** (`MainWindow.load` → a new `Raster` at any vertex count, the camera keeping
+  its vantage and re-framing on the new extent — nothing closes; the per-body edits and
+  the selection reset, the cell text stays); a read error stays on the status line. The
+  reader opens every trajectory **read-only** (`mode="r"`, pinned by a test) and keeps
+  the frame's own `gsd.hoomd.Frame` object (`GSDFrame.gsd_frame`, every `particles.*`
+  property and the `log` dict materialized at read time) — the expression cell's `frame`
+  binding, never a re-read.
 - **`RenderTile`** — two text boxes for the resolution and a *Render PNG…* button that
   renders through `scene.render` at the **current camera** (`render_rgba`'s exact path,
   fresh shadows for the view's key light) and saves it where an OS save dialog says
@@ -417,11 +421,11 @@ The standard set (mounted by default, wired to the window's `scene` and `viewer`
   whatever the file holds), `np` and `N` bound. The cell runs **live**: once at mount,
   again 0.35 s after every burst of typing (Ctrl+Enter runs it at once; plain Enter
   makes a newline — no run button, the settle *is* the run), the status line saying
-  `n / N selected` or the error — and while a half-typed cell errors, the **last good selection stays in
-  force**. A *highlight* checkbox (on by default) tints the selection 65 % toward
-  `#F9F871` — display only, one color-column upload, no physics. The cell is **real
-  Python in process**: statements may precede the selecting expression, and the trust
-  model is the same as running any script on your own data.
+  `n / N selected` or the error — and while a half-typed cell errors, the **last good
+  selection stays in force**. A *highlight* checkbox (on by default) tints the selection
+  65 % toward `#F9F871` — display only, one color-column upload, no physics. The cell is
+  **real Python in process**: statements may precede the selecting expression, and the
+  trust model is the same as running any script on your own data.
 - **`ModifyPropertyTile`** (from `gui.edit`) — one **fixed value** for one property,
   made **live** on the current selection by an explicit Apply: *scale* (a factor of the
   body size) or *opacity* (0…1). From then on the edit **follows the selection** — the
@@ -441,33 +445,34 @@ The standard set (mounted by default, wired to the window's `scene` and `viewer`
 The pair rides in **every window with a sidebar** — custom `tiles=[...]` lists and
 subclass overrides of `default_tiles` included (`MainWindow._install` appends it when
 the list omits it, never duplicating; `sidebar.remove` opts a window out), and a file
-load re-runs the whole standing pipeline on the new frame: the cell re-selects, the
-live edits re-derive onto that selection, one scene build carries both.
+load re-runs the whole standing pipeline on the new frame: the cell re-selects, the live
+edits re-derive onto that selection, one scene build carries both.
 
 ### GSD trajectories (`gui.gsd`, `uv sync --group view`)
 
 `read_frame` maps one `gsd.hoomd` frame onto the arrays `gui.view` takes — `pos`, `quat`
 (w, x, y, z), `tindex` — plus **one template per type** from the frame's
-`particles.type_shapes` (the [GSD shape spec](https://gsd.readthedocs.io/en/stable/shapes.html)):
-`ConvexPolyhedron` at rounding radius 0 → `ittyon.extract_facets`, `Sphere` →
-`ittyon.sphere(diameter/2)`, and the spec's undefined shape `{}` → a unit-diameter sphere
-(the fallback the spec leaves to the viewer — a file with **no `type_shapes` chunk at all**
-takes exactly this path for *every* type: gsd materializes a single `{}` as its default,
-whatever the type count). Identical shape dicts share one template
-object (`268.gsd`'s two types are one prism), so the GPU uploads the geometry once; a
-shape ittyon cannot draw (rounded, 2D, ellipsoid, mesh, union) raises naming the type —
-a wrong template would silently render a wrong scene. The whole reader is headless and
-renderer-agnostic; `gsd` itself is imported lazily with a message that names the fix.
+`particles.type_shapes` (the
+[GSD shape spec](https://gsd.readthedocs.io/en/stable/shapes.html)): `ConvexPolyhedron`
+at rounding radius 0 → `ittyon.extract_facets`, `Sphere` → `ittyon.sphere(diameter/2)`,
+and the spec's undefined shape `{}` → a unit-diameter sphere (the fallback the spec
+leaves to the viewer — a file with **no `type_shapes` chunk at all** takes exactly this
+path for *every* type: gsd materializes a single `{}` as its default, whatever the type
+count). Identical shape dicts share one template object (`268.gsd`'s two types are one
+prism), so the GPU uploads the geometry once; a shape ittyon cannot draw (rounded, 2D,
+ellipsoid, mesh, union) raises naming the type — a wrong template would silently render
+a wrong scene. The whole reader is headless and renderer-agnostic; `gsd` itself is
+imported lazily with a message that names the fix.
 
 ```python
 from gui import pick_gsd, read_frame, scene_from, view_gsd, GSDFrame
 
-g = read_frame("268.gsd")                 # the last frame: pos/quat/tindex/templates
-g.summary()                               # "268.gsd: frame 1/1, 13824 bodies (A 7116, B 6708)"
-view_gsd()                                # OS file dialog -> read -> interactive window
+g = read_frame("268.gsd")  # the last frame: pos/quat/tindex/templates
+g.summary()  # "268.gsd: frame 1/1, 13824 bodies (A 7116, B 6708)"
+view_gsd()  # OS file dialog -> read -> interactive window
 view_gsd("traj.gsd", frame=3, alphas=[1.0, 0.05])
-path = pick_gsd()                         # the dialog alone: a Path, or None on cancel
-scene_from(g, alphas=[1.0, 0.05])         # a gui.Scene, for MainWindow embedding
+path = pick_gsd()  # the dialog alone: a Path, or None on cancel
+scene_from(g, alphas=[1.0, 0.05])  # a gui.Scene, for MainWindow embedding
 ```
 
 Colors default to a golden-angle palette (`type_colors`: type *i*'s color depends only
@@ -476,8 +481,88 @@ live swap behind the tile and works for any `Scene`, not only GSD ones. The fram
 draws as a capsule outline by default (`scene_from(box=False)` omits it).
 `docs/examples/gsd_read.py` is the reader's tour: `--pick` chooses the file with the OS
 dialog, `--view` opens the interactive window, and the default renders a PNG offscreen
-through `scene_from` + `Scene.render` (`--alpha 1=0.05` ghosts a type, `--frame 3`
-picks a frame, `--edges` inks facets).
+through `scene_from` + `Scene.render` (`--alpha 1=0.05` ghosts a type, `--frame 3` picks
+a frame, `--edges` inks facets).
+
+### Four-dimensional trajectories (4D mode: `charge` = w)
+
+A frame whose `particles.charge` chunk **carries data** is 4D: charge IS the w
+coordinate (the property is unused in 3D frames — and gsd writes the schema's zero
+default into every file it writes, so a present-but-all-zero chunk is not data: this
+repo's own 3D reference files store exactly that, and a charged frame of *polyhedra* is
+an ordinary charged 3D trajectory, read 3D; `read_frame(four_d=True/False)` forces the
+dimension for the two files the inference cannot know — a zero-w 4D frame, a charged 3D
+sphere trajectory). `angmom` is the body's second 4D orientation quaternion — the pair
+(`orientation`, `angmom`) is each body's own double versor — carried and unused (spheres
+are orientation-free; it is the hook for oriented 4D bodies). The cell is hypercubic
+with **L_w = L_x** and draws as the projected 32-edge tesseract outline, which opens
+from a plain cube into the classic nested cubes as you turn. 4D mode draws **spheres
+only**, by the format's contract: a rotated 4D polyhedron projects to a per-body hull,
+not one congruent template (the reader names the type and refuses).
+
+**The math**
+([Wikipedia](https://en.wikipedia.org/wiki/Rotations_in_4-dimensional_Euclidean_space),
+ported to `gui/versor.py` from hoomd-vector's `DoubleVersor`): every rotation in SO(4)
+is **two ordinary quaternions** — `p ↦ q_l ⊗ p ⊗ q_r` on 4-vectors read as quaternions
+(w, x, y, z) — with `combine` (the right factor composes in reverse), `inverted`,
+`normalized`, `rotate` and the 4×4 matrix, plus `simple(axis, angle)`, the rotation in
+the (w, axis) plane (`q_l = q_r = exp(axis·θ/2)`) — the turntable's increment. A 4D
+sphere projects to the **equal-radius** 3D sphere (the 4-ball's orthographic silhouette
+is the 3-ball), so the projection is an ordinary analytic-sphere scene and the
+AO/shadows are the projected 3D view's exact ones — nothing is rendered in 4D, and
+nothing needed to change in the renderer.
+
+**The secondary turntable** (`gui.Turntable4D`, SHIFT-drag): its state is the rotation
+*pair itself*, composed incrementally from **screen-anchored** increments — drag right
+rotates the (w, screen-right) plane, drag down the (w, screen-down) plane, so +w content
+flows in the drag's direction. Incremental on purpose: a stateless (w,x)/(w,z) angle
+pair composes to a family whose dropped w direction is pinned to the xzw hyperplane
+(both planes fix y — whole families of views unreachable), while composed pair
+increments leave it for every camera except the one looking exactly along y (where the
+two screen axes ARE the pinned family; any orbit step moves them). The turn happens
+about the 4D bounding center, so the projected center never moves, and the window frames
+once on the **4D bounding ball** (`Scene4D.frame_corners`): every rotation's projection
+lies inside it, so no turn ever needs a re-frame.
+
+**Responsiveness at 10k–500k bodies**: a drag event reprojects positions, sprites and
+the outline only — 0.4 / 3.9 / 17 ms at 10 000 / 100 000 / 500 000 bodies (the
+projection goes through the 4×4 matrix; `Raster.set_sprites` reuses its opaque-first
+order when the opacity pattern has not changed, and the sphere winner-id target packs
+the body id into its two u16 channels, so a 10^5-body projection's ids shade their own
+physics) — while the per-pixel AO candidate lists stay from the previous projection: at
+a 4D packing's projected *density* they cost **2.5 s at 10 000 bodies and ~70 s at 100
+000** (~600 candidates per body), far too heavy for any per-frame policy. The drag
+frames are a deliberate **stale preview** (positions move, shading lags); when the drag
+settles (0.15 s) one exact refresh (`rotate(θ, exact=True)` + a rebuilt `PixelScene`)
+replaces the physics — `Raster.set_pixel` drops its cached sphere-pass bind groups, so
+the new scene's buffers are the ones shaded. A plain orbit or zoom of a 4D scene marks
+nothing 4D stale and pays none of it, and `Scene4D.render` is always exact, so the
+render tile's PNGs never composite a stale preview. The 4D vantage survives file loads
+and edit rebuilds like the camera's az/el does (`scene_from(rotation=...)`), and the
+window's turntable resyncs to whatever the new scene was built at.
+
+```python
+from gui import DoubleVersor, Scene4D, Turntable4D, read_frame, scene_from, view_gsd
+
+g = read_frame("four-dimensional-hypercubes.gsd")  # charge -> w, is4d
+scene = scene_from(g)  # Scene4D at the identity view
+scene.rotate(
+    DoubleVersor.simple((1, 0, 0), math.pi / 4), exact=True
+)  # 45 deg in (x, w)
+scene.render(view, vfov, w, h)  # exact projected AO + shadows
+view_gsd(
+    "four-dimensional-hypercubes.gsd",  # SHIFT-drag turns w live
+    rotation=DoubleVersor.simple((1, 0, 0), math.pi / 4),
+)
+```
+
+`docs/examples/four_dimensional.py` is the format's tour: `--xw/--yw/--zw` pick a
+starting hyperplane (`--xw 45` opens the tesseract into the nested cubes),
+`--alpha
+0=0.05` ghosts the (dense) projection, `--no-box` drops the outline,
+`--three-d` forces the 3D read, and `--view` opens the live window with the SHIFT
+turntable. The window's status line says "4D" when the loaded frame was read 4D, and the
+`GSDTile(four_d=...)` override is read_frame's own.
 
 ## Validation (`.venv/bin/python -m pytest`)
 
@@ -490,6 +575,19 @@ picks a frame, `--edges` inks facets).
   opaque shadow decision (with alpha, S carries only the f32 ulp of the alpha upload)
   across templates, per-type alphas and light directions including light ∥ z
   (`bench/ao_neighbors.py` re-checks and re-times it).
+- **4D mode** (`tests/test_4d.py`): the double versor against rowan's own product and
+  the 4×4 matrix (combine's reversed right factor pinned), the turntable's
+  screen-anchored signs/rate/composition and its reach off the pinned two-angle family
+  (with the degenerate along-y camera and the orbit that escapes it), `Scene4D`'s
+  projection through the matrix against the pair product, the framing ball bound against
+  a sprite-derived reference at any rotation, the tesseract outline against a hand-built
+  sign-product/Hamming-edge reference, the charge-detection contract (charged 3D
+  trajectories stay 3D, `four_d` overrides, zero-charge forcing), the drag/settle cache
+  split with render parity against the hand-projected 3D scene, the all-sphere dispatch
+  skipping the engine's throwaway scene build, and the window wiring: SHIFT-drag turns w
+  with the camera frozen, the settled frame matches `render_rgba` at the turned
+  projection, plain navigation pays no 4D rebuild, the turntable resyncs to pre-turned
+  scenes, and the drag never reorders sprites it did not have to.
 - **Against an independent NumPy reference**: the float64 port of the same math in
   `tests/conftest.py` (including the MIXED reference: polygon occluders for the
   polyhedra, the exact closed forms for the spheres, per-template slot layout); the GPU
@@ -507,14 +605,14 @@ picks a frame, `--edges` inks facets).
   touching (every pair closer than a is a cube-sphere contact at a·sqrt(3)/2 = R_cube +
   r), its buffers split by kind (soup vertices and AO slots from the cubes alone,
   sprites from the spheres alone) and its render deterministic.
-- **Analytic capsules** (`tests/test_capsules.py`): the flat array and the cell
-  outlines (orthorhombic and triclinic, against the GSD lattice-vector corner formula);
-  the coverage ramp vs 2D Monte Carlo (shortcuts exact, ramp within an eighth of a
-  sample); the exact hit against the spherocylinder SDF (on the surface, no earlier
-  entry, L = 0 exactly the sphere's t, the end-on axis); and on the GPU the degenerate
-  capsule vs an equal sphere sprite (byte-equal interiors), depth compositing, the
-  outline reading through a ghost prism, determinism, and `scene_from(box=True)`
-  drawing the frame's cell.
+- **Analytic capsules** (`tests/test_capsules.py`): the flat array and the cell outlines
+  (orthorhombic and triclinic, against the GSD lattice-vector corner formula); the
+  coverage ramp vs 2D Monte Carlo (shortcuts exact, ramp within an eighth of a sample);
+  the exact hit against the spherocylinder SDF (on the surface, no earlier entry, L = 0
+  exactly the sphere's t, the end-on axis); and on the GPU the degenerate capsule vs an
+  equal sphere sprite (byte-equal interiors), depth compositing, the outline reading
+  through a ghost prism, determinism, and `scene_from(box=True)` drawing the frame's
+  cell.
 - **Against exact-union MC**: on dense clusters the union stays below the clamped sum
   (Kontkanen–Laine 2005 bound) and the product rule stays within [max term, clamped
   sum]; on sparse scenes the engine matches the union directly.
@@ -546,11 +644,15 @@ facet-plane distance with exact pixel-area coverage, color only.
 ## Scope (deliberately minimal)
 
 Included: the exact AO + shadow kernel for MIXED scenes of convex polyhedra and analytic
-spheres (one template per TYPE, selected by `tindex`; several types may alias one
-template), the Tachyon raster semantics under one orthographic camera, per-type colors
-and opacities, the multiplicative occluder rule, opaque or translucent bodies,
-transparent or white background, optional facet-edge ink on the polyhedra, and analytic
-capsules (bonds, cell outlines) as decoration with no physics.
+spheres in 3D (one template per TYPE, several types may alias one), and 4D mode — charge
+= w trajectories of spheres read, turned through SO(4) as a double versor, projected
+(equal-radius spheres: the projected 3D view's exact AO/shadows, no 4D physics) with the
+SHIFT turntable, the tesseract outline and the rotation-invariant framing ball, spheres
+(one template per TYPE, selected by `tindex`; several types may alias one template), the
+Tachyon raster semantics under one orthographic camera, per-type colors and opacities,
+the multiplicative occluder rule, opaque or translucent bodies, transparent or white
+background, optional facet-edge ink on the polyhedra, and analytic capsules (bonds, cell
+outlines) as decoration with no physics.
 
 The pair kernels are specialized by occluder kind (triangle-triangle, sphere-triangle,
 triangle-sphere, sphere-sphere) and the memory layout is triangle-major plus one
