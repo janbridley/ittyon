@@ -61,7 +61,7 @@ class OrbitCamera:
         self.el = min(max(self.el + speed * dy, -POLE), POLE)
 
     def wheel(self, dy):
-        """ZoomMode::zoom for ortho viewports: fov *= exp(-1e-3*delta)."""
+        """ZoomMode::zoom for ortho viewports: ``fov *= exp(-1e-3*delta)``."""
         self.vfov *= math.exp(WHEEL_RATE * dy)
 
     @property

@@ -100,7 +100,7 @@ class DoubleVersor:
 
     def normalized(self) -> "DoubleVersor":
         """The pair renormalized onto the manifold (unit components -- the
-        constructor's own projection; repeated `combine`s drift off it
+        constructor's own projection; repeated combines drift off it
         only in the last ulps)."""
         return DoubleVersor(self.q_l, self.q_r)
 
