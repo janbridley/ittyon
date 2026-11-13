@@ -8,7 +8,7 @@ import pytest
 from helpers import load_example
 
 EXAMPLES = ("fcc", "cubes_and_spheres", "pentagonal_prisms", "gsd_read",
-            "fcc_bonds")
+            "fcc_bonds", "four_dimensional")
 
 
 class _Args:
@@ -36,6 +36,6 @@ def test_show_omits_the_ink_kwargs_when_off(monkeypatch):
 def test_every_example_imports(name):
     """The shared bootstrap (_common's path wiring, the fcc re-exports
     fcc_bonds consumes) stays intact."""
-    if name == "gsd_read":  # its module level imports the gui (wx)
+    if name in ("gsd_read", "four_dimensional"):  # they import the gui (wx)
         pytest.importorskip("wx")
     load_example(name)  # must not raise

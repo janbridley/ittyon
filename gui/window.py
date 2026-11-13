@@ -31,7 +31,7 @@ from ittyon import (
     scene_bounds,
 )
 
-from .camera import AZ0, EL0, OrbitCamera
+from .camera import AZ0, EL0, OrbitCamera, Turntable4D
 from .edit import ExpressionSelectionTile, ModifyPropertyTile, SceneEdits
 from .expr import evaluate
 from .scene import Scene
@@ -79,6 +79,13 @@ def ensure_app():
 #             every frame is byte-identical to render_rgba, nothing pops.
 #   "freeze": rasterize the settled shadows while moving, pop the refresh
 #             in once navigation settles (196 fps at 13 824 bodies).
+# A 4D turn's EXACT refresh always waits for the settle, under either
+# policy: its per-pixel tables cost seconds at a dense projection (a 4D
+# packing collapses into a dense 3D one), so no per-frame policy can
+# carry it -- the drag path moves the display cheaply and the settle
+# refresh replaces the physics once.  The pending turn is its own flag
+# (_turned4d), not part of the shadow staleness: a plain orbit or zoom of
+# a 4D scene changes nothing 4D and pays no rebuild.
 MODE = "live"
 
 
@@ -87,7 +94,17 @@ class Viewer:
     bounding-box center, the wheel zooms, and every frame rasterizes
     through the same Raster path as render_rgba.  Capsules (bonds, the
     cell outline) ride along as analytic overlays -- exact spherocylinders,
-    no physics, no dispatch."""
+    no physics, no dispatch.
+
+    A 4D scene adds a SECOND navigation surface: with `hyper` bound (the
+    scene's `rotate`, `(rotation, exact) -> (soup, occ, S, sprites,
+    capsules)`) SHIFT-drag turns the fourth dimension through this
+    Viewer's own `Turntable4D` (`.turn4d`) instead of orbiting -- the
+    3D camera never moves while the projection does.  `corners` (an
+    (8, 3) array) overrides the framing extents, so a 4D scene frames
+    once on its projection-invariant bounding cube and no turn ever
+    needs a re-frame.  Both stay duck-typed on purpose: no scene class
+    is imported here, the Viewer takes callables and arrays."""
 
     @staticmethod
     def _check_scene(soup, sprites):
@@ -130,6 +147,9 @@ class Viewer:
         sky=AO_SKY,
         edges=None,
         edge_width=0.05,
+        hyper=None,
+        rotation=None,
+        corners=None,
         device=None,
     ):
         self.device = device = device or get_device()
@@ -139,9 +159,16 @@ class Viewer:
         # image plane in front of the whole scene -- the soup vertices, the
         # sprite centers (grown by their radii) and the capsules' endpoints
         # (grown by their radius) carry the extent
-        corners, center, diag, _, _ = scene_bounds(
+        bounds, center, diag, _, _ = scene_bounds(
             soup["p"] if len(soup) else None, sprites, capsules
         )
+        # the 4D framing override (an (8, 3) array): the projection-
+        # invariant bounding cube, kept for set_scene's re-frames so the
+        # turntable never needs one.  center/dist still come from the
+        # scene's own CURRENT bounds (the cube's center is the projected
+        # 4D center; the bounds' drifts within it as the scene turns --
+        # harmless, the cube covers every projection)
+        self._corners = None if corners is None else np.asarray(corners, np.float64)
         self.cam = OrbitCamera(
             vfov=1.0,
             dist=2.0 * diag,
@@ -151,6 +178,15 @@ class Viewer:
         )
         self._shadows = shadows
         self._pixels = pixels  # -> PixelScene at the light (sphere scenes)
+        self._hyper = hyper  # a 4D scene's rotate: (rotation, exact) -> bufs
+        # the secondary turntable lives HERE, not in the scene: it survives
+        # every scene swap (MainWindow builds the new scene at its rotation,
+        # like az/el survive a file load), and None leaves this Viewer a
+        # plain 3D one -- Shift is not a modifier there
+        self.turn4d = Turntable4D() if hyper is not None else None
+        if self.turn4d is not None:
+            self._sync_turn4d(rotation)
+        self._turned4d = False  # a turn awaits its exact (settle) refresh
         self._edges = (edges is not None, edge_width)
         self._edge_tmpl = edges  # the ink's template (set_scene rebuilds)
         self._light_scale, self._sky = light_scale, sky
@@ -171,13 +207,25 @@ class Viewer:
         # frame with the canvas' ACTUAL size (the backend may clamp the
         # requested one to the screen)
         cw, ch = canvas.get_logical_size()
-        self.cam.vfov = self._frame(corners, cw / ch if ch else 1.0)
+        frame = self._corners if self._corners is not None else bounds
+        self.cam.vfov = self._frame(frame, cw / ch if ch else 1.0)
         canvas.add_event_handler(
             self._handle, "pointer_down", "pointer_move", "pointer_up", "wheel"
         )
         self._dragging, self._last = False, (0.0, 0.0)
         self._stale, self._nav_time = False, 0.0
         canvas.request_draw(self._draw)
+
+    def _sync_turn4d(self, rotation) -> None:
+        """Point the turntable at the rotation the bound scene was BUILT
+        at (None resets it to the identity view): a pre-turned scene -- a
+        load carrying the old vantage, a view_gsd(rotation=...) -- hands
+        its rotation over, so the first SHIFT-drag composes onto what is
+        on screen instead of jumping in from a stale turn."""
+        if rotation is None:
+            self.turn4d.reset()
+        else:
+            self.turn4d.rotation = rotation
 
     def _frame(self, corners, aspect):
         """zoomToBox's ortho rule from the scene box's view-space extents
@@ -191,7 +239,31 @@ class Viewer:
     def _draw(self):
         moving = time.perf_counter() - self._nav_time <= SETTLE
         light = key_light_dir(self.cam.view())
-        refresh = (MODE == "live" and moving) or (self._stale and not moving)
+        # the settle refresh (stopped + something pending): a pending 4D
+        # turn rides the same gate as freeze-mode's shadows.  The turn is
+        # its OWN pend, not the shadow staleness -- a plain orbit or zoom
+        # of a 4D scene changes nothing 4D and must not pay the rebuild
+        settle = not moving and (self._stale or self._turned4d)
+        refresh = (MODE == "live" and moving) or settle
+        if settle and self._turned4d:
+            # ORDER: the exact 4D buffers FIRST, so the pixel refresh below
+            # builds and binds the fresh PixelScene at this light (a draw
+            # between the two would composite stale per-pixel tables).
+            # `hyper` is bound whenever a turn pends -- only the SHIFT
+            # branch pends one, and unbinding clears it -- so the pend
+            # always resolves here, never polls forever
+            soup, occ, S, sprites, capsules = self._hyper(
+                self.turn4d.rotation, exact=True
+            )
+            for setter, buffer in zip(
+                (self.raster.set_soup, self.raster.set_occ,
+                 self.raster.set_shadows, self.raster.set_sprites,
+                 self.raster.set_capsules),
+                (soup, occ, S, sprites, capsules),
+            ):
+                if buffer is not None:  # None keeps the current buffer
+                    setter(buffer)  # (and schedules no redundant frame)
+            self._turned4d = False
         if refresh and self._shadows is not None:
             self.raster.set_shadows(self._shadows(light))
         if refresh and self._pixels is not None:
@@ -200,7 +272,10 @@ class Viewer:
             self.raster.set_pixel(self._pixels(light))
         if refresh:
             self._stale = False
-        elif self._stale:  # "freeze", still moving: poll again next frame
+        if self._stale or self._turned4d:
+            # a refresh still pends -- freeze mode before the settle, or a
+            # 4D turn under "live" (its exact refresh only runs at settle):
+            # poll again next frame
             self.canvas.request_draw()
         w, h = self.canvas.get_physical_size()
         tex = self._ctx.get_current_texture()
@@ -225,13 +300,16 @@ class Viewer:
 
     def set_buffers(self, soup=None, occ=None, S=None, sprites=None, capsules=None):
         """Swap scene buffers in place: no new Raster, no pipeline or
-        attachment churn -- the sidebar tiles' live-update path.  `soup`
-        must hold the same vertex count (per-type opacity edits do),
-        `occ`/`S` the matching shading arrays, `sprites` the sphere
-        sprites, `capsules` the capsule array at ANY count (adding or
-        removing bonds live; an empty array removes them -- set_capsules
-        rewrites one buffer); any argument may be None to keep the current
-        one.  The next frame draws the new buffers."""
+        attachment churn -- the sidebar tiles' live-update path, and the
+        4D drag path's own event-driven feedback (the `hyper` callable
+        returns this tuple, positionally).  `soup` must hold the same
+        vertex count (per-type opacity edits do), `occ`/`S` the matching
+        shading arrays, `sprites` the sphere sprites, `capsules` the
+        capsule array at ANY count (adding or removing bonds live; an
+        empty array removes them -- set_capsules rewrites one buffer);
+        any argument may be None to keep the current one (a 4D turn
+        passes None for the three it does not carry).  The next frame
+        draws the new buffers."""
         if soup is not None:
             self.raster.set_soup(soup)
         if occ is not None:
@@ -257,6 +335,9 @@ class Viewer:
         edges=None,
         edge_width=None,
         reframe=True,
+        hyper=None,
+        rotation=None,
+        corners=None,
     ):
         """Swap the WHOLE scene: a new Raster at the new buffers -- any
         vertex count, unlike `set_buffers`, which may only rewrite the
@@ -267,17 +348,36 @@ class Viewer:
         rebuilds of the SAME data, where a jump would annoy more than a
         clipped edge.  `shadows`/`pixels` re-bind to the new scene,
         `capsules` swaps the analytic overlay (no physics), and one
-        defensive shadow refresh still runs at the next frame.  `edges`
-        re-binds the ink exactly like the constructor (a Facets turns it
-        on for that template, None turns it off); `edge_width` overrides
-        the width.  The next frame draws the new scene."""
+        defensive shadow refresh still runs at the next frame.
+        `hyper` re-binds the 4D turntable path exactly like `shadows`
+        (None UNBINDS it, degrading the window to plain 3D; a callable
+        binds it -- the Viewer keeps its `turn4d`, so the turn state
+        survives the swap), `rotation` is the rotation the incoming scene
+        was BUILT at (the turntable syncs to it; None resets -- a
+        pre-turned scene must hand its rotation over or the first
+        SHIFT-drag would jump), and `corners` clears (None) or re-sets
+        the framing hint the re-frame frames on.  One defensive exact
+        refresh of a newly bound 4D scene rides the next settle: it costs
+        nothing the first draw would not (the scene's per-pixel tables
+        are unbuilt), and it guarantees no stale composite survives a
+        swap.  `edges` re-binds the ink exactly like
+        the constructor (a Facets turns it on for that template, None
+        turns it off); `edge_width` overrides the width.  The next frame
+        draws the new scene."""
         self._check_scene(soup, sprites)
         self._shadows = shadows
         self._pixels = pixels
+        self._hyper = hyper
+        if hyper is not None and self.turn4d is None:
+            self.turn4d = Turntable4D()  # the turn state survives the swap
+        if self.turn4d is not None:
+            self._sync_turn4d(rotation)
+        self._turned4d = hyper is not None  # the defensive settle refresh
+        self._corners = None if corners is None else np.asarray(corners, np.float64)
         self._edge_tmpl = edges
         width = self._edges[1] if edge_width is None else edge_width
         self._edges = (edges is not None, width)
-        corners, center, diag, _, _ = scene_bounds(
+        bounds, center, diag, _, _ = scene_bounds(
             soup["p"] if len(soup) else None, sprites, capsules
         )
         if reframe:
@@ -287,8 +387,11 @@ class Viewer:
                                    pixels=pixels)
         if reframe:
             cw, ch = self.canvas.get_logical_size()
-            self.cam.vfov = self._frame(corners, cw / ch if ch else 1.0)
-        self._stale = shadows is not None  # one defensive refresh next frame
+            frame = self._corners if self._corners is not None else bounds
+            self.cam.vfov = self._frame(frame, cw / ch if ch else 1.0)
+        # one defensive refresh next frame (the shadows; a 4D binding's
+        # exact reprojection pends on _turned4d above)
+        self._stale = shadows is not None
         self._dragging = False  # a drag across a swap would fight the camera
         self.canvas.request_draw()
 
@@ -300,8 +403,21 @@ class Viewer:
             # OrbitMode divides by the DEVICE-pixel height; the drag deltas
             # are logical, so scale by the canvas' pixel ratio
             height = self.canvas.get_logical_size()[1] * self.canvas.get_pixel_ratio()
-            self.cam.drag(ev["x"] - self._last[0], ev["y"] - self._last[1], height)
+            dx, dy = ev["x"] - self._last[0], ev["y"] - self._last[1]
             self._last = (ev["x"], ev["y"])
+            # every event re-decides, so Shift can be pressed and released
+            # mid-drag; on a 3D scene (no hyper bound) Shift is not a
+            # modifier and the plain orbit runs
+            if self._hyper is not None and "Shift" in (ev.get("modifiers") or ()):
+                # SHIFT-drag turns the FOURTH dimension: one screen-anchored
+                # w-plane increment onto the turntable, then the cheap drag
+                # buffers right away (event-driven feedback -- the exact
+                # refresh waits for the settle, see _draw)
+                self.turn4d.drag(dx, dy, height, self.cam.view())
+                self._turned4d = True  # the exact refresh waits for settle
+                self.set_buffers(*self._hyper(self.turn4d.rotation, exact=False))
+            else:
+                self.cam.drag(dx, dy, height)
             self._navigated()
         elif kind == "pointer_up":
             self._dragging = False
@@ -311,7 +427,9 @@ class Viewer:
 
     def _navigated(self):
         # static shadows (shadows=None) never need a refresh, but the view
-        # itself always does
+        # itself always does.  A 4D TURN does not mark anything stale: it
+        # pends on _turned4d (set by the drag itself), so an orbit or zoom
+        # of a 4D scene refreshes only what actually changed
         self._nav_time = time.perf_counter()
         self._stale = self._shadows is not None
         self.canvas.request_draw()
@@ -382,6 +500,18 @@ class MainWindow(wx.Frame):
         viewer_kwargs.setdefault(
             "capsules", scene.capsules if len(scene.capsules) else None
         )
+        # a 4D scene binds the secondary turntable (its `rotate`) and frames
+        # on its projection-invariant cube -- duck-typed on purpose: this
+        # module imports no scene class, the Viewer takes callables and
+        # arrays.  A 3D scene binds neither: the window is plain 3D.
+        if getattr(scene, "rotate", None) is not None:
+            viewer_kwargs.setdefault("hyper", scene.rotate)
+            # the turntable starts at the scene's OWN rotation: a
+            # pre-turned scene (view_gsd(rotation=...)) must not jump on
+            # its first SHIFT-drag
+            viewer_kwargs.setdefault("rotation", scene.rotation)
+            if "corners" not in viewer_kwargs:  # lazy: the call is not free
+                viewer_kwargs["corners"] = scene.frame_corners()
         self.viewer = Viewer(
             soup,
             occ,
@@ -463,14 +593,20 @@ class MainWindow(wx.Frame):
         """Swap `scene` into the LIVE window: the Viewer gets a new Raster
         (any vertex count), the camera keeps its vantage and (unless
         `reframe=False`) re-frames on the new extent -- no window is
-        closed, the canvas keeps its event surface.  `title` (optional)
-        renames the frame, e.g. to the loaded file's name.  The sidebar's
-        tiles read this window's scene/viewer dynamically, so every
-        mounted tile follows the swap."""
+        closed, the canvas keeps its event surface.  A 4D scene re-binds
+        the turntable path (`hyper`) and frames on its own corners; a 3D
+        one unbinds both, so the same window degrades to plain 3D (the
+        GSD tile can load either).  `title` (optional) renames the frame,
+        e.g. to the loaded file's name.  The sidebar's tiles read this
+        window's scene/viewer dynamically, so every mounted tile follows
+        the swap."""
         light = self.viewer.light  # az/el survive the re-frame, so the
         occ, S = scene.compute(light)  # buffers are computed at the light
         sprites = scene.sprites()  # the set_scene call re-frames under
+        frame_corners = getattr(scene, "frame_corners", None)  # a 4D scene
         self.viewer.set_scene(
+            # a 4D scene hands its rotation over with the binding (the
+            # turntable syncs; a 3D one passes None, which resets)
             scene.soup(),
             occ,
             S,
@@ -481,6 +617,9 @@ class MainWindow(wx.Frame):
             edges=scene.edge_template,
             edge_width=scene.edge_width,
             reframe=reframe,
+            hyper=getattr(scene, "rotate", None),
+            rotation=getattr(scene, "rotation", None),
+            corners=frame_corners() if frame_corners is not None else None,
         )
         self.scene = scene
         if title is not None:
@@ -512,7 +651,17 @@ class MainWindow(wx.Frame):
         else:
             self.edits.select(mask)  # re-derives the live ops
         self.load(
-            scene_from(frame, device=self.scene.device, **self.edits.scene_kwargs()),
+            scene_from(
+                frame,
+                device=self.scene.device,
+                # the 4D vantage survives a file load exactly like az/el:
+                # the new scene is built pre-turned.  Gated on the INCOMING
+                # frame -- the old scene's rotation means nothing to a 3D
+                # frame (and scene_from refuses one), so loading a 3D file
+                # into a 4D window degrades it to plain 3D, as documented
+                rotation=getattr(self.scene, "rotation", None) if frame.is4d else None,
+                **self.edits.scene_kwargs(),
+            ),
             title=frame.path.name,
         )
         self._apply_tint()
@@ -571,6 +720,11 @@ class MainWindow(wx.Frame):
                 self.scene.soup(), occ, S,
                 sprites=sprites if len(sprites) else None,
             )
+            # the alphas bake into the PER-PIXEL physics too: set_body_alphas
+            # dropped the PixelScene, so bind the rebuilt one -- set_buffers
+            # alone pends nothing, and the next draw would keep shading at
+            # the old opacities until something navigated
+            self.viewer.raster.set_pixel(self.scene.pixel(self.viewer.light))
         for tile in self.sidebar.tiles:
             if isinstance(tile, ModifyPropertyTile):
                 tile.say(self.edits.summary())
@@ -578,11 +732,18 @@ class MainWindow(wx.Frame):
     def _rebuild_scene(self):
         """The loaded frame back through `scene_from`, carrying the edits
         (scale groups become their own exact templates; fixed opacities
-        ride the per-body alphas)."""
+        ride the per-body alphas) -- and the 4D vantage, so an
+        expression-edit rebuild never rewinds the turn."""
         from .gsd import scene_from  # late: gsd imports this module
 
         return scene_from(
-            self._frame, device=self.scene.device, **self.edits.scene_kwargs()
+            self._frame,
+            device=self.scene.device,
+            # the edits rebuild the LOADED frame: its own dimension decides
+            # whether a rotation applies (the scene's agrees today, but the
+            # guard is the same one _load_gsd makes)
+            rotation=getattr(self.scene, "rotation", None) if self._frame.is4d else None,
+            **self.edits.scene_kwargs(),
         )
 
     def _on_modify(self, op, value):
@@ -653,7 +814,6 @@ def view(
     from rendercanvas.wx import loop
 
     device = kwargs.pop("device", None)
-    gsd_frame = kwargs.pop("gsd_frame", None)
     d_cut_diam = kwargs.pop("d_cut_diam", AO_CUTOFF_DIAM)
     edge_width = kwargs.pop("edge_width", 0.05)  # the ink's one source of
     scene = Scene(  # truth: both paths below re-inject it into the Viewer

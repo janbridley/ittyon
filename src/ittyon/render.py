@@ -181,9 +181,10 @@ _UNION = {
 # blend: the fragment's own vec4(0) zeroes it at the masked samples)
 COV_FMT = wgpu.TextureFormat.rgba8unorm  # the sphere coverage, 0..1 per sample
 GID_FMT = wgpu.TextureFormat.rgba16uint  # per-sample sphere winner ids
-# (r32uint cannot be multisampled; rgba16uint caps the winning body id at
-# 65 534, checked in set_sprites -- body ids, so a mixed scene's spheres
-# can sit past many polyhedron bodies)
+# (r32uint/rgba32uint cannot be multisampled, so the id + 1 is packed into
+# the two u16 channels -- raster.wgsl's SCoverOut/owns_sample -- and the
+# winner id is a full u32; body ids, so a mixed scene's spheres can sit
+# past many polyhedron bodies)
 
 
 # (device, color format, kind) -> render pipeline.  A pipeline is immutable
@@ -465,6 +466,11 @@ class Raster:
         self._n_sprites = 0
         self._n_s_opaque = 0
         self._spr_trans = False
+        # the last set_sprites opacity mask and its opaque-first order
+        # (None = the identity, a uniform mask), so an unchanged pattern
+        # never pays the reorder again (see set_sprites)
+        self._s_mask = None
+        self._s_order = None
         self._pixel = None
         # the analytic capsules (CAPSULE_DTYPE; None/empty = none): opaque
         # decoration, one pass, no pair physics -- bound once here (nothing
@@ -473,6 +479,11 @@ class Raster:
         self._capbuf = None
         self._n_capsules = 0
         self._r_pad = 0.0  # the sprite/capsule radii pad for the depth bracket
+        # the pipeline and attachment caches, ahead of the set_* calls below:
+        # set_pixel drops cached sphere-pass bind groups, so the dicts must
+        # exist by then
+        self._pipes = {}  # (kind, color format) -> (pipeline, raster bind group)
+        self._att = {}  # (width, height, color format) -> attachment bundle
         self._apply_alphas(soup)  # triangle opacity routing
         if sprites is not None and len(sprites):
             self.set_sprites(sprites)
@@ -480,8 +491,6 @@ class Raster:
             self.set_capsules(capsules)
         if pixel is not None:
             self.set_pixel(pixel)
-        self._pipes = {}  # (kind, color format) -> (pipeline, raster bind group)
-        self._att = {}  # (width, height, color format) -> attachment bundle
 
     def set_sprites(self, sprites: np.ndarray) -> None:
         """Swap the sphere sprites (same body ids; e.g. new colors or
@@ -493,22 +502,31 @@ class Raster:
         first -- the strict-less tie-break, restored."""
         self._sprites = sprites
         self._n_sprites = len(sprites)
-        # the winner-id target is u16: the LARGEST body id + 1 must fit (the
-        # ids are BODY indices, so a mixed scene's spheres can sit high)
-        if self._n_sprites and int(sprites["id"].max()) + 1 > 65535:
-            raise ValueError(
-                f"body id {int(sprites['id'].max())} exceeds the winner-id "
-                "target's 65 534 (rgba16uint)"
-            )
         # the depth bracket must cover the spheres too (their deepest
         # point sits r_max beyond the center): pad both ends
         self._rebind_p()
         opaque = np.asarray(sprites["a"], np.float64) >= 1.0 - OPAQUE_EPS
         self._n_s_opaque = 6 * int(opaque.sum())
         self._spr_trans = bool((~opaque).any())
-        up = sprites[np.argsort(~opaque, kind="stable")]
+        # The reorder is a pure function of the opacity MASK, so an
+        # unchanged pattern reuses the previous order: the 4D turn's drag
+        # path rewrites every sprite position per event, and skipping the
+        # argsort-and-gather of 10^5+ rows saves ~15% of a 500 000-body
+        # drag step.  A uniform mask (all-opaque, or none) IS the
+        # identity: stored as None, so the gather is skipped entirely.
+        # Byte-exact by construction -- sprites[arange].tobytes() is
+        # sprites.tobytes(), and a cached order is the very permutation a
+        # fresh stable argsort of the same mask would return.
+        if self._s_mask is None or not np.array_equal(opaque, self._s_mask):
+            self._s_mask = opaque
+            self._s_order = (
+                None
+                if self._n_s_opaque in (0, 6 * len(sprites))
+                else np.argsort(~opaque, kind="stable")
+            )
+        up = sprites if self._s_order is None else sprites[self._s_order]
         n_op = self._n_s_opaque // 6
-        rev = up[:n_op][::-1].copy()
+        rev = up[:n_op][::-1]
         if self._spritbuf is None:
             self._spritbuf = _buf(self.device, up.tobytes(), wgpu.BufferUsage.VERTEX)
             # sized for the WHOLE sprite set, not the opaque prefix: the
@@ -555,8 +573,17 @@ class Raster:
     def set_pixel(self, pixel) -> None:
         """Bind the ao_gpu.PixelScene that shades the spheres' pixels (its
         light must match the draw's; the interactive view refreshes it with
-        set_light when the camera-locked key light turns)."""
+        set_light when the camera-locked key light turns).  A DIFFERENT
+        PixelScene object means different physics buffers: the sphere
+        passes' cached bind groups hold the previous scene's buffers by
+        object, so they are dropped here and rebuilt on the next draw -- a
+        rebuilt scene (gui's 4D settle reprojection) must never shade
+        through the projection it replaced."""
         self._pixel = pixel
+        for bundle in self._att.values():
+            bundle.pop("shade_bind", None)  # rebuilt on the next draw
+        for key in [k for k in self._pipes if k[0] == "strans"]:
+            del self._pipes[key]  # the ghost-sphere physics bind group
 
     def draw(
         self,

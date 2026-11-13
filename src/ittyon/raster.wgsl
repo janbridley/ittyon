@@ -374,8 +374,13 @@ struct SCoverOut {  // attachment 0 must be float/unorm: a2c needs it (Metal)
     // cover.rgb = 1 per covered sample; cover.a = the E30 coverage, the
     // ALPHA-TO-COVERAGE mask source (the a2c alpha comes from attachment
     // 0's output, which in this pass is the coverage target, not a color)
+    // gid packs body id + 1 into the target's two u16 channels (lo, hi):
+    // rgba16uint is the only renderable-and-multisampled uint format, and
+    // r32/rgba32uint cannot be multisampled -- the packing lifts the
+    // winner id past 65 534 to the full u32 (0 in both channels = none,
+    // unambiguous: a winner stores id + 1 >= 1)
     @location(0) cover : vec4<f32>,
-    @location(1) gid : vec4<u32>,        // body id + 1 (the clear value 0 = none)
+    @location(1) gid : vec4<u32>,        // (id + 1) lo 16, hi 16; 0 = none
     // alpha := 1 at the covered samples, rgb unused (src factor zero):
     // the opaque layer's per-sample UNION, OR'd with the triangles' 1s
     @location(2) uni : vec4<f32>,
@@ -385,7 +390,8 @@ fn scover_body(in : SpritePayload, frag : vec4<f32>) -> SCoverOut {
     let h = sphere_hit(in, frag, false);
     if (h.cov <= 0.0) { discard; }
     var out : SCoverOut;
-    out.gid = vec4<u32>(in.id + 1u, 0u, 0u, 0u);
+    let winner = in.id + 1u;             // 0 is the clear value: none
+    out.gid = vec4<u32>(winner & 0xFFFFu, winner >> 16u, 0u, 0u);
     out.cover = vec4<f32>(1.0, 1.0, 1.0, h.cov);
     out.uni = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     out.depth = (u.view_proj * vec4<f32>(h.p, 1.0)).z;
@@ -418,10 +424,11 @@ fn fs_scover_cover(in : SpritePayload, @builtin(position) frag : vec4<f32>) -> S
 // blend), and the depth mask keeps the behind geometry's samples.
 fn owns_sample(id : u32, frag : vec4<f32>) -> bool {
     let xy = vec2<i32>(frag.xy);
-    let want = id + 1u;
+    let want = id + 1u;                  // packed lo/hi (see SCoverOut)
     let n = i32(u.geom.y + 0.5);         // the MSAA sample count (render.py)
     for (var s = 0; s < n; s = s + 1) {
-        if (textureLoad(texG, xy, s).r == want) { return true; }
+        let g = textureLoad(texG, xy, s);
+        if (g.r + (g.g << 16u) == want) { return true; }
     }
     return false;
 }

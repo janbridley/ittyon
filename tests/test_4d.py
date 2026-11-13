@@ -23,7 +23,18 @@ gh = pytest.importorskip("gsd.hoomd")  # the reader's own dependency
 
 from helpers import assert_image_close  # noqa: E402
 import ittyon  # noqa: E402
-from gui import DoubleVersor, Scene, Scene4D, Turntable4D, read_frame, scene_from  # noqa: E402
+from gui import (  # noqa: E402
+    AZ0,
+    EL0,
+    DoubleVersor,
+    OrbitCamera,
+    Scene,
+    Scene4D,
+    Turntable4D,
+    Viewer,
+    read_frame,
+    scene_from,
+)
 from gui.camera import DRAG_RATE  # noqa: E402
 from ittyon import (  # noqa: E402
     AO_LIGHT_SCALE,
@@ -630,3 +641,364 @@ def test_the_hypercube_trajectory_reads(device):
     scene.rotate(Turntable4D().rotation, exact=False)
     assert len(scene.pos) == 10000
     assert np.isfinite(scene.pos).all()
+
+
+# ----------------------------------------------------- the window's 4D wiring
+def scene4d_clusters(device=None, **kw):
+    """Two 30-sphere clusters at w = +-2.5 (one on the x axis, one on the
+    y axis): a turn through w visibly re-projects them, so the window's
+    drag path and its settle can be checked in pixels."""
+    rng = np.random.default_rng(11)
+    a = rng.normal(scale=0.25, size=(30, 3)) + np.array([0.0, 0.0, 0.0])
+    b = rng.normal(scale=0.25, size=(30, 3)) + np.array([2.2, 0.0, 0.0])
+    pos4 = np.vstack(
+        [
+            np.c_[a, np.full(30, 2.5)],
+            np.c_[b, np.full(30, -2.5)],
+        ]
+    )
+    tindex = np.r_[np.zeros(30, np.int64), np.ones(30, np.int64)]
+    return Scene4D(
+        pos4, tindex, sphere(0.35), [(0.85, 0.45, 0.10), (0.15, 0.45, 0.85)],
+        device=device, **kw
+    )
+
+
+def viewer4d(device, rotation=None, **kw):
+    """A Viewer over a 4D scene on an offscreen canvas, exactly as
+    MainWindow binds it (shadows, pixels, sprites, hyper, rotation)."""
+    rendercanvas = pytest.importorskip("rendercanvas.offscreen")
+    scene = scene4d_clusters(device=device, rotation=rotation)
+    light = key_light_dir(OrbitCamera(1.0, 1.0, AZ0, EL0).view())
+    canvas = rendercanvas.OffscreenRenderCanvas(size=(96, 96))
+    v = Viewer(
+        scene.soup(),
+        *scene.compute(light),
+        shadows=scene.shadows,
+        pixels=scene.pixel,
+        sprites=scene.sprites(),
+        hyper=scene.rotate,
+        rotation=scene.rotation,
+        corners=scene.frame_corners(),  # MainWindow's own binding, complete
+        canvas=canvas,
+        device=device,
+        **kw,
+    )
+    canvas.draw()
+    return v, scene
+
+
+def send(canvas, kind, **kw):
+    canvas.submit_event({"event_type": kind, **kw})
+
+
+SHIFT = {"button": 1, "buttons": (1,), "modifiers": ("Shift",)}
+PLAIN = {"button": 1, "buttons": (1,), "modifiers": ()}
+
+
+def test_viewer_shift_drag_turns_w_and_settles_exact(device):
+    """The whole window path: SHIFT-drag routes to the secondary
+    turntable (the 3D camera never moves), the drag frames are the cheap
+    stale preview, and once navigation settles the exact refresh lands --
+    the frame then matches render_rgba at the turned projection, cell
+    outline and per-pixel AO/shadows included."""
+    v, scene = viewer4d(device)
+    before = (v.cam.az, v.cam.el, v.turn4d.rotation.to_matrix().copy())
+    pixel0 = scene._pixel  # built by the first draw
+
+    send(v.canvas, "pointer_down", x=30, y=30, **PLAIN)
+    send(v.canvas, "pointer_move", x=80, y=44, **SHIFT)
+    send(v.canvas, "pointer_move", x=88, y=50, **SHIFT)
+    v.canvas._process_events()
+
+    assert (v.cam.az, v.cam.el) == before[:2]  # the camera never moved
+    turned = v.turn4d.rotation.to_matrix()
+    assert not np.allclose(turned, before[2])
+    assert scene.stale  # the drag path: display moved, physics held
+    assert scene._pixel is pixel0
+    assert np.allclose(scene.rotation.to_matrix(), turned)  # in sync
+    # the cheap buffers reached the raster, in the fast same-mask path
+    assert np.array_equal(v.raster._sprites["p"], scene.sprites()["p"])
+    assert v.raster._s_order is None and v.raster._s_mask is not None
+
+    v._nav_time = 0.0  # settled: the exact refresh replaces the physics
+    got = v.canvas.draw()
+    assert not scene.stale and v._turned4d is False
+    assert scene._pixel is not pixel0  # rebuilt at the turned projection
+
+    light = key_light_dir(v.cam.view())
+    want = render_rgba(
+        np.zeros(0, SOUP_DTYPE),
+        np.zeros(0),
+        np.zeros(0),
+        96,
+        96,
+        v.cam.view(),
+        v.cam.vfov,
+        light,
+        light_scale=ittyon.AO_LIGHT_SCALE,
+        sky=ittyon.AO_SKY,
+        opaque_bg=True,
+        sprites=scene.sprites(),
+        pixel=PixelScene(
+            scene.pos, scene.quat, sphere(0.35), scene.tindex, None, light,
+            device=device,
+        ),
+        capsules=scene.capsules,
+        device=device,
+    )
+    assert ((got[..., 3] > 0) == (want[..., 3] > 0)).mean() > 0.99
+    assert_image_close(got, want, tol=1)
+
+
+def test_viewer_plain_navigation_never_pays_the_4d_rebuild(device):
+    """A plain drag still orbits, and a zoom (or any 3D navigation) of a
+    4D scene rebuilds nothing 4D: the per-pixel tables are positional,
+    and the projection did not move -- only the light tables follow the
+    camera, as in any 3D scene."""
+    v, scene = viewer4d(device)
+    az0 = v.cam.az
+    pixel0 = scene._pixel
+
+    send(v.canvas, "pointer_down", x=40, y=40, **PLAIN)
+    send(v.canvas, "pointer_move", x=90, y=55, **PLAIN)
+    send(v.canvas, "pointer_up", x=90, y=55, button=0, buttons=(), modifiers=())
+    send(v.canvas, "wheel", x=48, y=48, dx=0, dy=-0.12)
+    v.canvas._process_events()
+    assert v.cam.az != az0  # the orbit ran
+    assert np.allclose(scene.rotation.to_matrix(), np.eye(4))  # nothing turned
+
+    v._nav_time = 0.0  # settled
+    v.canvas.draw()
+    assert scene._pixel is pixel0  # no 4D rebuild: nothing 4D changed
+    assert not scene.stale
+
+
+def test_viewer_shift_may_arrive_and_leave_mid_drag(device):
+    """The modifier is re-read every event: one drag can orbit, turn
+    through w, and orbit again, in any order."""
+    v, scene = viewer4d(device)
+    az0, rot0 = v.cam.az, v.turn4d.rotation.to_matrix().copy()
+    send(v.canvas, "pointer_down", x=20, y=20, **PLAIN)
+    send(v.canvas, "pointer_move", x=45, y=20, **PLAIN)  # orbit
+    send(v.canvas, "pointer_move", x=45, y=60, **SHIFT)  # turn through w
+    send(v.canvas, "pointer_move", x=70, y=60, **PLAIN)  # orbit again
+    send(v.canvas, "pointer_up", x=70, y=60, button=0, buttons=(), modifiers=())
+    v.canvas._process_events()
+    assert v.cam.az != az0  # the orbit legs moved the camera
+    assert not np.allclose(v.turn4d.rotation.to_matrix(), rot0)  # the w leg
+    assert scene.stale and v._turned4d  # the settle still pends
+
+
+def test_viewer_syncs_the_turntable_to_a_pre_turned_scene(device):
+    """A scene built at a rotation hands it to the turntable (the
+    constructor and every set_scene): the first SHIFT-drag composes onto
+    what is on screen instead of jumping in from the identity turn."""
+    pre = DoubleVersor.simple([1.0, 0.0, 0.0], 0.5)
+    v, scene = viewer4d(device, rotation=pre)
+    assert np.allclose(v.turn4d.rotation.to_matrix(), pre.to_matrix())
+    assert np.allclose(scene.rotation.to_matrix(), pre.to_matrix())
+
+    # a set_scene at a DIFFERENT rotation re-syncs (MainWindow's load path)
+    other = DoubleVersor(rand_versor(np.random.default_rng(3)), rand_versor(np.random.default_rng(4)))
+    scene2 = scene4d_clusters(device=device, rotation=other)
+    light = key_light_dir(v.cam.view())
+    v.set_scene(
+        scene2.soup(), *scene2.compute(light), sprites=scene2.sprites(),
+        shadows=scene2.shadows, pixels=scene2.pixel, hyper=scene2.rotate,
+        rotation=scene2.rotation, corners=scene2.frame_corners(),
+    )
+    assert np.allclose(v.turn4d.rotation.to_matrix(), other.to_matrix())
+    v._nav_time = 0.0
+    v.canvas.draw()  # the defensive settle refresh: exact, nothing stale
+    assert not scene2.stale and v._turned4d is False
+
+
+def test_viewer_frames_the_4d_ball_once(device):
+    """The framing hint, pinned through the Viewer's OWN camera: the vfov
+    the bounding cube set at construction still covers every projection
+    in VIEW space at any rotation -- a full turn through w never leaves
+    the frame and never needs a re-frame."""
+    v, scene = viewer4d(device)
+    for _ in range(4):
+        v.turn4d.drag(500.0, -300.0, 500.0, v.cam.view())  # a big turn
+        v.set_buffers(*v._hyper(v.turn4d.rotation, exact=False))
+        c = scene.pos @ v.cam.view()[:3, :3].T + v.cam.view()[:3, 3]
+        assert np.abs(c[:, 1]).max() < v.cam.vfov  # inside the vertical frame
+        assert np.abs(c[:, 0]).max() < v.cam.vfov  # (square canvas)
+
+
+def test_viewer_freeze_mode_holds_the_preview_until_settle(device, monkeypatch):
+    """"freeze" shadows: the moving frames rasterize the turned DISPLAY with
+    the held physics (the turn pends), and the first settled frame replaces
+    it -- the poll keeps asking until then."""
+    monkeypatch.setattr("gui.window.MODE", "freeze")
+    v, scene = viewer4d(device)
+    pixel0 = scene._pixel
+
+    send(v.canvas, "pointer_down", x=30, y=40, **SHIFT)
+    send(v.canvas, "pointer_move", x=85, y=40, **SHIFT)
+    send(v.canvas, "pointer_up", x=85, y=40, button=0, buttons=(), modifiers=())
+    v.canvas._process_events()
+    moving = v.canvas.draw()  # still inside SETTLE: the stale preview draws
+    assert v._turned4d and scene._pixel is pixel0
+    assert (moving[..., 3] > 0).mean() > 0.05  # the turned display shows
+
+    v._nav_time = 0.0  # settled
+    v.canvas.draw()
+    assert not v._turned4d and scene._pixel is not pixel0
+    assert not scene.stale
+
+
+def test_opacity_edit_refreshes_the_per_pixel_tables(device):
+    """MainWindow's per-body opacity flow (set_alphas -> set_buffers) and a
+    GHOSTED 4D turn through the settle: the mask CHANGE reorders the
+    sprites (the cache's recompute path), the rebuilt PixelScene rebinds
+    (the ghost pipe's cached bind dropped), and the settled frame matches
+    render_rgba at the new alphas and the turned projection."""
+    v, scene = viewer4d(device)
+    light = key_light_dir(v.cam.view())
+
+    scene.set_alphas([1.0, 0.05])  # MainWindow._push_edits' body-alpha path
+    occ, S = scene.compute(light)
+    v.set_buffers(scene.soup(), occ, S, sprites=scene.sprites())
+    v.raster.set_pixel(scene.pixel(light))
+    got = v.canvas.draw()
+    assert v.raster._s_order is not None  # the mask changed: reordered
+    want = render_rgba(
+        np.zeros(0, SOUP_DTYPE), occ, S, 96, 96, v.cam.view(), v.cam.vfov,
+        light, light_scale=ittyon.AO_LIGHT_SCALE, sky=ittyon.AO_SKY,
+        opaque_bg=True, sprites=scene.sprites(), pixel=scene.pixel(light),
+        device=device,
+    )
+    assert_image_close(got, want, tol=1)
+
+    # now turn the ghosted scene and settle: still exact
+    send(v.canvas, "pointer_down", x=30, y=40, **SHIFT)
+    send(v.canvas, "pointer_move", x=88, y=52, **SHIFT)
+    send(v.canvas, "pointer_up", x=88, y=52, button=0, buttons=(), modifiers=())
+    v.canvas._process_events()
+    v._nav_time = 0.0
+    got = v.canvas.draw()
+    light = key_light_dir(v.cam.view())
+    want = render_rgba(
+        np.zeros(0, SOUP_DTYPE), np.zeros(0), np.zeros(0), 96, 96,
+        v.cam.view(), v.cam.vfov, light,
+        light_scale=ittyon.AO_LIGHT_SCALE, sky=ittyon.AO_SKY, opaque_bg=True,
+        sprites=scene.sprites(),
+        pixel=PixelScene(scene.pos, scene.quat, sphere(0.35), scene.tindex,
+                         scene._alpha_bodies(), light, device=device),
+        device=device,
+    )
+    assert_image_close(got, want, tol=1)
+
+
+def test_mainwindow_loads_either_dimension(app, tmp_path, device):
+    """The GSD tile's load path across dimensions: a 3D file into a 4D
+    window degrades it to plain 3D (no crash -- the rotation handover is
+    gated on the INCOMING frame), the turntable resets, and a 4D reload
+    rebuilds at the carried vantage."""
+    from gui import MainWindow
+
+    g4 = read_frame(write_gsd(tmp_path / "a4d.gsd", [frame_4d()]))
+    f3 = gh.Frame()  # a plain 3D frame
+    f3.particles.N = 3
+    f3.particles.position = np.zeros((3, 3))
+    f3.particles.types = ["A"]
+    f3.particles.typeid = np.zeros(3, np.int64)
+    f3.particles.type_shapes = [{}]
+    f3.configuration.box = [8.0, 8.0, 8.0, 0.0, 0.0, 0.0]
+    g3 = read_frame(write_gsd(tmp_path / "b3d.gsd", [f3]))
+
+    win = MainWindow(scene_from(g4, device=device), frame=g4, title="4d")
+    try:
+        v = win.viewer
+        assert v.turn4d is not None and v._hyper is not None
+        v.turn4d.drag(140.0, -60.0, 400.0, v.cam.view())  # turn through w
+        v._turned4d = True
+        v.set_buffers(*v._hyper(v.turn4d.rotation, exact=False))
+        turned = v.turn4d.rotation.to_matrix().copy()
+
+        win._load_gsd(g3)  # 3D into the 4D window: degrades, no crash
+        assert v._hyper is None
+        assert not hasattr(win.scene, "rotation")
+        assert np.allclose(v.turn4d.rotation.to_matrix(), np.eye(4))
+
+        win._load_gsd(g4)  # back to 4D: fresh vantage (3D carried none)
+        assert v._hyper is not None
+        assert np.allclose(v.turn4d.rotation.to_matrix(), np.eye(4))
+
+        v.turn4d.drag(140.0, -60.0, 400.0, v.cam.view())
+        v._turned4d = True
+        v.set_buffers(*v._hyper(v.turn4d.rotation, exact=False))
+        win._load_gsd(g4)  # a 4D reload KEEPS the turned vantage
+        assert np.allclose(v.turn4d.rotation.to_matrix(), turned, atol=1e-9)
+        assert np.allclose(win.scene.rotation.to_matrix(), turned, atol=1e-9)
+    finally:
+        win.Close()
+        win.Destroy()
+
+
+def test_winner_ids_span_the_full_u32(device):
+    """The sphere winner-id target packs the id into its two u16 channels:
+    a 65 539-body scene's LAST sphere (id 65 538 -- past the old 65 534
+    cap, which set_sprites used to refuse) renders shaded at its own
+    body's physics.  Sprite scenes of 10^5-5*10^5 bodies are the 4D
+    format's own sizes."""
+    n = 65_539
+    rng = np.random.default_rng(0)
+    pos = rng.uniform(-800.0, 800.0, (n, 3))  # a sparse filler cloud
+    pos[-1] = 0.0  # the probe: a big orange sphere at the HIGHEST body id
+    tid = np.zeros(n, np.int64)
+    tid[-1] = 1
+    templates = [sphere(1.0), sphere(3.0)]
+    colors = [(0.1, 0.2, 0.3), (0.9, 0.5, 0.1)]
+    view = look_at([0.0, 20.0, 2.0], [0.0, 0.0, 0.0], (0.0, 0.0, 1.0))
+    light = key_light_dir(view)
+    sprites = build_sprites(pos, tid, templates, colors)
+    px = PixelScene(
+        pos, np.tile((1.0, 0.0, 0.0, 0.0), (n, 1)), templates, tid, None,
+        light, device=device,
+    )
+    img = render_rgba(
+        np.zeros(0, SOUP_DTYPE), np.zeros(0), np.zeros(0), 64, 64, view,
+        6.0, light, sprites=sprites, pixel=px, opaque_bg=True, device=device,
+    )
+    c = img[32, 32]
+    assert c[3] == 255 and c[0] > c[1] > c[2]  # id 65 538 won and shaded
+
+
+def test_rotation_is_refused_for_3d_frames(tmp_path):
+    """The dimension guard at both entry points: `scene_from` and
+    `view_gsd` refuse a rotation for a 3D frame (there is nothing to
+    turn) instead of silently ignoring it."""
+    g = read_frame(write_gsd(tmp_path / "4d.gsd", [frame_4d()]))
+    f3 = gh.Frame()
+    f3.particles.N = 3
+    f3.particles.position = np.zeros((3, 3))
+    f3.particles.types = ["A"]
+    f3.particles.typeid = np.zeros(3, np.int64)
+    f3.particles.type_shapes = [{}]
+    f3.configuration.box = [8.0, 8.0, 8.0, 0.0, 0.0, 0.0]
+    g3 = read_frame(write_gsd(tmp_path / "3d.gsd", [f3]))
+    rot = DoubleVersor.simple([1.0, 0.0, 0.0], 0.4)
+    with pytest.raises(ValueError, match="4D-mode argument"):
+        scene_from(g3, rotation=rot)
+    with pytest.raises(ValueError, match="4D-mode argument"):
+        from gui import view_gsd
+
+        view_gsd(g3.path, rotation=rot)  # raises before any window opens
+    assert isinstance(scene_from(g, rotation=rot), Scene4D)  # 4D takes it
+
+
+def test_gsd_tile_carries_the_dimension_override():
+    """GSDTile(four_d=...) exists and reaches read_frame (None = infer):
+    the Open... button's own read path, so a forced dimension survives
+    the tile -- the attribute the status line's "4D" tag rides on."""
+    from gui import GSDTile
+
+    assert GSDTile(lambda g: None)._four_d is None
+    assert GSDTile(lambda g: None, four_d=False)._four_d is False
+    assert GSDTile(lambda g: None, four_d=True)._four_d is True
+    tile = GSDTile(lambda g: None, frame=3, four_d=True)
+    assert tile._frame == 3 and tile._four_d is True

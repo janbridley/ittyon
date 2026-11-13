@@ -684,9 +684,22 @@ class Scene4D(Scene):
         the caches drop too, and the next `pixel(light)`/`compute(light)`
         rebuilds them exactly at the new projection.  `render` is always
         exact."""
-        self._rotation = (
+        rotation = (
             self._rotation if rotation is None else self._as_rotation(rotation)
         )
+        if self._exact and (
+            rotation is self._rotation
+            or (
+                np.array_equal(rotation.q_l, self._rotation.q_l)
+                and np.array_equal(rotation.q_r, self._rotation.q_r)
+            )
+        ):
+            # the SAME rotation at an EXACT scene: nothing to reproject and
+            # nothing to drop -- the settle path's defensive refresh and
+            # any redundant exact call land here, so a fresh scene swapped
+            # into a window never rebuilds the per-pixel tables twice
+            return None, None, None, self.sprites(), self.capsules
+        self._rotation = rotation
         self.pos = self._project()
         # spheres only (the constructor's contract), so the sprites' one
         # per-body input is the position: re-GATHER into the cached sprite

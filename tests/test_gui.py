@@ -355,3 +355,40 @@ def test_viewer_frames_an_off_center_scene(device):
     assert total > 0
     cx, cy = (img * xs).sum() / total, (img * ys).sum() / total
     assert abs(cx - 64) < 6 and abs(cy - 64) < 6  # centered, not at the origin
+
+
+def test_view_hands_the_gsd_frame_to_the_window(monkeypatch, rng, tmp_path):
+    """view(..., gsd_frame=) reaches MainWindow's `frame` (the expression
+    tile's data binding): the parameter is NAMED, so it can never ride in
+    **kwargs -- an over-eager kwargs.pop used to clobber it to None and
+    every 3D window view_gsd opened ran its cells against no data."""
+    gh = pytest.importorskip("gsd.hoomd")
+    import rendercanvas.wx as wxrc  # imported headlessly; loop.run is stubbed
+
+    f = gh.Frame()
+    f.particles.N = 2
+    f.particles.position = [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]]
+    f.particles.types = ["A"]
+    f.particles.typeid = [0, 0]
+    f.particles.type_shapes = [{}]
+    f.configuration.box = [6.0, 6.0, 6.0, 0.0, 0.0, 0.0]
+    path = tmp_path / "view_frame.gsd"
+    with gh.open(name=str(path), mode="w") as t:
+        t.append(f)
+    from gui import read_frame
+
+    g = read_frame(path)
+
+    seen = []
+
+    class FakeMain:
+        def __init__(self, scene, tiles=None, frame=None, **kw):
+            seen.append(frame)
+
+    monkeypatch.setattr("gui.window.MainWindow", FakeMain)
+    monkeypatch.setattr(wxrc.loop, "run", lambda: None)
+    from gui import view
+
+    view(g.pos, g.quat, g.tindex, g.templates, [(0.5, 0.5, 0.5)],
+         gsd_frame=g, device=None)
+    assert seen[-1] is g

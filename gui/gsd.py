@@ -489,15 +489,20 @@ class GSDTile(Tile):
     `on_load` to `MainWindow.load`, which swaps the scene into the live
     window).  `frame` is the frame a newly opened file loads (default -1,
     the last; a multi-frame file says so in the tooltip -- `view_gsd
-    (frame=k)` or a custom tile steps them).
+    (frame=k)` or a custom tile steps them), and `four_d` is
+    `read_frame`'s dimension override (None = infer from the data;
+    True/False force one) for the files the inference cannot know.  The
+    status line says "4D" when the loaded frame was read 4D, so the mode
+    is visible rather than inferred.
     """
 
     rows = 2  # the picker row + the status line (gui.sidebar.Tile.rows)
 
-    def __init__(self, on_load, *, frame: int = -1, title="GSD"):
+    def __init__(self, on_load, *, frame: int = -1, four_d=None, title="GSD"):
         super().__init__(title)
         self._on_load = on_load
         self._frame = int(frame)  # the frame a NEWLY opened file loads
+        self._four_d = four_d  # read_frame's dimension override (None = infer)
         self._path = None  # the loaded file (Path)
         self._last_dir = None  # where the last Open started
 
