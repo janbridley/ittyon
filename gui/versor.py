@@ -12,13 +12,12 @@ left-isoclinic part and a right-isoclinic part this way, and the pair
 double-covers SO(4) exactly as one versor double-covers SO(3) (see
 Wikipedia, "Rotations in 4-dimensional Euclidean space").
 
-This module is the operations the gui's 4D mode needs, ported to
-numpy/rowan from hoomd-vector's ``DoubleVersor`` (``doubleversor.rs``,
-Regents of the University of Michigan, BSD 3-Clause): identity, combine
-(composition -- the right factor composes in reverse, the one ordering
-that is easy to get wrong), inverted, normalized, the double-sided
-action, the 4x4 matrix, and the simple plane rotation the turntable
-composes.
+This module is the operations the gui's 4D mode needs, drawn from
+hoomd-rs's ``hoomd-vector`` (its ``DoubleVersor``, BSD 3-Clause):
+identity, combine (composition -- the right factor composes in reverse,
+the one ordering that is easy to get wrong), inverted, normalized, the
+double-sided action, the 4x4 matrix, and the simple plane rotation the
+turntable composes.
 
 Vectors are rowan quaternions, scalar first: a 4D point ``(w, x, y, z)``
 *is* the quaternion ``(w, x, y, z)``.  A GSD frame stores ``(x, y, z,
@@ -39,7 +38,7 @@ def _mul(a, b):
     Written out instead of ``rowan.multiply`` because it is ~3x faster at
     500 000 points (the same product: tests check it against rowan to
     1e-15).  For BULK rotation prefer ``to_matrix()``: one matrix-vector
-    product is another 4x faster still, doubleversor.rs's own
+    product is another 4x faster still, hoomd-vector's own
     recommendation -- this product is for the pair algebra and single
     points."""
     aw, ax, ay, az = a[..., 0], a[..., 1], a[..., 2], a[..., 3]
@@ -110,7 +109,7 @@ class DoubleVersor:
         then `self`.  The left components multiply in application order,
         the right components in REVERSE -- ``(q_l self.q_l o.q_l,
         o.q_r self.q_r)`` -- which is what makes the pair a group
-        (doubleversor.rs's combine, verbatim)."""
+        (hoomd-vector's combine)."""
         return DoubleVersor(_mul(self.q_l, other.q_l), _mul(other.q_r, self.q_r))
 
     def inverted(self) -> "DoubleVersor":
@@ -129,7 +128,7 @@ class DoubleVersor:
         """The 4x4 matrix M with ``M @ (w, x, y, z)`` equal to
         ``rotate((w, x, y, z))``: the left-multiplication matrix of
         ``q_l`` times the right-multiplication matrix of ``q_r`` (the
-        port of doubleversor.rs's ``From<DoubleVersor> for
+        port of hoomd-vector's ``From<DoubleVersor> for
         RotationMatrix<4>``; used as the independent reference the
         projection tests check the double-sided product against)."""
         a, b, c, d = self.q_l

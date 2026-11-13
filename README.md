@@ -502,7 +502,7 @@ not one congruent template (the reader names the type and refuses).
 
 **The math**
 ([Wikipedia](https://en.wikipedia.org/wiki/Rotations_in_4-dimensional_Euclidean_space),
-ported to `gui/versor.py` from hoomd-vector's `DoubleVersor`): every rotation in SO(4)
+drawn into `gui/versor.py` from hoomd-rs's `hoomd-vector`): every rotation in SO(4)
 is **two ordinary quaternions** — `p ↦ q_l ⊗ p ⊗ q_r` on 4-vectors read as quaternions
 (w, x, y, z) — with `combine` (the right factor composes in reverse), `inverted`,
 `normalized`, `rotate` and the 4×4 matrix, plus `simple(axis, angle)`, the rotation in

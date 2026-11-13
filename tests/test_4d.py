@@ -3,7 +3,7 @@ projected Scene4D, and the reader's charge -> w convention.
 
 The references here are independent of the code under test where it
 matters: rowan's own quaternion product and the explicit 4x4 double-versor
-matrix (ported from hoomd-vector's DoubleVersor, doubleversor.rs) check
+matrix (drawn from hoomd-rs's `hoomd-vector`) check
 the vectorized double-sided action, and a hand-computed sign/lattice
 construction checks the tesseract outline.  A 4D frame's charge IS its w
 coordinate and its angmom its second orientation quaternion; a rotated 4D
@@ -129,7 +129,7 @@ def test_simple_rotation_turns_the_w_plane(axis):
 
 def test_combine_applies_other_first_and_reverses_the_right_factor(rng):
     """a.combine(b) applies b first: q_l = a_l b_l, q_r = b_r a_r (the
-    right factor composes in REVERSE -- doubleversor.rs's law)."""
+    right factor composes in REVERSE -- hoomd-vector's law)."""
     a = DoubleVersor(rand_versor(rng), rand_versor(rng))
     b = DoubleVersor(rand_versor(rng), rand_versor(rng))
     c = DoubleVersor(rand_versor(rng), rand_versor(rng))

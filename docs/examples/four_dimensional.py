@@ -11,7 +11,7 @@ into the classic nested cubes as you turn.  4D mode draws spheres only
 (the format's own contract).
 
 Rotations of 4D space factor into TWO ordinary quaternions (gui's
-DoubleVersor, ported from hoomd-vector): p -> q_l p q_r, so the secondary
+DoubleVersor, drawn from hoomd-rs's hoomd-vector): p -> q_l p q_r, so the secondary
 turntable is a pair you compose.  A 4D sphere projects to the
 equal-radius 3D sphere, so the projection is an ordinary analytic-sphere
 scene and the AO/shadows are the projected view's exact ones -- nothing

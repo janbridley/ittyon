@@ -548,7 +548,7 @@ class Scene4D(Scene):
         """The current 3D projection: rotate the centered 4D points about
         the bounding center and drop the rotated w (the scalar) column.
         Through the 4x4 matrix -- the bulk path, 4x the pair product at
-        500 000 points and doubleversor.rs's own recommendation -- and
+        500 000 points and hoomd-vector's own recommendation -- and
         exact for all that (tests check both against each other).  A
         projection of a 4D ball is the 3D ball of the same radius, so the
         dropped coordinate is exactly the invisible one."""
