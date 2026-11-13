@@ -101,6 +101,8 @@ class Scene:
         self.colors = list(colors)
         self.device = device
         self._d_cut, self._ink = float(d_cut_diam), bool(edges)
+        if self._d_cut < 0:  # the engine's own guard, once instead of per call
+            raise ValueError(f"d_cut_diam must be >= 0, got {self._d_cut!r}")
         self.edge_width = float(edge_width)
         # the analytic capsules: pure overlay geometry (bonds, the cell
         # outline), never a physics buffer -- nothing to refresh per light
@@ -145,25 +147,18 @@ class Scene:
                     "none (spheres carry no facets)"
                 )
             self._edge_tmpl = poly
-        self._colors_eff = colors_eff  # what the cached geometry is built with
-        self._rebuild_buffers()  # cached geometry: only alpha/tint change after
+        # the cached geometry: only the alpha and tint columns change after
+        # (Scene4D refreshes its sprite POSITIONS by a gather instead --
+        # an all-sphere scene has no soup and no other per-body input)
+        self._opaque_soup = build_soup(
+            self.pos, self.quat, self._tindex_eff, self._tmpl_eff, colors_eff
+        )
+        self._opaque_sprites = build_sprites(
+            self.pos, self._tindex_eff, self._tmpl_eff, colors_eff
+        )
         self._pixel = None  # the cached PixelScene (refreshed per light)
         self.occ = None  # cached occlusion for the current alphas
         self.set_alphas([1.0] * len(self.colors) if alphas is None else alphas)
-
-    def _rebuild_buffers(self) -> None:
-        """(Re)build the cached opaque soup and sprites from `self.pos`
-        and `self.quat` -- the geometry the per-vertex alpha/tint columns
-        are later written onto.  `Scene.__init__` calls it once, and
-        nothing else does: `Scene4D.rotate` refreshes the sprite
-        POSITIONS by a gather instead (an all-sphere scene has no soup,
-        and its sprites' only per-body input is the position)."""
-        self._opaque_soup = build_soup(
-            self.pos, self.quat, self._tindex_eff, self._tmpl_eff, self._colors_eff
-        )
-        self._opaque_sprites = build_sprites(
-            self.pos, self._tindex_eff, self._tmpl_eff, self._colors_eff
-        )
 
     # ---------------------------------------------------------- per-body in
     def _check_per_body(self, value, name):
@@ -356,10 +351,6 @@ class Scene:
         would return empty arrays anyway, but only after building the
         scene's grids, so they are not called (the spheres' own physics
         is per pixel, through `pixel`)."""
-        if self._d_cut < 0:  # the engine's own check, kept ahead of the
-            raise ValueError(  # shortcut below
-                f"d_cut_diam must be >= 0, got {self._d_cut!r}"
-            )
         if not self._has_polyhedra:
             return (np.zeros(0), np.zeros(0)) if ao else np.zeros(0)
         args = (
@@ -509,7 +500,6 @@ class Scene4D(Scene):
                     f"polyhedron projects to a per-body hull, not one "
                     f"congruent template"
                 )
-        self.pos4 = pos4  # (N, 4) x, y, z, w -- the bodies ONCE, in 4D
         self.center4 = 0.5 * (pos4.min(0) + pos4.max(0))  # the turn's center
         # the centered points in rowan order (w, x, y, z): the rotate input
         self._p4q = np.empty_like(pos4)
@@ -522,9 +512,8 @@ class Scene4D(Scene):
             box = np.asarray(box, np.float64).reshape(6)
             if not (box[:3] > 0.0).all():
                 raise ValueError(
-                    f"the GSD box is the 6-vector [Lx, Ly, Lz, xy, xz, yz] "
-                    f"with positive lengths (a 2D frame carries Lz = 0), "
-                    f"got {box}"
+                    f"the 4D cell needs the GSD box's three positive "
+                    f"lengths [Lx, Ly, Lz, xy, xz, yz] (L_w = L_x), got {box}"
                 )
             self._box = box
         self._exact = True
@@ -546,14 +535,14 @@ class Scene4D(Scene):
     # ------------------------------------------------------------- the math
     @staticmethod
     def _as_rotation(rotation):
-        """`rotation` as a DoubleVersor: None -> identity, a (q_l, q_r)
-        pair -> that versor pair, a DoubleVersor -> itself (renormalized)."""
+        """`rotation` as a DoubleVersor: None -> identity, a DoubleVersor
+        -> itself (already unit, and keeping the OBJECT is what lets
+        `rotate`'s same-rotation test fire on every settle)."""
         if rotation is None:
             return DoubleVersor.identity()
-        if isinstance(rotation, DoubleVersor):
-            return rotation.normalized()
-        q_l, q_r = rotation
-        return DoubleVersor(q_l, q_r)
+        if not isinstance(rotation, DoubleVersor):
+            raise TypeError(f"rotation needs a DoubleVersor, got {rotation!r}")
+        return rotation
 
     def _project(self):
         """The current 3D projection: rotate the centered 4D points about
@@ -586,7 +575,10 @@ class Scene4D(Scene):
         RELATIVE to the 4D bounding center -- the point every rotation
         turns about, so the outline and the bodies move as one system."""
         signs = np.array(list(itertools.product((-1.0, 1.0), repeat=4)))[:, ::-1]
-        corners = signs @ self._lattice() / 2.0  # (16, 4) x, y, z, w, box at origin
+        # the product orders its LAST factor fastest; the flip makes corner
+        # bit k the sign of axis k, box_capsules' own convention (any fixed
+        # bijection gives the same edge set)
+        corners = signs @ self._lattice() / 2.0  # (16, 4) x, y, z, w, origin
         rel = corners - self.center4[None, :]
         q = np.empty_like(rel)
         q[:, 0] = rel[:, 3]
@@ -709,10 +701,10 @@ class Scene4D(Scene):
         self._opaque_sprites["p"] = self.pos[self._opaque_sprites["id"]]
         if self._box is not None:
             self.capsules = self._box_capsules()
-        self._exact = bool(exact)
         if exact:
-            self.occ = None
-            self._pixel = None
+            self._ensure_exact()
+        else:
+            self._exact = False  # the drag path: a stale preview until settle
         return None, None, None, self.sprites(), self.capsules
 
     def _ensure_exact(self) -> None:

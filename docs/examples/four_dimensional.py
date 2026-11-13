@@ -27,7 +27,7 @@ This example is the 4D reader's whole surface:
                SHIFT-drag TURNS THE FOURTH DIMENSION (the projection
                follows at full frame rate, the per-pixel physics settles
                when you let go)
-    --xw 45    start a quarter-turn... through w in the (x, w) plane
+    --xw 45    start a 45-degree turn through w in the (x, w) plane
                (--yw/--zw too: the stateless way to pick a hyperplane;
                the window's turntable then works incrementally)
 

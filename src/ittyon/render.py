@@ -466,11 +466,10 @@ class Raster:
         self._n_sprites = 0
         self._n_s_opaque = 0
         self._spr_trans = False
-        # the last set_sprites opacity mask and its opaque-first order
-        # (None = the identity, a uniform mask), so an unchanged pattern
-        # never pays the reorder again (see set_sprites)
-        self._s_mask = None
-        self._s_order = None
+        # the last set_sprites opacity mask and its opaque-first order, so
+        # an unchanged pattern never pays the reorder again (see set_sprites)
+        self._s_mask = None  # None = not computed yet
+        self._s_order = None  # None = the identity (a uniform mask)
         self._pixel = None
         # the analytic capsules (CAPSULE_DTYPE; None/empty = none): opaque
         # decoration, one pass, no pair physics -- bound once here (nothing

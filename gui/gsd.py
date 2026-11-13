@@ -274,10 +274,12 @@ def read_frame(path, frame: int = -1, *, four_d=None) -> GSDFrame:
                 shared[key] = shape_template(shape, name)
             templates.append(shared[key])
         if w is not None:
+            # the types BODIES use, as the docstring and Scene4D both say:
+            # a stale shape declaration for an unused type is not the
+            # scene's business and must not demote the frame to 3D
             charged = [
-                name
-                for name, tmpl in zip(names, templates)
-                if not isinstance(tmpl, Sphere)
+                names[t] for t in np.unique(tindex)
+                if not isinstance(templates[t], Sphere)
             ]
             if charged:
                 if four_d:  # explicit: this 4D frame cannot be drawn
@@ -445,22 +447,18 @@ def view_gsd(path=None, frame: int = -1, *, colors=None, alphas=None,
         raise ValueError("rotation is a 4D-mode argument; the frame is 3D")
     colors = type_colors(g.n_types) if colors is None else colors
     if g.is4d:
-        if kwargs.pop("edges", False):
-            raise ValueError(
-                "facet ink needs a polyhedron template; a 4D frame (charge "
-                "carries w) draws spheres only"
-            )
-        kwargs.pop("edge_width", None)
         from .window import MainWindow  # late: window imports this module
 
-        scene = scene_from(
+        scene = scene_from(  # its own edge/rotation guards, one message each
             g,
             colors=colors,
             alphas=alphas,
             box=box,
             rotation=rotation,
+            edges=kwargs.pop("edges", False),
             device=kwargs.pop("device", None),
         )
+        kwargs.pop("edge_width", None)  # the ink is off: no width to carry
         MainWindow(scene, frame=g, title=g.path.name, **kwargs).run()
         return g
     capsules = box_capsules(g.box) if box and (g.box[:3] > 0.0).all() else None

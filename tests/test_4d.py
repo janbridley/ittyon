@@ -11,6 +11,7 @@ sphere projects to the equal-radius 3D sphere, so the projected scene is
 an ordinary analytic-sphere scene -- the AO and shadows are the view's.
 """
 
+import inspect
 import math
 from pathlib import Path
 
@@ -407,10 +408,6 @@ def test_scene4d_drag_path_is_display_only_until_settle(device):
     it; rotate(None) KEEPS the vantage (the settle idiom, never a rewind
     to identity); the returned tuple is positional for Viewer.set_buffers;
     scene.render forces exactness (a PNG is never the stale composite)."""
-    import inspect
-
-    from gui import Viewer
-
     scene = scene4d(device=device)
     light = key_light_dir(unit_view())
     px = scene.pixel(light)
@@ -424,8 +421,8 @@ def test_scene4d_drag_path_is_display_only_until_settle(device):
     # the Viewer applies it positionally: set_buffers(soup, occ, S, sprites,
     # capsules) -- the None entries mean "keep the current buffers"
     params = list(inspect.signature(Viewer.set_buffers).parameters)[1:]
-    assert params == ["soup", "occ", "S", "sprites", "capsules"]
-    assert len(buffers) == len(params)
+    assert params[:5] == ["soup", "occ", "S", "sprites", "capsules"]
+    assert len(buffers) == 5  # positional: set_buffers(*rotate(...))
 
     turned = DoubleVersor.simple([1.0, 0.0, 0.0], 0.8)
     scene.rotate(turned, exact=True)
@@ -503,9 +500,9 @@ def test_all_sphere_dispatch_skips_the_pixel_scene(device, monkeypatch):
     monkeypatch.setattr("gui.scene.PixelScene", boom)
     occ2, S2 = scene.compute(light)  # no PixelScene: the shortcut holds
     assert len(occ2) == len(S2) == 0
-    with pytest.raises(ValueError):  # the engine's own guard survives it
+    with pytest.raises(ValueError):  # the engine's own guard, once
         Scene(POS4[:, :3], scene.quat, scene.tindex, sphere(0.5),
-              [(1.0, 1.0, 1.0)], d_cut_diam=-1.0).compute(light)
+              [(1.0, 1.0, 1.0)], d_cut_diam=-1.0)
 
 
 def test_set_light_is_idempotent(device):
@@ -566,15 +563,20 @@ def test_read_frame_maps_charge_to_w(tmp_path):
     assert np.allclose(norms, 1.0)
 
 
-def test_read_frame_3d_is_unchanged(tmp_path):
-    f = gh.Frame()  # a plain 3D frame: charge (and angmom) never set
+def frame_3d():
+    """A plain 3D gsd.Frame: charge (and angmom) never set."""
+    f = gh.Frame()
     f.particles.N = 3
     f.particles.position = np.zeros((3, 3))
     f.particles.types = ["A"]
     f.particles.typeid = np.zeros(3, np.int64)
     f.particles.type_shapes = [{}]
     f.configuration.box = [8.0, 8.0, 8.0, 0.0, 0.0, 0.0]
-    g = read_frame(write_gsd(tmp_path / "3d.gsd", [f]))
+    return f
+
+
+def test_read_frame_3d_is_unchanged(tmp_path):
+    g = read_frame(write_gsd(tmp_path / "3d.gsd", [frame_3d()]))
     assert not g.is4d and g.w is None and g.pos4 is None
     assert "4D" not in g.summary()
 
@@ -677,9 +679,7 @@ def viewer4d(device, rotation=None, **kw):
         shadows=scene.shadows,
         pixels=scene.pixel,
         sprites=scene.sprites(),
-        hyper=scene.rotate,
-        rotation=scene.rotation,
-        corners=scene.frame_corners(),  # MainWindow's own binding, complete
+        fourd=(scene.rotate, scene.rotation, scene.frame_corners()),
         canvas=canvas,
         device=device,
         **kw,
@@ -805,8 +805,8 @@ def test_viewer_syncs_the_turntable_to_a_pre_turned_scene(device):
     light = key_light_dir(v.cam.view())
     v.set_scene(
         scene2.soup(), *scene2.compute(light), sprites=scene2.sprites(),
-        shadows=scene2.shadows, pixels=scene2.pixel, hyper=scene2.rotate,
-        rotation=scene2.rotation, corners=scene2.frame_corners(),
+        shadows=scene2.shadows, pixels=scene2.pixel,
+        fourd=(scene2.rotate, scene2.rotation, scene2.frame_corners()),
     )
     assert np.allclose(v.turn4d.rotation.to_matrix(), other.to_matrix())
     v._nav_time = 0.0
@@ -861,8 +861,8 @@ def test_opacity_edit_refreshes_the_per_pixel_tables(device):
 
     scene.set_alphas([1.0, 0.05])  # MainWindow._push_edits' body-alpha path
     occ, S = scene.compute(light)
-    v.set_buffers(scene.soup(), occ, S, sprites=scene.sprites())
-    v.raster.set_pixel(scene.pixel(light))
+    v.set_buffers(scene.soup(), occ, S, sprites=scene.sprites(),
+                  pixel=scene.pixel(light))
     got = v.canvas.draw()
     assert v.raster._s_order is not None  # the mask changed: reordered
     want = render_rgba(
@@ -901,14 +901,7 @@ def test_mainwindow_loads_either_dimension(app, tmp_path, device):
     from gui import MainWindow
 
     g4 = read_frame(write_gsd(tmp_path / "a4d.gsd", [frame_4d()]))
-    f3 = gh.Frame()  # a plain 3D frame
-    f3.particles.N = 3
-    f3.particles.position = np.zeros((3, 3))
-    f3.particles.types = ["A"]
-    f3.particles.typeid = np.zeros(3, np.int64)
-    f3.particles.type_shapes = [{}]
-    f3.configuration.box = [8.0, 8.0, 8.0, 0.0, 0.0, 0.0]
-    g3 = read_frame(write_gsd(tmp_path / "b3d.gsd", [f3]))
+    g3 = read_frame(write_gsd(tmp_path / "b3d.gsd", [frame_3d()]))
 
     win = MainWindow(scene_from(g4, device=device), frame=g4, title="4d")
     try:
@@ -973,14 +966,7 @@ def test_rotation_is_refused_for_3d_frames(tmp_path):
     `view_gsd` refuse a rotation for a 3D frame (there is nothing to
     turn) instead of silently ignoring it."""
     g = read_frame(write_gsd(tmp_path / "4d.gsd", [frame_4d()]))
-    f3 = gh.Frame()
-    f3.particles.N = 3
-    f3.particles.position = np.zeros((3, 3))
-    f3.particles.types = ["A"]
-    f3.particles.typeid = np.zeros(3, np.int64)
-    f3.particles.type_shapes = [{}]
-    f3.configuration.box = [8.0, 8.0, 8.0, 0.0, 0.0, 0.0]
-    g3 = read_frame(write_gsd(tmp_path / "3d.gsd", [f3]))
+    g3 = read_frame(write_gsd(tmp_path / "3d.gsd", [frame_3d()]))
     rot = DoubleVersor.simple([1.0, 0.0, 0.0], 0.4)
     with pytest.raises(ValueError, match="4D-mode argument"):
         scene_from(g3, rotation=rot)
@@ -991,14 +977,36 @@ def test_rotation_is_refused_for_3d_frames(tmp_path):
     assert isinstance(scene_from(g, rotation=rot), Scene4D)  # 4D takes it
 
 
-def test_gsd_tile_carries_the_dimension_override():
-    """GSDTile(four_d=...) exists and reaches read_frame (None = infer):
-    the Open... button's own read path, so a forced dimension survives
-    the tile -- the attribute the status line's "4D" tag rides on."""
+def test_gsd_tile_forwards_the_dimension_override(tmp_path, monkeypatch):
+    """GSDTile(four_d=...) reaches read_frame through the tile's OWN read
+    path (the Open... button's), with the tile's frame choice: the
+    override the status line's "4D" tag rides on."""
+    import gui.gsd as gmod
     from gui import GSDTile
 
-    assert GSDTile(lambda g: None)._four_d is None
-    assert GSDTile(lambda g: None, four_d=False)._four_d is False
-    assert GSDTile(lambda g: None, four_d=True)._four_d is True
-    tile = GSDTile(lambda g: None, frame=3, four_d=True)
-    assert tile._frame == 3 and tile._four_d is True
+    path = write_gsd(tmp_path / "4d.gsd", [frame_4d()])
+    seen = []
+    real = gmod.read_frame
+
+    def spy(p, frame=-1, *, four_d=None):
+        seen.append((p, frame, four_d))
+        return real(p, frame, four_d=four_d)
+
+    monkeypatch.setattr(gmod, "read_frame", spy)
+    loaded = []
+    tile = GSDTile(loaded.append, frame=0, four_d=False)
+    tile._field, tile._note = _Recorder(), _Recorder()  # _load's two widgets
+    tile._load(path)
+    assert seen[-1] == (path, 0, False)
+    assert loaded and not loaded[-1].is4d  # forced 3D: charge unused
+
+
+class _Recorder:  # the two wx widgets _load writes to, without wx
+    def ChangeValue(self, value):
+        pass
+
+    def SetToolTip(self, value):
+        pass
+
+    def SetLabel(self, value):
+        pass

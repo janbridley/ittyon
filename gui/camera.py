@@ -115,8 +115,7 @@ class Turntable4D:
     drag turns 5 radians), and the current view matrix (its first two
     rows are the image-space screen axes)."""
 
-    def __init__(self, rate=DRAG_RATE):
-        self.rate = float(rate)
+    def __init__(self):
         self.reset()
 
     def reset(self) -> None:
@@ -127,7 +126,7 @@ class Turntable4D:
     def drag(self, dx, dy, height, view) -> None:
         """Compose one drag step: horizontal then vertical, in image
         space (`view`'s rows are the screen axes)."""
-        speed = self.rate / float(height)
+        speed = DRAG_RATE / float(height)
         right, up = np.asarray(view, np.float64)[:2, :3]
         # +w flows toward the drag: right for dx > 0, screen-down (-up)
         # for dy > 0; increments apply current-first, then horizontal,

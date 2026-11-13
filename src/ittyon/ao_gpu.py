@@ -248,6 +248,7 @@ class PixelScene:
             "tmpl": _buf(self.device, self.tmpl.tobytes(), wgpu.BufferUsage.STORAGE),
         }
         self._binds = {}      # (entry, key) -> bind group
+        self.light = None     # set by set_light below (its early-out reads it)
         self._ao_grid = None  # the light-independent AO cell list, built once
         self._ao_cands = None  # the per-body AO candidates, built once
         self.set_light(light)
@@ -259,12 +260,12 @@ class PixelScene:
         SAME light returns at once, rebuilding nothing -- the interactive
         view refreshes the tables every frame it navigates, and a 4D drag
         turns the data without turning the camera-locked key light at all
-        (13 ms of shadow grid at 100 000 bodies, for nothing)."""
-        light = np.asarray(light, np.float64)
-        light /= np.linalg.norm(light)
-        if getattr(self, "light", None) is not None and np.array_equal(
-            light, self.light
-        ):
+        (≈14 ms of shadow grid at 100 000 bodies, for nothing)."""
+        # out of place: the caller keeps its array, so the same-light test
+        # below always compares DISTINCT objects (an in-place normalize
+        # would make an aliased caller array compare equal to itself)
+        light = np.asarray(light, np.float64) / np.linalg.norm(light)
+        if self.light is not None and np.array_equal(light, self.light):
             return
         self.light = light
         pos, rb, d_cut = self._pos, self.rb_max, self.d_cut
