@@ -362,6 +362,14 @@ class Viewer:
         # the new pixel size on its own (the record's size check)
         self.canvas.request_draw()
 
+    @property
+    def settled(self) -> bool:
+        """True when no navigation is in progress -- the settle clock ran
+        out.  The gate the window's own expensive refreshes wait for, and
+        the one a pending exact frame rebuild waits for too (a rebuild
+        that costs seconds never lands mid-drag)."""
+        return time.perf_counter() - self._nav_time > SETTLE
+
     def _follow_overlays(self):
         """follow_view panels at the CURRENT view, called at the start of
         every draw: when the camera or (on a 4D window) the turn moved
@@ -599,6 +607,13 @@ class MainWindow(wx.Frame):
             1 if self._frame is None else self._frame.n_frames,
             frame=0 if self._frame is None else self._frame.frame,
         )
+        # the frame player's two-phase state: the frame whose exact
+        # rebuild pends behind an instant preview, when the last frame
+        # changed, and how long the last exact rebuild took (the choice
+        # between exact-per-frame and preview-while-playing)
+        self._pending_exact = None
+        self._frame_time = 0.0
+        self._build_secs = 0.0
         self.bar = FrameBar(self, self.player, self._player_changed)
         row = wx.BoxSizer(wx.HORIZONTAL)
         row.Add(self.canvas, 1, wx.EXPAND)
@@ -809,6 +824,9 @@ class MainWindow(wx.Frame):
             if isinstance(tile, GSDTile):
                 tile.show(frame)
         self._sync_bar()
+        # this WAS the exact rebuild: nothing cheaper pends behind it
+        self._pending_exact = None
+        self._frame_time = time.perf_counter()
         for ov in self.viewer.overlays:  # captions follow the frames
             if ov.follow_frames:
                 ov.frame_changed(frame)
@@ -849,11 +867,18 @@ class MainWindow(wx.Frame):
 
     def _play_tick(self):
         """The Viewer's draw hook (first thing in every draw): the ONE
-        place the loaded frame may change.  A target that is due is read
-        and swapped here, and while playing the next draw is requested --
-        so the counter advances on the draw loop's clock alone.  A frame
-        that takes seconds to build simply holds the counter for that
-        draw; nothing is read, built or queued ahead of the screen."""
+        place the loaded frame may change, in two phases.  The INSTANT
+        phase swaps the new frame's display buffers over the current
+        shading (`_show_frame`: a buffer rewrite, no physics) so a step,
+        a scrub or a played frame is on screen in the very draw that
+        asked for it.  The EXACT phase rebuilds the whole scene --
+        compute, PixelScene, the standing pipeline -- once the changing
+        settles (0.15 s of quiet, navigation included), and while
+        PLAYING whenever the last rebuild kept up with the rate: fast
+        scenes stay exact frame to frame, a dense 4D projection whose
+        rebuild costs seconds plays as instant previews and goes exact
+        when it pauses.  Nothing is ever read, built or queued ahead of
+        the screen -- the counter advances on the draw loop's clock."""
         if self._frame is None:
             return
         target = self.player.due_target()
@@ -866,19 +891,97 @@ class MainWindow(wx.Frame):
                 g = read_frame(
                     self._frame.path, target, four_d=self._frame.is4d
                 )
-                self._load_gsd(
-                    g, reframe=False, refresh=False
-                )  # the camera holds; computed at the current light
-            except Exception as e:  # a bad frame is content, not a crash
-                # pause and re-sync to whatever the load left behind: the
-                # counter must never run on from a frame the screen missed
-                self.player.pause()
-                self.player.reset(self._frame.n_frames, self._frame.frame)
-                self.bar.sync()
-                self._say_gsd(str(e))
+            except Exception as e:  # a bad read is content, not a crash
+                self._frame_failed(e)
                 return
-        if self.player.playing:
-            self.canvas.request_draw()  # the loop stays alive
+            if self.player.playing and self._build_secs <= max(
+                self.player.interval, 2.0 * SETTLE
+            ):  # the rebuild keeps up with the rate: exact, per frame
+                self._load_exact(g)
+            else:  # the instant preview; the exact rebuild pends
+                self._show_frame(g)
+        if self.player.playing or self._pending_exact is not None:
+            self.canvas.request_draw()  # the loop stays alive / polls on
+        if (
+            self._pending_exact is not None
+            and self.viewer.settled
+            and time.perf_counter() - self._frame_time > SETTLE
+        ):
+            g, self._pending_exact = self._pending_exact, None
+            self._load_exact(g)
+
+    def _load_exact(self, frame):
+        """The exact half of a frame change: the full `_load_gsd` rebuild,
+        timed (the measurement chooses exact-or-preview while playing)
+        and failure-safe."""
+        t0 = time.perf_counter()
+        try:
+            self._load_gsd(frame, reframe=False, refresh=False)
+        except Exception as e:  # a bad frame is content, not a crash
+            self._pending_exact = None
+            self._frame_failed(e)
+            return
+        self._build_secs = time.perf_counter() - t0
+
+    def _frame_failed(self, error):
+        """A frame that cannot be read or built: playback pauses, the
+        counter re-syncs to whatever the screen holds (it must never run
+        on from a frame the screen missed), and the error lands on the
+        GSD tile's status line."""
+        self.player.pause()
+        self.player.reset(self._frame.n_frames, self._frame.frame)
+        self.bar.sync()
+        self._say_gsd(str(error))
+
+    def _show_frame(self, frame):
+        """The instant half of a frame change: the new frame's DISPLAY
+        buffers swapped in place -- positions, sprites, the cell outline
+        -- over the CURRENT shading, possible because a trajectory's
+        frames share their counts: one buffer rewrite, no pipeline churn,
+        no physics.  The AO/shadow tables stay from the frame before it
+        (the 4D drag's own preview semantics: the geometry moves now,
+        the physics catches up), and the exact rebuild pends on
+        `_pending_exact` for the settle.  A frame whose counts moved
+        (nothing cheap about it) takes the exact rebuild at once."""
+        from .gsd import GSDTile, scene_from  # late: gsd imports this module
+
+        try:
+            scene = scene_from(
+                frame,
+                device=self.scene.device,
+                rotation=self._rotation_for(frame),
+                **self.edits.scene_kwargs(),
+            )
+            mask = self.edits.selection if self.edits is not None else None
+            if self._highlight and mask is not None and mask.any():
+                scene.set_tint(mask)  # the highlight survives the preview
+            soup, sprites = scene.soup(), scene.sprites()
+            same = (
+                len(soup) == len(self.scene.soup())
+                and len(sprites) == len(self.scene.sprites())
+            )
+        except Exception as e:  # nothing cheap about this frame
+            self._frame_failed(e)
+            return
+        if not same:
+            self._load_exact(frame)
+            return
+        self.viewer.set_buffers(
+            soup=soup,
+            sprites=sprites if len(sprites) else None,
+            capsules=scene.capsules if len(scene.capsules) else None,
+        )
+        self._frame = frame
+        self._frame_time = time.perf_counter()
+        self._pending_exact = frame
+        self.player.reset(frame.n_frames, frame.frame)
+        for tile in self.sidebar.tiles:
+            if isinstance(tile, GSDTile):
+                tile.show(frame)
+        self._sync_bar()
+        for ov in self.viewer.overlays:  # captions follow, throttled: the
+            if ov.follow_frames:  # settle's unthrottled call lands the last
+                ov.frame_changed(frame, throttle=0.1)
 
     def _sync_bar(self):
         """The transport after any load or state change: in view exactly

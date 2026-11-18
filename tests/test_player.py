@@ -5,6 +5,7 @@ server and skip without one; the state machine and the gating run
 everywhere.
 """
 
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -326,9 +327,16 @@ def _bare_window(frame):
     win = MainWindow.__new__(MainWindow)
     win._frame = frame
     win.player = Player(frame.n_frames, frame=frame.frame)
-    win.bar = SimpleNamespace(sync=lambda: None)
+    win.bar = SimpleNamespace(sync=lambda: None, IsShown=lambda: True)
     win.canvas = SimpleNamespace(request_draw=lambda: None)
+    win.Layout = lambda: None
     win.sidebar = SimpleNamespace(tiles=())
+    # the two-phase frame state, as __init__ leaves it
+    win._pending_exact = None
+    win._frame_time = 0.0
+    win._build_secs = 0.0
+    win._highlight = False  # no selection highlight without tiles
+    win.viewer = SimpleNamespace(settled=True, overlays=())
     return win
 
 
@@ -370,6 +378,137 @@ def test_a_failed_frame_pauses_and_resyncs(tmp_path, monkeypatch):
     assert not win2.player.playing
     assert win2.player.frame == 1  # the load advanced _frame; the counter agrees
     assert said and "cannot draw" in said[0]
+
+
+def test_a_step_previews_instantly_then_settles_exact(tmp_path):
+    """The two phases of a frame change, on a bare window over a real
+    trajectory and real scenes: the step's very tick swaps the new
+    frame's DISPLAY buffers in place (no set_scene, no rebuild -- the
+    instant pass), pends the exact rebuild, and once the changing
+    settles the full `_load_gsd` runs and clears the pend."""
+    pytest.importorskip("gsd.hoomd")
+    from gui import read_frame, scene_from
+    from gui.edit import SceneEdits
+
+    p = _write(tmp_path / "traj.gsd", [_frame(3, 0.0), _frame(3, 1.0)])
+    win = _bare_window(read_frame(p, 0))
+    win.edits = SceneEdits(3)
+    win.scene = scene_from(read_frame(p, 0))  # the on-screen scene
+    swaps, scenes = [], []
+    win.viewer = SimpleNamespace(
+        settled=True,
+        overlays=(),
+        set_buffers=lambda **kw: swaps.append(kw),
+        set_scene=lambda *a, **kw: scenes.append(a),
+        light=np.eye(3) @ (0.0, 0.0, 1.0),
+    )
+    win._load_gsd = lambda frame, **kw: (
+        scenes.append(frame),  # the exact rebuild, recorded
+        setattr(win, "_pending_exact", None),
+        setattr(win, "_frame", frame),
+        setattr(win, "_frame_time", time.perf_counter()),
+    )
+
+    win.player.step(1)  # a paused step: the instant path
+    win._play_tick()
+    assert len(swaps) == 1 and not scenes  # NO rebuild: buffers only
+    assert "soup" in swaps[0] or "sprites" in swaps[0]
+    assert win._pending_exact is not None  # the exact half pends
+    assert win._frame.frame == 1  # ... while the screen already shows it
+    assert win.player.frame == 1
+
+    win._frame_time = 0.0  # the burst went quiet (and the view settled)
+    win._play_tick()
+    assert scenes and win._pending_exact is None  # the exact rebuild ran
+    assert not win.player.playing
+
+
+def test_playing_stays_exact_while_the_rebuild_keeps_up(tmp_path):
+    """While PLAYING, a rebuild that fits the rate is exact, per frame --
+    no preview, no pend; the measurement comes from the last one."""
+    pytest.importorskip("gsd.hoomd")
+    from gui import read_frame
+
+    p = _write(tmp_path / "traj.gsd", [_frame(3, 0.0), _frame(3, 1.0)])
+    win = _bare_window(read_frame(p, 0))
+    win._build_secs = 0.001  # the last rebuild was quick
+    exact = []
+    win._show_frame = lambda g: exact.append("preview")  # must NOT run
+    win._load_gsd = lambda g, **kw: exact.append(g.frame)
+    win.player.toggle()
+    win._play_tick()
+    assert exact == [1]  # the exact path, frame 1, no preview
+
+
+def test_a_slow_rebuild_plays_previews(tmp_path):
+    """... and one that cannot keep up with the rate plays as instant
+    previews (the dense-4D case), the exact rebuild pending behind
+    them until playback pauses."""
+    pytest.importorskip("gsd.hoomd")
+    from gui import read_frame
+
+    p = _write(tmp_path / "traj.gsd", [_frame(3, 0.0), _frame(3, 1.0)])
+    win = _bare_window(read_frame(p, 0))
+    win._build_secs = 30.0  # seconds: no keeping up at any rate
+    previews = []
+    win._show_frame = lambda g: previews.append(g.frame)
+    win._load_gsd = lambda g, **kw: previews.append("EXACT")  # must NOT run
+    win.player.toggle()
+    win._play_tick()
+    assert previews == [1]  # the preview; the exact half pends
+
+
+def test_a_step_lands_instantly_on_the_viewer(tmp_path, device):
+    """The instant pass on a REAL Viewer, end to end: the draw a step
+    asks for already shows the new frame -- set_buffers alone, the
+    7 ms class, no rebuild -- the exact rebuild pends behind it, and
+    the settle lands it (the shading refines)."""
+    rendercanvas = pytest.importorskip("rendercanvas.offscreen")
+    pytest.importorskip("gsd.hoomd")
+    import ittyon
+    from gui import Viewer, read_frame, scene_from
+    from gui.edit import SceneEdits
+
+    p = _write(tmp_path / "traj.gsd", [_frame(9, 0.0), _frame(9, 4.0)])
+    g0 = read_frame(p, 0)
+    scene0 = scene_from(g0, device=device)
+    sprites = scene0.sprites()
+    light = ittyon.key_light_dir(OrbitCamera(1.0, 1.0, AZ0, EL0).view())
+    canvas = rendercanvas.OffscreenRenderCanvas(size=(128, 128))
+    viewer = Viewer(scene0.soup(), *scene0.compute(light),
+                    shadows=scene0.shadows, pixels=scene0.pixel,
+                    sprites=sprites, canvas=canvas, device=device)
+    canvas.draw()
+    img0 = canvas.draw()
+    win = _bare_window(g0)
+    win.edits = SceneEdits(len(g0.pos))
+    win.scene = scene0
+    win.viewer = viewer
+    win.canvas = canvas
+    exact = []
+
+    def load_exact(g, **_kw):  # the full rebuild, recorded
+        exact.append(g.frame)
+        scene = scene_from(g, device=device)
+        viewer.set_scene(scene.soup(), *scene.compute(viewer.light),
+                         shadows=scene.shadows, pixels=scene.pixel,
+                         sprites=scene.sprites(), reframe=False,
+                         refresh=False)
+        win.scene = scene
+        win._pending_exact = None
+        win._frame_time = time.perf_counter()
+
+    win._load_gsd = load_exact
+    viewer.tick = win._play_tick
+    win.player.step(1)
+    img1 = canvas.draw()  # THE asking draw
+    assert (img1 != img0).any()  # the new frame is already on screen
+    assert exact == []  # ... without one rebuild
+    assert win._pending_exact is not None
+    win._frame_time = 0.0  # the burst settled, the view quiet
+    canvas.draw()
+    assert exact == [1]  # the exact rebuild ran
+    assert win._pending_exact is None
 
 
 class Harness:
@@ -499,12 +638,17 @@ class _Entry:
 
 class _Slider:
     value, high = 0, 1
+    sets = 0  # SetValue calls (a dragging native slider must hear none)
 
     def GetValue(self):
         return self.value
 
     def SetValue(self, value):
+        self.sets += 1
         self.value = value
+
+    def GetMax(self):
+        return self.high
 
     def SetMax(self, high):
         self.high = high
@@ -661,6 +805,26 @@ def test_the_frame_entry_jumps_clips_and_reverts():
     bar._commit()
     assert p.target == 0 and bar._entry.text == "1"
     assert changes == [None] * 3  # the garbage commanded nothing
+
+
+def test_sync_never_touches_an_unchanged_slider():
+    """A scrub in flight must not hear from the bar: SetMax and SetValue
+    only run when the range or the target actually CHANGED (a native
+    slider being dragged fights a programmatic one -- the thumb snaps,
+    tracking ends, the scrub sticks)."""
+    p = Player(9, frame=3)
+    bar = _bare_bar(p)
+    bar.sync()
+    first = bar._slider.sets
+    bar.sync()  # nothing moved: the slider hears nothing at all
+    bar.sync()
+    assert bar._slider.sets == first
+    p.step(1)  # the target moved: exactly one SetValue
+    bar.sync()
+    assert bar._slider.sets == first + 1
+    p.reset(4, 0)  # the trajectory shrank: SetMax, and the value follows
+    bar.sync()
+    assert bar._slider.high == 3 and bar._slider.sets == first + 2
 
 
 def test_sync_leaves_an_edit_in_progress_alone():

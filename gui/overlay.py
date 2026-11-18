@@ -25,6 +25,7 @@ percentages.
 """
 
 import re
+import time
 
 import numpy as np
 
@@ -123,6 +124,7 @@ class Overlay:
         self.rotation = None  # the 4D rotation, None off a 4D window
         self.version = 0  # the engine's upload key: bumped per rasterization
         self._cache = {}  # (w, h) -> (version, pixels), the last few sizes
+        self._rendered_at = 0.0  # perf_counter of the last rasterization
 
     # ------------------------------------------------------------- the box
     def pixel_box(self, width, height):
@@ -151,10 +153,17 @@ class Overlay:
         every load)."""
         self._cache.clear()
 
-    def frame_changed(self, frame) -> None:
+    def frame_changed(self, frame, throttle: float = 0.0) -> None:
         """A trajectory frame loaded (`follow_frames`): the panel reads
-        it as `.frame` and re-rasterizes at the next draw."""
+        it as `.frame` and re-rasterizes at the next draw -- unless it
+        rasterized within `throttle` seconds, the rapid-scrub setting
+        (a fast burst of frame previews does not pay for a card per
+        event; the load that ends the burst passes no throttle and
+        always lands the final state)."""
         self.frame = frame
+        now = time.perf_counter()
+        if throttle and self._rendered_at and now - self._rendered_at < throttle:
+            return
         self.mark_stale()
 
     def record(self, width, height):
@@ -174,6 +183,7 @@ class Overlay:
                     f"an (H, W, 4) buffer of that size, got {pixels.shape}"
                 )
             self.version += 1  # the engine's upload key for these bytes
+            self._rendered_at = time.perf_counter()
             entry = (self.version, pixels)
             self._cache[(w, h)] = entry
             if len(self._cache) > 4:  # the oldest size gives way

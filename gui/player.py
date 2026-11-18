@@ -392,13 +392,20 @@ class FrameBar(wx.Panel):
     def sync(self):
         """Push the player onto the widgets: the slider and the frame
         entry at `target`, the play button's glyph (and its hidden label)
-        at `playing`.  Fires no events, and never touches the entry while
-        the user edits it."""
+        at `playing`.  Fires no events, never touches the entry while
+        the user edits it, and leaves the slider ALONE unless something
+        actually changed -- a native slider being dragged fights a
+        programmatic SetMax or SetValue (the thumb snaps, tracking
+        ends), and a scrub in flight must not hear about the frame it
+        already left."""
         if self._slider is None:
             return
         p = self.player
-        self._slider.SetMax(max(1, p.n_frames - 1))
-        self._slider.SetValue(p.target)
+        high = max(1, p.n_frames - 1)
+        if self._slider.GetMax() != high:
+            self._slider.SetMax(high)
+        if self._slider.GetValue() != p.target:
+            self._slider.SetValue(p.target)
         if not self._entry.HasFocus():  # a number being typed stays typed
             self._entry.ChangeValue(str(p.target + 1))
         if p.playing != self._shown_playing:  # swap the glyph, same size
