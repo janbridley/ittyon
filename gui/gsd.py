@@ -488,9 +488,12 @@ class GSDTile(Tile):
     (`GSDFrame.counts`) or the read error.  A read error stays on that
     line: a bad file never closes the window (`MainWindow` wires
     `on_load` to `MainWindow.load`, which swaps the scene into the live
-    window).  `frame` is the frame a newly opened file loads (default -1,
+    window).  `frame` is the frame a NEWLY OPENED file loads (default -1,
     the last; a multi-frame file says so in the tooltip -- `view_gsd
-    (frame=k)` or a custom tile steps them), and `four_d` is
+    (frame=k)` or a custom tile steps them) -- it stays the constructor's
+    choice for every new file, and only RE-OPENING the loaded file
+    continues at the frame the window is showing; a shorter trajectory
+    never inherits a longer one's index.  `four_d` is
     `read_frame`'s dimension override (None = infer from the data;
     True/False force one) for the files the inference cannot know.  The
     status line says "4D" when the loaded frame was read 4D, so the mode
@@ -508,6 +511,7 @@ class GSDTile(Tile):
         self._frame = int(frame)  # the frame a NEWLY opened file loads
         self._four_d = four_d  # read_frame's dimension override (None = infer)
         self._path = None  # the loaded file (Path)
+        self._shown = None  # the frame that file is showing (reload only)
         self._last_dir = None  # where the last Open started
 
     def build(self, parent):
@@ -545,16 +549,22 @@ class GSDTile(Tile):
         self._load(path)
 
     def _load(self, path, frame=None):
-        """Read `path` (at `frame`; None = the constructor's default, the
-        last frame) and announce the GSDFrame; every failure lands on the
-        status line."""
+        """Read `path` and announce the GSDFrame; every failure lands on
+        the status line.  The frame: `frame` when given, else the SHOWN
+        frame when the SAME file is opened again (a reload continues
+        where the window stands -- playback, a scrub), else the
+        constructor's default for a NEWLY OPENED file (the last frame).
+        The previous file's index never leaks into a new one -- a shorter
+        trajectory once read 'frame out of range' and never opened."""
+        path = Path(path)
+        if frame is None:
+            frame = self._frame
+            if path == self._path and self._shown is not None:
+                frame = self._shown  # the same file: where it stands
         try:
-            g = read_frame(
-                path, self._frame if frame is None else frame,
-                four_d=self._four_d,
-            )
+            g = read_frame(path, frame, four_d=self._four_d)
         except Exception as e:  # a bad file is content, not a crash
-            self._field.ChangeValue(f"cannot read {Path(path).name}")
+            self._field.ChangeValue(f"cannot read {path.name}")
             self._field.SetToolTip("")
             self._note.SetLabel(str(e)[:120])
             return
@@ -567,8 +577,10 @@ class GSDTile(Tile):
         name, the frame tooltip, the body counts -- without reading
         anything.  The state a play/pause/step load leaves behind: the
         window's transport player swaps frames through its own read, and
-        calls this so the tile keeps step with the screen."""
-        self._path, self._frame = g.path, g.frame
+        calls this so the tile keeps step with the screen.  The SHOWN
+        frame is kept separately from the constructor's open default:
+        only a reload of the SAME file continues at it."""
+        self._path, self._shown = g.path, g.frame
         self._field.ChangeValue(g.path.name)
         self._field.SetToolTip(f"{g.path} -- frame {g.frame + 1}/{g.n_frames}")
         self._note.SetLabel(

@@ -404,3 +404,42 @@ def test_gsd_tile_frame_choice(sidebar, tmp_path):
     tile2 = sidebar.add(GSDTile(got.append, frame=0))
     tile2._load(p)
     assert got[-1].frame == 0
+
+
+def test_a_new_file_never_inherits_the_old_frames_index(tmp_path):
+    """Opening a trajectory once one is loaded: a NEW file opens at the
+    constructor's frame (the last), never at the index the previous file
+    happened to stand at -- a shorter trajectory once read 'frame out of
+    range' and never opened -- and re-opening the LOADED file continues
+    at the frame the window is showing.  Driven over fake widgets, so the
+    regression runs headless."""
+    class _Field:
+        value, tip = "", ""
+
+        def ChangeValue(self, v):
+            self.value = v
+
+        def SetToolTip(self, t):
+            self.tip = t
+
+    class _Note:
+        label = ""
+
+        def SetLabel(self, l):
+            self.label = l
+
+    long = two_frame_file(tmp_path / "long.gsd")
+    short = write_gsd(tmp_path / "short.gsd", [mixed_frame()])
+    got = []
+    tile = GSDTile(got.append)
+    tile._field, tile._note = _Field(), _Note()
+    tile._load(long, 1)  # the window stands at the SECOND of the two
+    assert got[-1].frame == 1
+    tile._load(short)  # a NEW, single-frame file: its own last frame
+    assert got[-1].frame == 0
+    assert tile._field.value == "short.gsd"  # it OPENED, no error line
+    tile._load(short)  # re-opening the loaded file: where it stands
+    assert got[-1].frame == 0
+    tile._load(long, 1)
+    tile._load(long)  # ... and a reload follows the shown frame
+    assert got[-1].frame == 1
