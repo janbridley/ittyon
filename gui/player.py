@@ -422,6 +422,19 @@ class FrameBar(wx.Panel):
             self._of.SetLabel(of)
             self.Layout()  # the counter text changed its width: re-flow
 
+    def error(self, message):
+        """A refused frame change, said WHERE IT HAPPENED: the counter's
+        place shows a short reason (clipped -- the full text is on the
+        GSD tile) and the frame entry's tooltip carries it whole, until
+        the next sync clears the line.  A jump the reader refuses (an
+        empty frame -- a delta-encoding artifact some writers leave as
+        frame 0) otherwise reads as the bar ignoring you."""
+        if self._of is None:
+            return
+        self._of.SetLabel(str(message).split(": ", 1)[-1][:28] or "refused")
+        self._entry.SetToolTip(str(message)[:240])
+        self._of.SetToolTip(str(message)[:240])
+
     # ------------------------------------------------------------ the acts
     def _toggle(self):
         self.player.toggle()

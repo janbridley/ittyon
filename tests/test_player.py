@@ -327,7 +327,8 @@ def _bare_window(frame):
     win = MainWindow.__new__(MainWindow)
     win._frame = frame
     win.player = Player(frame.n_frames, frame=frame.frame)
-    win.bar = SimpleNamespace(sync=lambda: None, IsShown=lambda: True)
+    win.bar = SimpleNamespace(sync=lambda: None, IsShown=lambda: True,
+                              error=lambda _m: None)
     win.canvas = SimpleNamespace(request_draw=lambda: None)
     win.Layout = lambda: None
     win.sidebar = SimpleNamespace(tiles=())
@@ -338,6 +339,38 @@ def _bare_window(frame):
     win._highlight = False  # no selection highlight without tiles
     win.viewer = SimpleNamespace(settled=True, overlays=())
     return win
+
+
+def test_a_refused_frame_is_rung_and_explained(tmp_path, monkeypatch):
+    """A trajectory whose FIRST frame is EMPTY (a delta-encoding artifact
+    some writers leave -- the repo's own 4D file carries one): clicking
+    the slider's start or entering frame 1 targets it, the reader refuses
+    it, and the refusal must be LOUD -- paused, the counter back at the
+    on-screen frame, the reason rung onto the bar and the GSD tile --
+    not a silent no-op that reads as the bar ignoring you."""
+    gh = pytest.importorskip("gsd.hoomd")
+    from gui import read_frame
+
+    empty = gh.Frame()  # N defaults to 0: no particles at all
+    p = _write(tmp_path / "traj.gsd", [empty, _frame(3, 0.0), _frame(3, 1.0)])
+    with pytest.raises(ValueError, match="no particles"):
+        read_frame(p, 0)  # what the reader says about it
+
+    win = _bare_window(read_frame(p, 1))  # the window stands at frame 1
+    errors = []
+    win.bar = SimpleNamespace(
+        sync=lambda: None, IsShown=lambda: True,
+        error=errors.append,
+    )
+    rung = []
+    monkeypatch.setattr("gui.window.wx.Bell", lambda: rung.append(1))
+    win.player.seek(0)  # the slider's very start / the box's "0"
+    win._play_tick()  # the asking draw
+    assert not win.player.playing
+    assert win.player.frame == 1  # the counter never left the screen
+    assert rung == [1]  # rung
+    assert errors and "no particles" in errors[0]  # and said on the bar
+    assert win._pending_exact is None  # nothing pends behind a refusal
 
 
 def test_a_failed_frame_pauses_and_resyncs(tmp_path, monkeypatch):

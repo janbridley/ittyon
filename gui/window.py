@@ -14,6 +14,7 @@ right, one wx frame around both.  `view()` is the one-liner that binds a
 scene (gui.scene.Scene) and opens it.
 """
 
+import contextlib
 import time
 
 import numpy as np
@@ -926,11 +927,17 @@ class MainWindow(wx.Frame):
     def _frame_failed(self, error):
         """A frame that cannot be read or built: playback pauses, the
         counter re-syncs to whatever the screen holds (it must never run
-        on from a frame the screen missed), and the error lands on the
-        GSD tile's status line."""
+        on from a frame the screen missed), the reason is RUNG and shown
+        on the transport bar (a refused jump otherwise reads as the bar
+        ignoring you -- the classic case is a trajectory whose FIRST
+        frame is empty, a delta-encoding artifact some writers leave),
+        and the full text lands on the GSD tile's status line."""
         self.player.pause()
         self.player.reset(self._frame.n_frames, self._frame.frame)
         self.bar.sync()
+        self.bar.error(str(error))
+        with contextlib.suppress(Exception):  # a bellless embed still works
+            wx.Bell()  # instant feedback: the jump was refused
         self._say_gsd(str(error))
 
     def _show_frame(self, frame):
