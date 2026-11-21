@@ -22,14 +22,15 @@ This example is the 4D reader's whole surface:
     default    an offscreen PNG at a chosen vantage through the same
                Scene binding the window uses (gui.scene_from(rotation=)
                + Scene4D.render): exact projected AO + shadows, the
-               tesseract cell outline, zoomToBox framing -- with a
-               matplotlib annotation card composited over the corner
-               (the overlay interface's showcase; --no-overlay drops it)
+               tesseract cell outline, zoomToBox framing -- with a compact
+               stage-orientation readout composited over the top-right
+               corner (the overlay interface's showcase; --no-overlay
+               drops it)
     --view     the interactive window: drag orbits, the wheel zooms, and
                SHIFT-drag TURNS THE FOURTH DIMENSION (the projection
                follows at full frame rate, the per-pixel physics settles
-               when you let go); the card follows playback and stepping,
-               and the Overlays tile shows/hides and resizes it
+               when you let go); the readout follows the live turn, and
+               the Overlays tile shows/hides and resizes it
     --xw 45    start a 45-degree turn through w in the (x, w) plane
                (--yw/--zw too: the stateless way to pick a hyperplane;
                the window's turntable then works incrementally)
@@ -43,7 +44,7 @@ Usage (wx and gsd live in the `view` dependency group):
     python ... --xw 45 --yw 10                             # a starting vantage
     python ... --alpha 0=0.05                              # ghost a type
     python ... --no-box                                    # no cell outline
-    python ... --no-overlay                                # no annotation card
+    python ... --no-overlay                                # no orientation readout
     python ... --three-d                                   # force the 3D read
     python ... --view                                      # SHIFT-drag through w
     python ... --view --pick                               # dialog -> window
@@ -72,78 +73,35 @@ from gui import (  # noqa: E402
 
 DATA = Path(__file__).resolve().parents[2] / "four-dimensional-hypercubes.gsd"
 PLANES = {"xw": (1.0, 0.0, 0.0), "yw": (0.0, 1.0, 0.0), "zw": (0.0, 0.0, 1.0)}
-CARD_BOX = (0.665, 0.665, 0.315, 0.315)  # the top-right corner card
+READOUT_BOX = (0.62, 0.90, 0.37, 0.09)  # the top-right corner readout
 
 
-def card(frame, rotation, box=CARD_BOX):
-    """The annotation card: a transparent matplotlib panel in the corner
-    naming the file, the frame, the per-type body counts (the reader's
-    own palette) and the dropped w direction -- the OPENING vantage in a
-    PNG, the LIVE turn in the window (the panel follows the view).  It
-    follows the trajectory too (`follow_frames`): `make_fig` reads the
-    overlay's own `.frame` and `.rotation`, so in the window the card
-    re-rasterizes at every frame the player loads and every settled turn,
-    and in a PNG it renders once.  Every measure is a fraction of the
-    panel's own pixels, so the card is the same card at any window size."""
+def stage_orientation(rotation, box=READOUT_BOX):
+    """Show the dropped-w direction and the current double versor."""
 
     def draw(fig, ov):
-        from matplotlib.lines import Line2D
+        from matplotlib.patches import Rectangle
 
-        from gui import type_colors
-
-        f = ov.frame if ov.frame is not None else frame
-        # the live turn while a window reports it, the opening vantage
-        # while none has (a PNG render, a plain 3D window)
         turn = ov.rotation if ov.rotation is not None else rotation
         drop = turn.inverted().rotate((1.0, 0.0, 0.0, 0.0))
-        counts = np.bincount(f.tindex, minlength=f.n_types)
-        palette = type_colors(f.n_types)
-        # font POINTS from pixel targets: pt * dpi / 72 = px, and the
-        # panel's pixel size is the figure's inches times its dpi
-        hpx = fig.get_figheight() * fig.dpi
-        wpx = fig.get_figwidth() * fig.dpi
-
-        def pt(px):  # a pixel target -> font points (pt * dpi / 72 = px)
-            return px * 72.0 / fig.dpi
-
-        def clip(text, size_px):  # truncate past the panel's right edge
-            if len(text) * 0.63 * size_px < wpx:
-                return text
-            return text[: max(4, int(wpx / (0.63 * size_px)) - 1)] + "..."
-
-        fig.patch.set_alpha(0.0)  # a transparent card over the render
-        ax = fig.add_axes((0.0, 0.0, 1.0, 1.0))
-        ax.set_facecolor((1.0, 1.0, 1.0, 0.82))
-        for spine in ax.spines.values():
-            spine.set_alpha(0.35)
-        ax.set(xticks=[], yticks=[], xlim=(0.0, 1.0), ylim=(0.0, 1.0))
-        sizes = (0.105, 0.075, 0.060, 0.068)  # of the panel's height, px
-        lines = [
-            (clip(f.path.name, sizes[0] * hpx), sizes[0], "bold", "normal"),
-            (clip(f"{len(f.pos)} spheres -- frame {f.frame + 1}/{f.n_frames}",
-                  sizes[1] * hpx), sizes[1], "normal", "normal"),
-            ("dropped w (w,x,y,z)", sizes[2], "normal", "italic"),
-            (clip("  ".join(f"{c:+.3f}" for c in drop), sizes[3] * hpx),
-             sizes[3], "normal", "normal"),
-        ]
-        y = 0.94
-        for text, size, weight, style in lines:
-            ax.text(0.05, y, text, fontsize=pt(size * hpx), weight=weight,
-                    style=style, va="top", family="monospace")
-            y -= size / 0.105 * 0.20
-        ax.legend(
-            [Line2D([], [], color=palette[i], marker="o", linestyle="",
-                    markersize=0.35 * pt(sizes[1] * hpx))
-             for i in range(f.n_types) if counts[i]],
-            [f"{f.type_names[i]}  {counts[i]}" for i in range(f.n_types)
-             if counts[i]],
-            loc="lower left", frameon=False, fontsize=pt(0.064 * hpx),
-            bbox_to_anchor=(0.04, 0.02), handletextpad=0.2,
-        )
+        direction = "(w,x,y,z) = " + " ".join(f"{c:+.3f}" for c in drop)
+        versor = (f"q_l {' '.join(f'{c:+.2f}' for c in turn.q_l)}  "
+                  f"q_r {' '.join(f'{c:+.2f}' for c in turn.q_r)}")
+        width, height = fig.get_size_inches()
+        fig.patch.set_alpha(0)
+        fig.patches.append(Rectangle(
+            (0.01, 0.12), 0.98, 0.76, transform=fig.transFigure,
+            color=(1, 1, 1, 0.6), linewidth=0,
+        ))
+        for text, y, scale, color in (
+            (direction, 0.67, 0.30, "black"), (versor, 0.33, 0.24, "0.35")
+        ):
+            size = min(scale * height, 0.94 * width / (0.63 * len(text)))
+            fig.text(0.03, y, text, fontsize=72 * size, va="center",
+                     family="monospace", color=color)
 
     return matplotlib_overlay(
-        draw, box=box, dpi=260, name="annotation",
-        follow_frames=True, follow_view=True,
+        draw, box=box, dpi=260, name="stage orientation", follow_view=True,
     )
 
 
@@ -212,7 +170,7 @@ def main(argv=None):
     p.add_argument("--no-box", dest="box", action="store_false",
                    help="omit the projected tesseract cell outline")
     p.add_argument("--no-overlay", dest="overlay", action="store_false",
-                   help="omit the annotation card (on by default)")
+                   help="omit the stage-orientation readout (on by default)")
     args = p.parse_args(argv)
     turned = any(getattr(args, n) for n in PLANES)
 
@@ -256,7 +214,7 @@ def main(argv=None):
             box=args.box,
             rotation=rotation,
             four_d=args.four_d,
-            overlays=[card(g, rotation)] if args.overlay else None,
+            overlays=[stage_orientation(rotation)] if args.overlay else None,
             tiles=False if args.no_sidebar else None,
         )
         return 0
@@ -265,10 +223,10 @@ def main(argv=None):
         g, alphas=alphas, box=args.box, rotation=rotation
     )
     view, vfov = camera(g, scene, args.width, args.height)
-    the_card = [card(g, rotation)] if args.overlay else None
+    the_readout = [stage_orientation(rotation)] if args.overlay else None
     img = scene.render(view, vfov, args.width, args.height,
                        opaque_bg=args.opaque,
-                       overlays=overlay_records(the_card, args.width,
+                       overlays=overlay_records(the_readout, args.width,
                                                 args.height))
     ittyon.write_png(args.out, img)
     covered = (img[..., 3] > 0).mean()

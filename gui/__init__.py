@@ -42,7 +42,13 @@ from .overlay import (
 from .player import DEFAULT_FPS, FrameBar, Player
 from .scene import Scene, Scene4D
 from .sidebar import Sidebar, TileFrame, Units
-from .tiles import RenderTile, TextTile, Tile
+from .statepoint import (
+    StatepointTile,
+    format_statepoint_value,
+    read_statepoint,
+    statepoint_overlay,
+)
+from .tiles import CheckTile, RenderTile, TextTile, Tile
 from .versor import DoubleVersor
 from .window import MODE, SETTLE, MainWindow, Viewer, ensure_app, view
 
@@ -54,6 +60,7 @@ __all__ = [
     "MODE",
     "SETTLE",
     "WHEEL_RATE",
+    "CheckTile",
     "DoubleVersor",
     "ExpressionSelectionTile",
     "FrameBar",
@@ -70,6 +77,7 @@ __all__ = [
     "Scene4D",
     "SceneEdits",
     "Sidebar",
+    "StatepointTile",
     "TextTile",
     "Tile",
     "TileFrame",
@@ -78,12 +86,15 @@ __all__ = [
     "Viewer",
     "ensure_app",
     "evaluate",
+    "format_statepoint_value",
     "matplotlib_overlay",
     "overlay_records",
     "parse_percent",
     "pick_gsd",
     "read_frame",
+    "read_statepoint",
     "scene_from",
+    "statepoint_overlay",
     "type_colors",
     "view",
     "view_gsd",

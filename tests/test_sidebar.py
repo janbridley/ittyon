@@ -183,3 +183,22 @@ def test_custom_tile_subclass(sidebar):
     tile._click(None)
     tile._click(None)
     assert tile.count == 2 and tile.window.GetLabel() == "2"
+
+
+def test_4d_png_name_and_outline():
+    from types import SimpleNamespace
+
+    from gui import DoubleVersor, MainWindow, RenderTile
+
+    win = MainWindow.__new__(MainWindow)
+    win.scene = SimpleNamespace(rotation=DoubleVersor.simple((1, 0, 0), 0.5),
+                                render=lambda *args, **kwargs: kwargs["capsules"])
+    win.viewer = SimpleNamespace(cam=SimpleNamespace(view=lambda: None, vfov=1),
+                                 overlays=(), outline=False)
+    tile = RenderTile(win._render_png, filename=win._render_stem)
+    assert tile.default_name(640, 480) == "ittyon_0.878_-0.479_0.000_0.000_640x480.png"
+    assert len(win._render_png(640, 480)) == 0
+    win.viewer.outline = True
+    assert win._render_png(640, 480) is None
+    win.scene.rotation = None
+    assert tile.default_name(640, 480) == "ittyon_640x480.png"

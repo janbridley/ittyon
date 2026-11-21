@@ -94,6 +94,29 @@ class TextTile(Tile):
             self.window.Wrap(max(int(width), 32))
 
 
+class CheckTile(Tile):
+    """A checkbox with a callback and state that survives a remount."""
+
+    def __init__(self, label, on_toggle, checked=False, title=None):
+        super().__init__(title)
+        self._label = label
+        self._on_toggle = on_toggle
+        self.checked = bool(checked)
+
+    def build(self, parent):
+        import wx
+
+        box = wx.CheckBox(parent, label=self._label)
+        box.SetValue(self.checked)
+        box.Bind(wx.EVT_CHECKBOX, self._on_check)
+        return box
+
+    def _on_check(self, event):
+        self.checked = event.IsChecked()
+        if self._on_toggle is not None:
+            self._on_toggle(self.checked)
+
+
 class RenderTile(Tile):
     """Render-to-PNG controls: two text boxes for the resolution and one
     button that renders through the callable given at construction and
@@ -104,7 +127,8 @@ class RenderTile(Tile):
     the sizes, asks for a destination (wx.FileDialog, save mode, overwrite
     prompt; cancelling the dialog cancels the render), writes the file
     through `ittyon.write_png` (stdlib) and reports the outcome on a
-    one-line status label inside the tile."""
+    one-line status label. `filename` may be a callable that returns the
+    current stem when the save dialog opens."""
 
     LO, HI = 1, 16384  # sane pixel-count bounds for both text boxes
 
@@ -112,8 +136,12 @@ class RenderTile(Tile):
         super().__init__(title)
         self._render = render
         self._size = (int(size[0]), int(size[1]))
-        self._stem = Path(filename).stem or "ittyon"
+        self._filename = filename if callable(filename) else Path(filename).stem
         self._last_dir = None
+
+    def default_name(self, w, h) -> str:
+        stem = self._filename() if callable(self._filename) else self._filename
+        return f"{stem or 'ittyon'}_{w}x{h}.png"
 
     @staticmethod
     def parse_resolution(width_text, height_text, lo=LO, hi=HI):
@@ -197,7 +225,7 @@ class RenderTile(Tile):
             self.window,
             "Save render as",
             defaultDir=self._last_dir or str(Path.cwd()),
-            defaultFile=f"{self._stem}_{w}x{h}.png",
+            defaultFile=self.default_name(w, h),
             wildcard="PNG image (*.png)|*.png",
             style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
         )

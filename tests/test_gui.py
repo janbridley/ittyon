@@ -392,3 +392,27 @@ def test_view_hands_the_gsd_frame_to_the_window(monkeypatch, rng, tmp_path):
     view(g.pos, g.quat, g.tindex, g.templates, [(0.5, 0.5, 0.5)],
          gsd_frame=g, device=None)
     assert seen[-1] is g
+
+
+def test_cell_outline_follows_capsule_updates(monkeypatch):
+    from types import SimpleNamespace
+
+    shown = []
+    monkeypatch.setattr("gui.window.Raster", lambda *args, **kw:
+                        SimpleNamespace(set_capsules=shown.append))
+    viewer = Viewer.__new__(Viewer)
+    viewer._outline = True
+    viewer._light_scale, viewer._sky, viewer.device = 1, 0, None
+    viewer.canvas = SimpleNamespace(request_draw=lambda: None)
+    viewer.raster = viewer._raster([], [], [], capsules=[1])
+
+    viewer.set_outline(False)
+    viewer.set_buffers(capsules=[2])
+    assert len(shown) == 1 and len(shown[0]) == 0
+    viewer.set_outline(True)
+    assert shown[-1] == [2]
+
+    viewer.raster = viewer._raster([], [], [])
+    viewer.set_outline(False)
+    viewer.set_outline(True)
+    assert len(shown[-1]) == 0

@@ -25,6 +25,7 @@ from ittyon import (
     AO_LIGHT_SCALE,
     AO_SKY,
     BG,
+    CAPSULE_DTYPE,
     Raster,
     fit_vfov,
     get_device,
@@ -39,9 +40,11 @@ from .overlay import OverlayTile, overlay_records
 from .player import FrameBar, Player
 from .scene import Scene
 from .sidebar import Sidebar
-from .tiles import RenderTile
+from .statepoint import StatepointTile, read_statepoint, statepoint_overlay
+from .tiles import CheckTile, RenderTile
 
 SETTLE = 0.15  # s without navigation before shadows are refreshed
+_NO_CAPSULES = np.empty(0, dtype=CAPSULE_DTYPE)
 
 
 def _viewer_buffers(scene, az=AZ0, el=EL0):
@@ -134,13 +137,16 @@ class Viewer:
         shading constants; `pixels` builds the spheres' PixelScene at the
         CURRENT camera-locked key light."""
         n_sprites = 0 if sprites is None else len(sprites)
-        return Raster(
+        raster = Raster(
             soup, occ, S, light_scale=self._light_scale, sky=self._sky,
             edges=edges, device=self.device,
             sprites=sprites if n_sprites else None,
-            capsules=capsules,
+            capsules=capsules if self._outline else None,
             pixel=pixels(key_light_dir(self.cam.view())) if pixels else None,
         )
+
+        self._capsules = capsules
+        return raster
 
     def __init__(
         self,
@@ -187,6 +193,7 @@ class Viewer:
         )
         self._shadows = shadows
         self._pixels = pixels  # -> PixelScene at the light (sphere scenes)
+        self._outline = True
         # the secondary turntable lives HERE, not in the scene: it survives
         # every scene swap (MainWindow builds the new scene at its rotation,
         # like az/el survive a file load), and no `fourd` leaves this Viewer
@@ -401,6 +408,20 @@ class Viewer:
                 ov.mark_stale()
 
     @property
+    def outline(self) -> bool:
+        return self._outline
+
+    def set_outline(self, on: bool) -> None:
+        """Show or hide the scene's capsules."""
+        on = bool(on)
+        if on == self._outline:
+            return
+        self._outline = on
+        capsules = self._capsules if on else None
+        self.raster.set_capsules(_NO_CAPSULES if capsules is None else capsules)
+        self.canvas.request_draw()
+
+    @property
     def light(self):
         """The camera-locked key light at the current camera (what _draw
         shades with; OVITO's headlight turns with the view)."""
@@ -430,7 +451,9 @@ class Viewer:
         if sprites is not None:
             self.raster.set_sprites(sprites)
         if capsules is not None:
-            self.raster.set_capsules(capsules)
+            self._capsules = capsules
+            if self._outline:
+                self.raster.set_capsules(capsules)
         if pixel is not None:
             self.raster.set_pixel(pixel)
         self.canvas.request_draw()
@@ -557,7 +580,7 @@ class MainWindow(wx.Frame):
 
     `scene` (gui.scene.Scene) supplies the buffers and dispatches;
     `tiles` picks the sidebar's content: None installs the standard set
-    (GSDTile + RenderTile, wired to the window), a list of Tile objects
+    (GSD, Render, Cell, Overlays, and Statepoint), a list of Tile objects
     is mounted as given, an empty list leaves just the pair below.  In
     EVERY case the Expression Selection / Modify Property pair rides
     along too (appended when the list omits it -- the standing
@@ -565,7 +588,9 @@ class MainWindow(wx.Frame):
     `frame` (optional) is the `gui.gsd.GSDFrame` the scene was built from
     -- the loaded frame the expression cells and edits read (view_gsd
     passes it; a scene with no GSD data behind it leaves those tiles
-    waiting for a file).  `sidebar_width` is pixels, or None (default)
+    waiting for a file). A signac statepoint beside the trajectory can
+    be displayed as an overlay.
+    `sidebar_width` is pixels, or None (default)
     for the font-derived width (30 monospace characters,
     gui.sidebar.WIDTH_CHARS).  Extra keyword arguments go to the Viewer
     (az, el, max_fps, sky, ...).  Public and ready for custom tiles:
@@ -660,6 +685,13 @@ class MainWindow(wx.Frame):
         # the overlay manager follows panel swaps; the panels themselves
         # rasterize inside each draw (their boxes are fractions of it)
         self.viewer.on_overlays_changed = self._sync_overlay_tile
+        self._statepoint = None
+        with contextlib.suppress(ImportError):
+            self._statepoint = statepoint_overlay(visible=False)
+        if self._statepoint is not None:
+            self.viewer.set_overlays([*self.viewer.overlays, self._statepoint])
+        if frame is not None:
+            self._load_statepoint(frame.path)
         self._sync_bar()
         self._install(tiles)
         self.Bind(wx.EVT_CLOSE, self._on_close)
@@ -710,26 +742,34 @@ class MainWindow(wx.Frame):
         return pair
 
     def default_tiles(self):
-        """The standard sidebar, wired to this window's scene and viewer:
-        the GSD loader on top (OS open dialog -> `load` swaps the scene in
-        the live window), then the render controls, then the overlay
-        manager.  The Expression
-        Selection / Modify Property pair (gui.edit) is appended by
-        `_install` to EVERY window -- the standing select-then-edit
-        pipeline -- so subclasses overriding this method get it too."""
+        """The standard sidebar controls for this window."""
         from .gsd import GSDTile  # late: gsd imports this module
 
         return [
             GSDTile(self._load_gsd, title="GSD"),
             RenderTile(
-                lambda w, h: self.scene.render(
-                    self.viewer.cam.view(), self.viewer.cam.vfov, w, h,
-                    overlays=overlay_records(self.viewer.overlays, w, h),
-                ),
+                self._render_png,
                 title="Render",
+                filename=self._render_stem,
             ),
+            CheckTile("outline", self.viewer.set_outline, checked=True, title="Cell"),
             OverlayTile(self.viewer, self._wake, title="Overlays"),
+            StatepointTile(self._statepoint, self._wake, title="Statepoint"),
         ]
+
+    def _render_png(self, w, h):
+        return self.scene.render(
+            self.viewer.cam.view(), self.viewer.cam.vfov, w, h,
+            overlays=overlay_records(self.viewer.overlays, w, h),
+            capsules=None if self.viewer.outline else _NO_CAPSULES,
+        )
+
+    def _render_stem(self) -> str:
+        turn = getattr(self.scene, "rotation", None)
+        if turn is None:
+            return "ittyon"
+        axis = turn.inverted().rotate((1.0, 0.0, 0.0, 0.0))
+        return "ittyon_" + "_".join(f"{v:.3f}".replace("-0.000", "0.000") for v in axis)
 
     # ------------------------------------------------------------ the loads
     def load(self, scene, *, title=None, reframe=True, refresh=True):
@@ -820,6 +860,8 @@ class MainWindow(wx.Frame):
             refresh=refresh,
         )
         self._apply_tint()
+        if refresh:  # exact playback rebuilds pass refresh=False
+            self._load_statepoint(frame.path)
         self.player.reset(frame.n_frames, frame.frame)
         for tile in self.sidebar.tiles:  # the tile's two lines follow
             if isinstance(tile, GSDTile):
@@ -831,6 +873,18 @@ class MainWindow(wx.Frame):
         for ov in self.viewer.overlays:  # captions follow the frames
             if ov.follow_frames:
                 ov.frame_changed(frame)
+
+    def _load_statepoint(self, path):
+        card = getattr(self, "_statepoint", None)
+        if card is None:
+            return
+        card.state.load(read_statepoint(path))
+        card.visible = card.state.statepoint is not None
+        card.mark_stale()
+        for tile in self.sidebar.tiles:
+            if isinstance(tile, (StatepointTile, OverlayTile)):
+                tile.sync()
+        self._wake()
 
     # ---------------------------------------------------- the frame player
     def _player_changed(self):
@@ -1171,8 +1225,7 @@ def view(
     Same scene arguments as ittyon.build_soup (plus Viewer keyword
     arguments).  The window is the render canvas with the tile sidebar on
     its right (gui.Sidebar): `tiles=None` (default) installs the standard
-    set -- RenderTile (resolution boxes + a render-to-PNG button with an
-    OS save dialog) over the GSD loader -- and EVERY window with a
+    set of GSD, render, outline and overlay controls. Every window with a
     sidebar also carries the Expression Selection and Modify Property
     tiles (a live cell of Python selects particles as you type; Apply
     makes a fixed scale or opacity follow that selection); a list of
@@ -1180,9 +1233,11 @@ def view(
     `tiles=False` opens the plain view-only window, no sidebar.
     `gsd_frame` (optional) is the `gui.gsd.GSDFrame` behind the scene --
     pass it (as view_gsd does) and the expression cells have their
-    `frame` binding, and a multi-frame trajectory wakes the transport
+    `frame` binding, a multi-frame trajectory wakes the transport
     bar under the canvas (gui.player: SPACE plays/pauses, LEFT/RIGHT
-    step, and the frame only ever changes at a draw's start).  `edges=True`
+    step, and the frame only ever changes at a draw's start), and a
+    `signac_statepoint.json` beside the file supplies the statepoint card.
+    `edges=True`
     turns on the facet-boundary ink for
     this template at `edge_width` scene units.  `capsules`
     (build_capsules' array) rides along as the analytic overlay it is:
