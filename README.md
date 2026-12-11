@@ -4,6 +4,12 @@ A minimal, auditable renderer in the style of OVITO's **Tachyon** backend for sc
 congruent convex bodies under an **orthographic camera**, with **exact analytic ambient
 occlusion and key-light shadows**
 
+> [!WARNING]
+> Most of this code was written by LLM agents and should not be considered production-ready.
+> I've tried to make the documentation somewhat sane, but I make no promises as to the
+> long-term stability or maintenance of this repo.
+
+
 ## Usage
 
 ```python
